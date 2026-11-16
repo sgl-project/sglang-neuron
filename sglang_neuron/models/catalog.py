@@ -205,6 +205,9 @@ MODELS = {
     ),
     "Qwen3ForCausalLM": ModelSpec(package="sglang_neuron.models.qwen3", kv_cache_dtypes=("auto", "bf16", "bfloat16")),
     "Glm4ForCausalLM": ModelSpec(package="sglang_neuron.models.glm4", kv_cache_dtypes=("auto", "bf16", "bfloat16")),
+    # text only (--language-model-only); its sliding layers keep one KV pool with the full layers
+    "MuseGlimmerForConditionalGeneration": ModelSpec(package="sglang_neuron.models.muse_glimmer",
+                                                     kv_cache_dtypes=("auto", "bf16", "bfloat16")),
     "Qwen3MoeForCausalLM": ModelSpec(package="sglang_neuron.models.qwen3_moe",
                                      kv_cache_dtypes=("auto", "bf16", "bfloat16")),
     # Qwen3-MoE's graphs over the checkpoint's language model; without --language-model-only also its vision tower
