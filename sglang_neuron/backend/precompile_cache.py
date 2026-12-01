@@ -65,11 +65,12 @@ _IGNORED_SERVER_ARGS = frozenset({
 # plugin sources that run on the host around the scheduler and never in or around a traced graph: the PD KV transfer
 # (its managers, wire formats and pairings) and the scheduler-only patches. An edit there leaves every graph as it was;
 # a traced frame's own source stays guarded by dynamo either way.
-_HOST_ONLY_SOURCES = ("disaggregation/",)
+_HOST_ONLY_SOURCES = ("disaggregation/", "speculative/neuron_mtp.py")
 _HOST_ONLY_PATCHES = ("nixl_", "dcp_page_transfer", "kv_cp_scatter", "pp_decode_stage_transfer", "prefill_yield",
                       "decode_radix_mtp", "hicache_dcp_mha", "scheduler_metrics_rank0")
 # environment switches of the same kind: the scheduler's choices and what a launch records (SGLANG_NEURON_PROFILE_*)
-_IGNORED_ENV_PREFIXES = ("SGLANG_NEURON_PROFILE_", "SGLANG_NEURON_PREFILL_YIELD", "SGLANG_NEURON_HOST_TRACE")
+_IGNORED_ENV_PREFIXES = ("SGLANG_NEURON_PROFILE_", "SGLANG_NEURON_PREFILL_YIELD", "SGLANG_NEURON_HOST_TRACE",
+                         "SGLANG_NEURON_MTP_EXTEND1_DECODE")
 
 _enabled = False
 _configured: Optional[str] = None
