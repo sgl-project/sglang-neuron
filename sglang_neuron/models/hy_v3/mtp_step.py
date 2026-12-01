@@ -64,10 +64,13 @@ def slot_of(req_pool_idx: int, slots: int) -> int:
     return slot
 
 
-def host_rows(batch, slots_of_rows: list, fresh: list, width: int, num_slots: int) -> tuple:
+def host_rows(batch, slots_of_rows: list, fresh: list, width: int, num_slots: int, extend_one: bool = False) -> tuple:
     """(``row_slots [width]``, ``ctrl [width, CTRL_COLUMNS]``) int32 of a step: each batch row's carry slot (the padding
     slot ``num_slots`` past the batch) and control. A fresh row's token is the prefill's sample at the position after
-    its prompt: from the host once its prefill's result was processed, else from the token relay."""
+    its prompt: from the host once its prefill's result was processed, else from the token relay. ``extend_one``: the
+    batch is a 1-token extend run as this step (a prompt cached up to its last token): a fresh row scores its prompt's
+    last token at its position, which writes that token's KV and samples the request's first output, as its prefill
+    would."""
     from sglang_neuron.model_executor.async_execution import relay_prefill_token
 
     row_slots = torch.full((width,), num_slots, dtype=torch.int32)
@@ -82,6 +85,9 @@ def host_rows(batch, slots_of_rows: list, fresh: list, width: int, num_slots: in
             if len(req.output_ids):
                 ctrl[row, CTRL_BASE] = len(req.origin_input_ids) + len(req.output_ids) - 1
                 ctrl[row, CTRL_TOKEN] = int(req.output_ids[-1])
+            elif extend_one:
+                ctrl[row, CTRL_BASE] = len(req.origin_input_ids) - 1
+                ctrl[row, CTRL_TOKEN] = int(req.origin_input_ids[-1])
             else:
                 index = int(indices[row])
                 token = relay_prefill_token(index, int(generations[index]))
@@ -161,5 +167,5 @@ class StepHost:
     def slot(self, req_pool_idx: int) -> int:
         return slot_of(req_pool_idx, self._runtime().mtp_num_slots)
 
-    def step(self, batch, slots: list, fresh: list):
-        return self._runtime().run_mtp_step(batch, slots, fresh)
+    def step(self, batch, slots: list, fresh: list, extend_one: bool = False):
+        return self._runtime().run_mtp_step(batch, slots, fresh, extend_one=extend_one)

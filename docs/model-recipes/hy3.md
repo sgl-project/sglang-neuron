@@ -98,6 +98,15 @@ python3 -m sglang.launch_server --model-path /models/Hy3-FP8 --served-model-name
 - `--prefill-decode-interval 2`: a waiting prefill runs after at most two decode steps.
 - `SGLANG_NEURON_PREFILL_YIELD=2048` (optional, `sglang_patches/prefill_yield.py`) lets a prompt of at most 2048 new tokens
   prefill between two chunks of a long one: under AgentX it lowers TTFT and raises the decode's P90 ITL (below).
+- `SGLANG_NEURON_MTP_EXTEND1_DECODE=2` (optional, aggregated server, `speculative/neuron_mtp.py`): a re-sent prompt
+  skips the prefill of its uncached tail. Under DCP8 the prefix cache keeps whole 1024-token pages, so a cached prompt
+  still recomputes its last partial page, a ~240 ms prefill that stalls every running row. Here a finished request's
+  prompt-end page is kept on the host and written back into a later request's new page, and the one token SGLang
+  always extends is scored as a fresh row of the next decode step. `=1` does the last part only.
+- `SGLANG_NEURON_HY3_CP_SBUF=qso` (optional, `models/hy_v3/kernels/cp_sbuf.py`): the decode's three DCP collectives a
+  layer on SBUF instead of through HBM; the step is 6-9% faster, but on a 1P1D AgentX hour the MTP acceptance fell
+  (2.32 to 1.94), not yet explained.
+- `--cuda-graph-bs-prefill 512 1024`: a 512-token prefill graph for a prompt's last piece of at most 512 tokens.
 
 Disaggregated over NIXL (the measured configuration: one trn2.48xlarge for the prefill, one for the decode), every
 server with the FP8 cache, the same KV scale profile and the same `SGLANG_NEURON_HY3_SPARSE_DECODE`:
@@ -188,6 +197,16 @@ Earlier 2P1D points (before HiCache's side buffers, the MTP prefill fixes and th
 
 A 20-minute run (`--benchmark-duration 1200 --warmup-requests-per-lane 1`) is mostly first turns, so its output tokens/s
 compares with other 20-minute runs only.
+
+Single node, the customer's D-only replay (vllm-neuron#73 `pd_bench_dcust.sh`: 80 prompts of ~85k tokens sharing a
+78336-token prefix, cached by a first pass, then replayed with 1200 output tokens; SLO TTFT < 2 s, TPOT < 20 ms), the
+server above with buckets 4 8 12 16, `--cuda-graph-bs-prefill 512 1024`, `SGLANG_NEURON_HY3_CP_SBUF=qso` and
+`SGLANG_NEURON_MTP_EXTEND1_DECODE=2`:
+
+| concurrency | TPOT mean / p50 | TTFT mean / p99 | output tokens/s | without the three (TPOT mean) |
+| --- | --- | --- | --- | --- |
+| 12 | 18.61 / 18.61 ms | 0.42 / 1.21 s | 596 | 21.84 ms |
+| 16 (three runs) | 19.75-19.85 / 19.69-19.82 ms | 0.50 / 1.61-1.81 s | 740-748 | 24.30 ms |
 
 ## Status and next steps
 
