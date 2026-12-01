@@ -29,6 +29,8 @@ KNOBS: dict = {
     "SGLANG_NEURON_HY3_KV_SCALES": CONFIG,
     # Hy3's block-sparse decode under DCP: the fraction of a decode table's pages a step attends to (models/hy_v3/sparse.py)
     "SGLANG_NEURON_HY3_SPARSE_DECODE": CONFIG,
+    # Hy3's DCP decode collectives on SBUF (qso; models/hy_v3/kernels/cp_sbuf.py)
+    "SGLANG_NEURON_HY3_CP_SBUF": CONFIG,
     # a short prompt's prefill between two chunks of a long one (sglang_patches/prefill_yield)
     "SGLANG_NEURON_PREFILL_YIELD": CONFIG,
     # a Hy3 PD prefill writes the MTP layer's KV for its NEURON_MTP decode (models/hy_v3/mtp.py)

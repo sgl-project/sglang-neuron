@@ -47,6 +47,9 @@ from sglang_neuron.parallel import groups
 from sglang_neuron.utils.dtype_utils import FP8_CLAMP_MAX
 from sglang_neuron.utils.hardware_config import get_logical_nc_config
 from sglang_neuron.utils.weight_loader import SafetensorsWeightLoader, set_weight_loader
+from sglang_neuron.models.hy_v3.kernels import cp_sbuf
+
+cp_sbuf.install()  # before any decode trace
 
 
 @nki.jit
@@ -81,10 +84,12 @@ def _decode_fp8(X, W_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_tabl
 
 @nki.jit
 def _decode_fp8_dcp(X, W_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table, K_cache, V_cache, attention_mask,
-                    kv_cache_update_idx, softmax_scale, W_out, k_scale, v_scale, dcp_size, dcp_mesh, dcp_mode):
+                    kv_cache_update_idx, softmax_scale, W_out, k_scale, v_scale, dcp_size, dcp_mesh, dcp_mode,
+                    cp_onehot=None):
     cells = []
     for cell in dcp_mesh:  # NKI's tracer takes no list comprehension
         cells.append(list(cell))
+    cp_sbuf.CTX["onehot"] = cp_onehot  # read by cp_sbuf's output merge during this trace
     return attention_block_tkg(
         X=X, X_hidden_dim_actual=None, rmsnorm_X_enabled=False, rmsnorm_X_eps=None, rmsnorm_X_gamma=None,
         W_qkv=W_qkv, bias_qkv=None, quantization_type_qkv=QuantizationType.NONE, weight_dequant_scale_qkv=None,
@@ -324,6 +329,16 @@ class Fp8Attention(Attention):
         k = torch.clamp(k * (1.0 / self.k_scale_float), -FP8_CLAMP_MAX, FP8_CLAMP_MAX)
         return k.to(torch.float8_e4m3fn).to(torch.float32)
 
+    def _cp_onehot(self, device) -> dict:
+        """cp_sbuf's qso merge: a one-hot of this rank's DCP rank, [1, dcp_size] fp32."""
+        if not cp_sbuf.wants_onehot():
+            return {}
+        # built in the graph from the rank tensor (as parallel/groups.py does), never cached: a cached tensor would be
+        # a constant of the one rank that traced
+        rank = self.dcp_group.rank_in_group_tensor.to(torch.int64).reshape(1, 1)
+        onehot = torch.arange(self.dcp_size, device=rank.device, dtype=torch.int64).reshape(1, -1) == rank
+        return {"cp_onehot": onehot.to(torch.float32)}
+
     def _decode_dcp(self, x, cos, sin, inputs: DcpDecodeInputs):
         table, mask = self._sparse_inputs(x, inputs)
         rows, span = inputs.table.shape[0], inputs.span
@@ -339,7 +354,7 @@ class Fp8Attention(Attention):
             k_scale=self._scale_tensor(1.0 / self.k_scale_float, 1, x.device).reshape(1, 1),
             v_scale=self._scale_tensor(1.0 / self.v_scale_float, 1, x.device).reshape(1, 1),
             dcp_size=self.dcp_size, dcp_mesh=self._mesh(), dcp_mode=dcp_collective_mode(self.dcp_size),
-            **self._decode_weights(),
+            **self._cp_onehot(x.device), **self._decode_weights(),
         )
         if self.sparse is not None and inputs.local_pos is not None and span > 1:
             # a span's tokens fold in one pass from their K computed here (SparseState.fold_span)
