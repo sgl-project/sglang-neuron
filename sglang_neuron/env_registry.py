@@ -31,6 +31,9 @@ KNOBS: dict = {
     "SGLANG_NEURON_HY3_SPARSE_DECODE": CONFIG,
     # Hy3's DCP decode collectives on SBUF (qso; models/hy_v3/kernels/cp_sbuf.py)
     "SGLANG_NEURON_HY3_CP_SBUF": CONFIG,
+    # an aggregated NEURON_MTP server runs a 1-token extend (a cached prompt) as a fresh decode step, not a prefill
+    # forward; 2: also a cached prompt's partial last page restored from the host (speculative/neuron_mtp.py)
+    "SGLANG_NEURON_MTP_EXTEND1_DECODE": CONFIG,
     # a short prompt's prefill between two chunks of a long one (sglang_patches/prefill_yield)
     "SGLANG_NEURON_PREFILL_YIELD": CONFIG,
     # a Hy3 PD prefill writes the MTP layer's KV for its NEURON_MTP decode (models/hy_v3/mtp.py)

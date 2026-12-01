@@ -56,20 +56,21 @@ class HyV3Runtime(NeuronModelRuntime):
         self.decode_token_assemble = False
         self.model_graph.mtp_width = self.decode_token_width or int(self.buckets.num_seqs_buckets[-1])
 
-    def run_mtp_step(self, batch, slots: list, fresh: list):
+    def run_mtp_step(self, batch, slots: list, fresh: list, extend_one: bool = False):
         """One MTP step of ``batch``'s requests (their carry ``slots``, and whether each is new to its slot)."""
         from sglang_neuron.attention.backend import NeuronForwardMetadata
         from sglang_neuron.models.hy_v3 import mtp_step
 
         n = len(batch.reqs)
         bucket = self.buckets.seqs_bucket(n)
+        # a 1-token extend (extend_one): each row's length is its prompt's, its last token the one this step scores
         lens = torch.tensor([len(r.origin_input_ids) + len(r.output_ids) for r in batch.reqs], dtype=torch.long)
         reach = lens + 2 * mtp_step.SPEC
         rows = batch.req_pool_indices.to("cpu", torch.long).reshape(-1)[:n]
         md = NeuronForwardMetadata(is_prefill=False, batch_size=n, num_tokens=n,
                                    block_table=self.model_runner.attn_backend._block_table(rows, reach, n),
                                    slot_mapping=torch.zeros(n, dtype=torch.long), seq_lens=reach, positions=lens - 1)
-        self._mtp_host = mtp_step.host_rows(batch, slots, fresh, bucket, self.mtp_num_slots)
+        self._mtp_host = mtp_step.host_rows(batch, slots, fresh, bucket, self.mtp_num_slots, extend_one=extend_one)
         try:
             kwargs = self.build_model_inputs(md, token_ids=torch.zeros(n, dtype=torch.int32), bucket=bucket,
                                              **self._sampling_kwargs(batch),
