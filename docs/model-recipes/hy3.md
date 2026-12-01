@@ -103,9 +103,12 @@ python3 -m sglang.launch_server --model-path /models/Hy3-FP8 --served-model-name
   still recomputes its last partial page, a ~240 ms prefill that stalls every running row. Here a finished request's
   prompt-end page is kept on the host and written back into a later request's new page, and the one token SGLang
   always extends is scored as a fresh row of the next decode step. `=1` does the last part only.
-- `SGLANG_NEURON_HY3_CP_SBUF=qso` (optional, `models/hy_v3/kernels/cp_sbuf.py`): the decode's three DCP collectives a
-  layer on SBUF instead of through HBM; the step is 6-9% faster, but on a 1P1D AgentX hour the MTP acceptance fell
-  (2.32 to 1.94), not yet explained.
+- `SGLANG_NEURON_HY3_CP_SBUF=qso` (optional, `models/hy_v3/kernels/cp_sbuf.py`): the decode's DCP collectives a
+  layer on SBUF instead of through HBM. In a bucket of 8 rows or more the two cores of a logical NeuronCore each hold
+  half the rows, and an SBUF collective is each core's own, so there only the Q all_gather stays on SBUF and the output
+  merge is nkilib's (per-core merges met other ranks' cores out of order on a PD decode and garbled rows 4-7, which
+  read as an MTP acceptance drop). 1P1D AgentX hour at concurrency 16: 449.7 output tokens/s, P90 ITL 23.9 ms,
+  acceptance 2.35 (without it 440.8, 25.0 ms, 2.34).
 - `--cuda-graph-bs-prefill 512 1024`: a 512-token prefill graph for a prompt's last piece of at most 512 tokens.
 
 Disaggregated over NIXL (the measured configuration: one trn2.48xlarge for the prefill, one for the decode), every
@@ -203,10 +206,16 @@ Single node, the customer's D-only replay (vllm-neuron#73 `pd_bench_dcust.sh`: 8
 server above with buckets 4 8 12 16, `--cuda-graph-bs-prefill 512 1024`, `SGLANG_NEURON_HY3_CP_SBUF=qso` and
 `SGLANG_NEURON_MTP_EXTEND1_DECODE=2`:
 
-| concurrency | TPOT mean / p50 | TTFT mean / p99 | output tokens/s | without the three (TPOT mean) |
-| --- | --- | --- | --- | --- |
-| 12 | 18.61 / 18.61 ms | 0.42 / 1.21 s | 596 | 21.84 ms |
-| 16 (three runs) | 19.75-19.85 / 19.69-19.82 ms | 0.50 / 1.61-1.81 s | 740-748 | 24.30 ms |
+| concurrency | TPOT mean / p50 | TTFT mean / p99 | output tokens/s |
+| --- | --- | --- | --- |
+| 1 | 15.61 / 15.80 ms | 0.27 / 0.32 s | 63 |
+| 4 | 15.59 / 15.80 ms | 0.36 / 0.44 s | 247 |
+| 8 | 17.66 / 17.61 ms | 0.37 / 0.68 s | 431 |
+| 12 | 19.33 / 19.11 ms | 0.44 / 1.24 s | 574 |
+| 16 | 21.59 / 21.49 ms | 0.50 / 1.72 s | 683 |
+
+Within the SLO up to concurrency 12 (16: 24.30 ms without the tail reuse, the 512 bucket and qso). qso adds little at
+12 and 16 now that its batch-sharded buckets keep nkilib's output merge.
 
 ## Status and next steps
 
