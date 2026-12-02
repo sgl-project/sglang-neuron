@@ -7,8 +7,10 @@ gloo all_reduce (``_all_reduce_polls``), and its decode agrees on per-request fl
 MIN or MAX). A gloo ring lets the ranks out one after another, so the last ones reach the next forward's first
 collective late. An attention-TP group runs on one node (a server over several nodes keeps each inside one), so each
 reduce can go through a shared-memory segment of the group instead (one per group and operation), and the ranks leave
-together. The serving policy turns this on for a decode; elsewhere, for a group over nodes, or on a host without
-shared-memory support, SGLang's reduces run.
+together. The prefill's overlap loop also polls whether its oldest forward's result is ready on every rank with a gloo
+all-reduce of its own (``is_disagg_prefill_batch_result_ready``), which ``batch_result_ready`` sends through the same
+reduce. The serving policy turns this on for a decode and a prefill of one replica; elsewhere, for a group over nodes,
+or on a host without shared-memory support, SGLang's reduces run.
 """
 
 from __future__ import annotations
@@ -25,6 +27,10 @@ _SOURCES_MD5 = {
     ("sglang.srt.disaggregation.utils", "_all_reduce_polls"): "c4240054bd74dfd3885756f7953f7427",
     ("sglang.srt.disaggregation.utils", "all_reduce_flags"): "7a6299fea1c3571aba1d517d3feca38e",
 }
+# the prefill's result-ready poll (replaced by batch_result_ready), md5-pinned against the served SGLang
+_READY_MODULE = "sglang.srt.disaggregation.prefill"
+_READY_QUALNAME = "SchedulerDisaggregationPrefillMixin.is_disagg_prefill_batch_result_ready"
+_READY_MD5 = "205c95a61d62e442fdfc85588dc4b8af"
 
 
 def _shm_reduce() -> bool:
@@ -100,9 +106,34 @@ def _all_reduce_flags(original_fn, flags, group, op):
     return [int(v) for v in segment.reduce([int(f) for f in flags])]
 
 
-def register_hooks(registry, around) -> None:
+def batch_result_ready(self, batch_result, batch_result_completion_status) -> bool:
+    """REPLACE SchedulerDisaggregationPrefillMixin.is_disagg_prefill_batch_result_ready: upstream's, with the TP-wide MIN
+    of the oldest result's state taken by ``all_reduce_flags`` (whose hook above runs it through the group's segment)
+    instead of a direct gloo all-reduce of the status tensor. The prefill's overlap loop polls this twice or more a
+    forward while the forward's last program runs; at TP 128 each gloo round cost ~12 ms and released the ranks
+    staggered. The states and their MIN are upstream's (0: no copy submitted, 1: copy unfinished, 2: copy finished on
+    this rank); ``batch_result_completion_status`` is upstream's scratch tensor, unused here."""
+    import torch.distributed as dist
+    from sglang.srt.disaggregation import utils
+
+    state = 0
+    if batch_result.copy_done is not None and batch_result.delay_sample_func is None:
+        state = 2 if batch_result.copy_done.query() else 1
+    if self.tp_size > 1:
+        state = int(utils.all_reduce_flags(flags=[state], group=self.tp_cpu_group, op=dist.ReduceOp.MIN)[0])
+    if state == 0:
+        # Every rank must submit delayed sampling before entering this wait.
+        raise RuntimeError("Prefill result copy must be submitted before polling")
+    return state == 2
+
+
+def register_hooks(registry, around, replace=None) -> None:
     from sglang_neuron.sglang_patches import source_guard
 
     source_guard.check_targets(_SOURCES_MD5, __name__)
     registry.register("sglang.srt.disaggregation.utils._all_reduce_polls", _all_reduce_polls, around)
     registry.register("sglang.srt.disaggregation.utils.all_reduce_flags", _all_reduce_flags, around)
+    if replace is not None and _shm_reduce():
+        source_guard.check(source_guard.resolve(_READY_MODULE, _READY_QUALNAME), _READY_MD5,
+                           f"{_READY_MODULE}.{_READY_QUALNAME}", __name__)
+        registry.register(f"{_READY_MODULE}.{_READY_QUALNAME}", batch_result_ready, replace)

@@ -27,7 +27,8 @@ PINS_FILE = Path(__file__).with_name("upstream_pins.json")
 #: names of its (module, qualified name) target tuples.
 PINNED_MODULES = {
     "sglang_neuron.sglang_patches.dsa_platform_adjustments": ("_TARGETS", "_OVERRIDE_TARGETS", "_SKIPPED_TARGETS"),
-    "sglang_neuron.sglang_patches.kernel_kv_handoff": ("DECODE_TARGETS", "PREFILL_TARGETS", "_RELIED_ON"),
+    "sglang_neuron.sglang_patches.kernel_kv_handoff": ("DECODE_TARGETS", "PREFILL_TARGETS", "OPTIONAL_DECODE_TARGETS",
+                                                       "OPTIONAL_PREFILL_TARGETS", "_RELIED_ON"),
     "sglang_neuron.sglang_patches.nixl_await_poll": ("PINNED",),
     "sglang_neuron.sglang_patches.pp_prefill_compute_ahead": ("_WRAPPED", "_RELIED_ON"),
     "sglang_neuron.sglang_patches.spec_v2_host_alloc": ("_TARGETS",),

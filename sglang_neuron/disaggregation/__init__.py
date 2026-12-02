@@ -187,7 +187,7 @@ def register_hooks(registry, hook_type) -> None:
             kernel_kv_handoff.register_prefill(registry, around, handoff)
         else:
             kernel_kv_handoff.register_decode(registry, around, handoff)
-    poll_reduce.register_hooks(registry, around)
+    poll_reduce.register_hooks(registry, around, replace)
     # every prefill advertises its chunk grid and every decode reads it; the chunk-keyed decode pairs on it and keys
     # each request's KV under its prefill's fingerprint
     if policy.role == "prefill":

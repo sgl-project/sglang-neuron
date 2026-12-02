@@ -19,6 +19,8 @@ from typing import Optional
 
 from sglang_neuron.models.glm52.prefill import compile_args as _glm52_compile_args
 from sglang_neuron.models.glm52 import points as _glm52_points
+# stdlib only
+from sglang_neuron.models.ergo import launch as _ergo_launch
 from sglang_neuron.models.glm52.prefill import recipe as _glm52_recipe
 # imports only models.capability
 from sglang_neuron.models.kimi_k3.decode import capability as _k3_decode
@@ -132,6 +134,10 @@ class ModelSpec:
     # (--radix-cache-backend neuron-chunk) holds an exact state checkpoint at every chunk boundary
     # (mem_cache.chunk_keyed_tree)
     chunk_state_checkpoints: bool = False
+    # the model's KV pool builds its own Neuron host pool for HiCache (its device info names the class,
+    # mem_cache/host_pool.host_pool_cls), over pages the chunk-keyed tree keys whole: HiCache is served with
+    # --radix-cache-backend neuron-chunk (platform.refuse_unserved) though it keeps no state checkpoints
+    chunk_keyed_hicache: bool = False
     # The model is served by its whole-model megakernel (--enable-nvidia-megakernel; megakernel/registry.SPECS), every
     # role a MegakernelServing names. None: the per-layer graphs (and, for GPT-OSS, its giga-kernel decode, which
     # giga_decode declares).
@@ -296,6 +302,31 @@ MODELS = {
         # decode backend
         skipped_override_providers=(("sglang.srt.arg_groups.model_overrides.kimi_k3", "_kimi_k3_overrides"),),
         launch_hooks="sglang_neuron.models.kimi_k3.launch",
+    ),
+    # Ergo (models/ergo): an aggregated server at --tp-size 128, LNC1, on its own NKI kernels (prefill: 4-layer segments
+    # of a 16384-token chunk, attention CP16 x TP8, MoE EP16 x TP8 with MXFP8 routed experts; decode: one step program
+    # of every layer with the device head), called from torch graphs through wrap_nki (models/ergo/serve). Its KV is the
+    # model's own caches (global stores paged by SGLang's 16384-token page id) under an accounting pool
+    # (serve/pools.py). The heads select greedily on the device, so the greedy sampler alone; no giga_decode: the
+    # platform's giga layout refuses a 128-rank server that is not its giga-kernel decode. PD: a 128-rank prefill node
+    # and a 128-rank decode node of the same geometry pair over NIXL, the Ergo KV handoff (models/ergo/pd) writing each
+    # prompt's pages (store rows and page-attached tails) page to page and its ring row to row. Its prefix cache is the
+    # chunk-keyed tree (page = chunk = one Ergo page, keyed only where a prompt fills it), with HiCache over the pages'
+    # stores and tails (models/ergo/serve/hicache.py)
+    "ErgoForCausalLM": ModelSpec(
+        package="sglang_neuron.models.ergo",
+        kv_cache_dtypes=("auto", "bf16", "bfloat16"),
+        logical_nc=1,
+        device_samplers=("greedy",),
+        # the weights come from the pack (SGLANG_NEURON_ERGO_PACK), never from the checkpoint's safetensors: the
+        # MXFP4 checkpoint (Amazon-FMR/Ergo, quant_method mxfp4) is the served --model-path as the bf16 one is
+        quantizations=("mxfp4",),
+        launch_hooks="sglang_neuron.models.ergo.launch",
+        kv_handoff="sglang_neuron.models.ergo.pd.handoff",
+        chunk_keyed_hicache=True,
+        # the shared scratchpad is billed in whole pages, once a rank: the prefill segments' intermediate tensors need
+        # <= 972 MiB, the decode step's ~2 MiB; the plugin's 3584 MiB page cost a 128K role 2.5-3.4 GiB a rank
+        scratchpad_page_mb=_ergo_launch.SCRATCHPAD_PAGE_MB,
     ),
 }
 

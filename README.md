@@ -22,6 +22,8 @@ Features, APIs and supported models can change in later releases.
   call, and a whole-model megakernel for Qwen3.5-397B-A17B on every role.
 - Kimi-K3 served disaggregated across three Trainium3 nodes, one prefill node and a decode over two nodes, with prompts
   up to 1M tokens.
+- Ergo on one Trainium3 node per server on its own NKI kernels: aggregated, disaggregated with an expert-TP
+  decode, and a cross-node prefill that pipelines a 1M-token prompt over several prefill nodes.
 - Diffusion models (FLUX.1-dev, MiniMax-H3, Wan2.2 A14B, FLUX.3-Action, LingBot-World-V2) on SGLang Diffusion.
 
 ## Supported models
@@ -37,6 +39,7 @@ Features, APIs and supported models can change in later releases.
 | `DeepseekV2ForCausalLM` | `deepseek-ai/DeepSeek-V2-Lite` | TP4 | aggregated, disaggregated | MLA over a paged MLA KV pool ([DeepSeek-V2](docs/model-recipes/deepseek-v2.md)) |
 | `GlmMoeDsaForCausalLM` | `amd/GLM-5.2-MXFP4` | Prefill of four pipeline stages at TP32 or sixteen at TP8; giga-kernel decode at TP128 with 32 slots of 128k or 1M positions | disaggregated (1P1D) | MLA with DeepSeek sparse attention; async MTP speculative decoding; requires the Neuron SDK 2.33.0 packages ([GLM-5.2](docs/model-recipes/glm52.md)) |
 | `KimiK3ForConditionalGeneration` | `moonshotai/Kimi-K3` | Prefill PP8 x TP16 x DCP16 on one node; decode over two nodes, 8 DP-attention groups of attention TP32, EP256, DCP32 | disaggregated | MXFP4 experts (`compressed-tensors`), FP8 KV cache; DSPARK speculative decoding; the kimi-prompt prefix cache on the prefill ([Kimi-K3](docs/model-recipes/kimi-k3.md)) |
+| `ErgoForCausalLM` | `Amazon-FMR/Ergo` (MXFP4; `Amazon-FMR/Ergo-bf16` packs MXFP8 experts) | TP128 on one trn3 node: attention CP16 x TP8, MoE EP16 x TP8; an expert-TP decode on a P/D decode | aggregated, disaggregated, cross-node prefill | Its own NKI kernels over a per-rank weight pack; the chunk-keyed prefix cache with HiCache; contexts up to 1M; greedy sampling ([Ergo](docs/model-recipes/ergo.md)) |
 | `Qwen3_5MoeForCausalLM` | Qwen3.5-397B-A17B, a text-only view of its FP8 checkpoint | TP128 as eight DP-attention replicas of attention TP16, EP128, one rank per physical core; the PD decode can split each replica's KV over its 16 ranks (`SGLANG_NEURON_QWEN35_KV_CP=16`) | aggregated, disaggregated (1P1D) | Gated DeltaNet and gated attention layers; a whole-model megakernel (`--enable-nvidia-megakernel`) over a per-rank weight pack with MXFP8 experts; the chunk-keyed prefix cache; greedy sampling ([Qwen3.5 radix](docs/model-recipes/qwen35-radix.md), [Qwen3.5 PD](docs/model-recipes/qwen35-pd.md)) |
 
 The recipes give each model's launch flags, layouts and measured results. [examples/](examples/README.md) has a folder

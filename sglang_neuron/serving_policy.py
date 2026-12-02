@@ -432,8 +432,11 @@ def resolve(server_args, prefill_holds_prior: bool = False, model_has_giga_decod
     * Async execution is SGLang's overlap schedule, on unless the launch passes --disable-overlap-schedule or is a
       pipelined aggregated server.
     * A disaggregated decode runs the shared-memory forms of the request broadcast, the poll reductions and the DP
-      rendezvous; their gloo forms delay the next launch behind a short decode step. A prefill server keeps the gloo
-      forms, since its DP replicas share the node-local ranks.
+      rendezvous; their gloo forms delay the next launch behind a short decode step. A prefill of one replica (no
+      --dp-size, no PP) runs the shared-memory request broadcast and poll reductions too: a gloo all-reduce over its
+      TP group is a TCP ring that cost 20-30 ms a poll at TP 128 (three polls a request) and let the ranks out
+      staggered by ~12 ms, which the first forward's first collective then waited out. A prefill of several replicas
+      keeps the gloo forms, since its replicas share the node-local ranks (and with them the segments' names).
     * Every decode with DP attention runs the DP identity, and is refused if it misses the identity's conditions. On
       top of the identity, attention-TP rank 1 streams the outputs when its own conditions hold.
     * An aggregated server fences its program switches, and so does any role whose runtime warms more than one
@@ -476,6 +479,8 @@ def resolve(server_args, prefill_holds_prior: bool = False, model_has_giga_decod
     layout = declared_decode_layout(server_args, role, decode_layouts)
     decode = role == "decode"
     pp_size = int(getattr(server_args, "pp_size", 1) or 1)
+    # a PD prefill of one replica on one PP stage: its TP group is the node's ranks alone
+    prefill_shm = role == "prefill" and pp_size == 1 and int(getattr(server_args, "dp_size", 1) or 1) == 1
     async_execution = (not getattr(server_args, "disable_overlap_schedule", False)
                        and not (pp_size > 1 and role == "aggregated"))
     if megakernel is not None and async_execution:
@@ -498,10 +503,11 @@ def resolve(server_args, prefill_holds_prior: bool = False, model_has_giga_decod
         async_execution=async_execution,
         program_switch_fence=role == "aggregated",
         dp_rendezvous_shm=decode,
-        node_local_poll_shm=decode,
+        node_local_poll_shm=decode or prefill_shm,
         # the shared-memory broadcast hands the whole TP group the leader's requests, which under DP attention only the
         # DP identity's fence may do (each DP group has its own requests)
-        request_broadcast_shm=decode and (dp_identity or sglang_tree.attention_dp_size(server_args) == 1),
+        request_broadcast_shm=(prefill_shm
+                               or decode and (dp_identity or sglang_tree.attention_dp_size(server_args) == 1)),
         dp_identity=dp_identity,
         detokenizer_sender_rank1=not sender_blockers,
         giga_decode=giga_decode,

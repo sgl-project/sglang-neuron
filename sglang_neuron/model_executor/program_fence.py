@@ -135,11 +135,18 @@ class ProgramSwitchFence:
         self.fence_seconds += t2 - t0
         tr = host_trace.trace()
         if tr is not None:
-            tr.add("fence", w0, time.time_ns(), f"{previous[:16]}->{neff_id[:16]}")
+            tr.add("fence", w0, time.time_ns(), f"{previous[:16]}->{neff_id[:16]} sync={(t1 - t0) * 1e3:.2f}")
         if self.fences <= _LOG_FIRST or self.fences % _LOG_EVERY == 0:
             logger.info("[neuron] program switch fence %d: %s -> %s, %.2f ms (device sync %.2f ms, rank meeting "
                         "%.2f ms); %.1f ms over %d fences", self.fences, previous[:16], neff_id[:16],
                         (t2 - t0) * 1e3, (t1 - t0) * 1e3, (t2 - t1) * 1e3, self.fence_seconds * 1e3, self.fences)
+
+    def drain_and_meet(self, tag: str) -> None:
+        """Outside a switch: this rank's launched executions finished on its device, then every rank of the group here
+        (``tag`` the agreed key). After it no rank's earlier program still runs: a caller that must not overlap any
+        rank's running program (an Ergo prefill's input uploads) goes after it."""
+        self._sync()
+        self._meet(neff_key(tag))
 
     def await_newest_execution(self) -> None:
         """The default sync: until this rank's newest launch, and with it every launch before, has finished on the
@@ -260,6 +267,15 @@ def ensure_installed(group_fn: Optional[Callable] = None, programs: int = 1) -> 
             logger.info("[neuron] program switch fence installed: the ranks meet %s before a model execution whose "
                         "NEFF differs from the last one", how)
         return _FENCE
+
+
+def drain_and_meet(tag: str) -> bool:
+    """The installed fence's ``drain_and_meet``; False (nothing done) without one."""
+    fence = _FENCE
+    if fence is None:
+        return False
+    fence.drain_and_meet(tag)
+    return True
 
 
 def wrap_compiled(compiled: Callable, programs: int = 1) -> Callable:

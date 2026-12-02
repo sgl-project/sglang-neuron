@@ -179,6 +179,21 @@ _SEQLEN_SHARDING_SPLIT_FACTOR_DEFAULT = 0.5  # When sharding LNC2 on seqlen, pas
 _SEQLEN_SHARDING_SPLIT_FACTOR_CAUSAL = (
     0.65  # When sharding LNC2 on seqlen, split 65%-35% in causal case to balance compute
 )
+# PIN_ENGINES (set by a caller that needs bit-identical results across NEFFs, e.g. models/ergo/kernels/attn_block.py):
+# the arithmetic ops below that leave the engine to the compiler get a fixed one (Vector; activations on the Scalar
+# Engine), so the same call computes the same bits in every program it is compiled into.
+PIN_ENGINES = False
+SB_ACCUM = False      # MM2 accumulated across large tiles in SBUF (ordered adds), not in PSUM
+NO_VECTOR_EXP = False  # the Scalar Engine exp only (no fused Vector-Engine accumulator chains)
+NO_EXP_CHAIN = False   # each exp tile reduces into its own slot (no accumulator chained across tiles)
+
+
+def _pin(kind):
+    if not PIN_ENGINES:
+        return {}
+    return {"engine": nisa.engine.scalar if kind == "s" else nisa.engine.vector}
+
+
 _Q_GRP_SZ = 128
 _D_TILE_SZ = 128  # Head dim tile size for K partition dim and Q loading
 _V_D_TILE_SZ = 512  # Head dim tile size for V free dim (MM2)
@@ -1308,8 +1323,7 @@ def _attention_cte_impl(
                 dst=kvp_runtime_offset_sb[0:1, 0:1],
                 data=kvp_runtime_offset_sb[0:1, 0:1],
                 op0=nl.multiply,
-                operand0=float(stride),
-            )
+                operand0=float(stride), **_pin("v"))
             rank_offset_sb = allocator.alloc_sbuf_tensor(shape=(atp.sb_p, 1), dtype=nl.float32)
             nisa.dma_copy(
                 dst=rank_offset_sb[0, 0],
@@ -1319,14 +1333,12 @@ def _attention_cte_impl(
                 dst=rank_offset_sb[0:1, 0:1],
                 data=rank_offset_sb[0:1, 0:1],
                 op0=nl.multiply,
-                operand0=float(ac.block_size),
-            )
+                operand0=float(ac.block_size), **_pin("v"))
             nisa.tensor_tensor(
                 dst=kvp_runtime_offset_sb[0:1, 0:1],
                 data1=kvp_runtime_offset_sb[0:1, 0:1],
                 data2=rank_offset_sb[0:1, 0:1],
-                op=nl.add,
-            )
+                op=nl.add, **_pin("v"))
             stream_shuffle_broadcast(src=kvp_runtime_offset_sb, dst=kvp_runtime_offset_sb)
 
             # adjusted_ubs[q] = range_sel_ubs[q] - runtime_offset
@@ -1334,15 +1346,13 @@ def _attention_cte_impl(
                 dst=bufs.range_sel_ubs[...],
                 data=bufs.range_sel_ubs[...],
                 op0=nl.subtract,
-                operand0=kvp_runtime_offset_sb,
-            )
+                operand0=kvp_runtime_offset_sb, **_pin("v"))
             if bufs.range_sel_lbs is not None:
                 nisa.tensor_scalar(
                     dst=bufs.range_sel_lbs[...],
                     data=bufs.range_sel_lbs[...],
                     op0=nl.subtract,
-                    operand0=kvp_runtime_offset_sb,
-                )
+                    operand0=kvp_runtime_offset_sb, **_pin("v"))
         else:
             # skip_static_mask=True: either all_tiles_visible or all_tiles_masked.
             # For all_tiles_visible: per-tile kvp_tile_fully_visible routes to no-masking path.
@@ -1360,7 +1370,7 @@ def _attention_cte_impl(
     # multi-section prior>0 path. prior=0 has one section and cannot expose it.
     bufs.mm1_running_max_pos = (
         allocator.alloc_sbuf_tensor(shape=(atp.sb_p, atp.num_grps), dtype=nl.float32)
-        if (ac.allow_vector_exp and is_trn3_b1())
+        if (ac.allow_vector_exp and is_trn3_b1() and not NO_VECTOR_EXP)
         else None
     )
     bufs.exp_running_sum = allocator.alloc_sbuf_tensor(shape=(atp.sb_p, atp.num_grps), dtype=nl.float32)
@@ -1825,7 +1835,7 @@ def _compute_tile_parameters(
     # SBUF. Needs one bank per d-tile; anything wider keeps the per-large-tile banks and
     # the SBUF accumulation.
     num_mm2_d_tiles = atp.num_d_tiles_v if ac.tp_out else atp.num_d_tiles_free_dim
-    atp.mm2_accum_in_psum = num_mm2_d_tiles <= _psum_num_banks() - 4
+    atp.mm2_accum_in_psum = num_mm2_d_tiles <= _psum_num_banks() - 4 and not SB_ACCUM
 
     # Hand MM1 six PSUM banks instead of four (see _MM1_PSUM_BANKS_WIDE). Only when MM2
     # confines itself to bank 4 -- it accumulates in PSUM and needs exactly one d-tile bank -- and
@@ -1919,8 +1929,7 @@ def _setup_range_select_bounds(
                 bufs.range_sel_ubs[...],
                 bufs.range_sel_ubs,
                 op0=nl.add,
-                operand0=cp_offset_sb,
-            )
+                operand0=cp_offset_sb, **_pin("v"))
         if ac.is_sequence_packed:
             bufs.range_sel_lbs = allocator.alloc_sbuf_tensor(
                 shape=bufs.range_sel_ubs.shape, dtype=bufs.range_sel_ubs.dtype
@@ -1938,7 +1947,7 @@ def _setup_range_select_bounds(
                 dst=tmp_buffer[...],
                 src=bound_max.ap(pattern=[[1, atp.sb_p], [atp.sb_p, atp.num_grps]], offset=bound_offset),
             )
-            nisa.tensor_tensor(dst=bufs.range_sel_ubs, data1=bufs.range_sel_ubs, data2=tmp_buffer, op=nl.minimum)
+            nisa.tensor_tensor(dst=bufs.range_sel_ubs, data1=bufs.range_sel_ubs, data2=tmp_buffer, op=nl.minimum, **_pin("v"))
 
         # Create range select lower bounds for sliding window
         if ac.use_swa:
@@ -1959,8 +1968,7 @@ def _setup_range_select_bounds(
                     bufs.range_sel_lbs,
                     bufs.range_sel_ubs,
                     op0=nl.add,
-                    operand0=-(ac.sliding_window - 1.0),
-                )
+                    operand0=-(ac.sliding_window - 1.0), **_pin("v"))
 
     # Setup prefix caching bounds
     if ac.is_prefix_caching:
@@ -1972,7 +1980,7 @@ def _setup_range_select_bounds(
         prior_used_len_sb = allocator.alloc_sbuf_tensor(shape=(atp.sb_p, 1), dtype=nl.float32)
         if is_sbuf_tensor(prior_used_len):
             # tensor_copy here does the cast from int32 -> fp32
-            nisa.tensor_copy(dst=prior_used_len_sb[0, 0], src=prior_used_len)
+            nisa.tensor_copy(dst=prior_used_len_sb[0, 0], src=prior_used_len, **_pin("v"))
         else:
             # HBM tensor - allocate SBUF and dma_copy
             nisa.dma_copy(
@@ -1987,8 +1995,7 @@ def _setup_range_select_bounds(
             bufs.range_sel_ubs_prior[...],
             bufs.zero_bias_tensor[0 : atp.sb_p, 0:1].broadcast(dim=1, size=atp.num_grps),
             op0=nl.add,
-            operand0=prior_used_len_sb,
-        )
+            operand0=prior_used_len_sb, **_pin("v"))
 
         if ac.use_swa:
             bufs.range_sel_lbs_prior = allocator.alloc_sbuf_tensor(
@@ -2000,8 +2007,7 @@ def _setup_range_select_bounds(
                     bufs.range_sel_lbs_prior[...],
                     bufs.range_sel_lbs,
                     op0=nl.add,
-                    operand0=prior_used_len_sb,
-                )
+                    operand0=prior_used_len_sb, **_pin("v"))
             else:
                 kernel_assert(not ac.use_cp, "CP+SWA should have dynamic_sel_mask")
                 # in this case the SWA mask != yet incorporated via range_sel_lbs so we
@@ -2019,8 +2025,7 @@ def _setup_range_select_bounds(
                     op0=nl.add,
                     operand0=prior_used_len_sb,
                     op1=nl.add,
-                    operand1=-(ac.sliding_window - 1.0),
-                )
+                    operand1=-(ac.sliding_window - 1.0), **_pin("v"))
 
     # Setup kv_used_len bounds: dynamic upper bound on the active-K segment.
     # Restricted mode — no CP/SWA/sequence packing/prefix caching — so this
@@ -2037,7 +2042,7 @@ def _setup_range_select_bounds(
     if ac.has_kv_used_len:
         kv_used_len_sb = allocator.alloc_sbuf_tensor(shape=(atp.sb_p, 1), dtype=nl.float32)
         if is_sbuf_tensor(kv_used_len):
-            nisa.tensor_copy(dst=kv_used_len_sb[0, 0], src=kv_used_len)
+            nisa.tensor_copy(dst=kv_used_len_sb[0, 0], src=kv_used_len, **_pin("v"))
         else:
             nisa.dma_copy(
                 dst=kv_used_len_sb[0, 0],
@@ -2052,8 +2057,7 @@ def _setup_range_select_bounds(
             op0=nl.add,
             operand0=kv_used_len_sb,
             op1=nl.add,
-            operand1=-1.0,
-        )
+            operand1=-1.0, **_pin("v"))
 
     # If using SWA and CP, compute K load offset = max(0, cp_offset - sliding_window + 1)
     # Also adjust range select bounds because K seqlen now does not start from 0
@@ -2066,24 +2070,21 @@ def _setup_range_select_bounds(
             op0=nl.add,
             operand0=-(atp.seqlen_k_active_updated - ac.seqlen_q),
             op1=nl.maximum,
-            operand1=0.0,
-        )
+            operand1=0.0, **_pin("v"))
         bufs.k_offset_sb_u32 = allocator.alloc_sbuf_tensor(shape=(1, 1), dtype=nl.uint32)
-        nisa.tensor_copy(bufs.k_offset_sb_u32[0, 0], k_offset_sb[0, 0])
+        nisa.tensor_copy(bufs.k_offset_sb_u32[0, 0], k_offset_sb[0, 0], **_pin("v"))
 
         # Adjust range select bounds
         nisa.tensor_scalar(
             bufs.range_sel_lbs[...],
             bufs.range_sel_lbs,
             op0=nl.subtract,
-            operand0=k_offset_sb,
-        )
+            operand0=k_offset_sb, **_pin("v"))
         nisa.tensor_scalar(
             bufs.range_sel_ubs[...],
             bufs.range_sel_ubs,
             op0=nl.subtract,
-            operand0=k_offset_sb,
-        )
+            operand0=k_offset_sb, **_pin("v"))
 
 
 def _allocate_attention_buffers(
@@ -2638,7 +2639,7 @@ def _load_q_tile(q, out, tp_q, batch_id, grp_i, seqlen_offset, load_dtype, sbuf_
                         ),
                     )
 
-                    nisa.tensor_copy(dst_buf[:d, :num_p], buffer[:d, :num_p])
+                    nisa.tensor_copy(dst_buf[:d, :num_p], buffer[:d, :num_p], **_pin("v"))
             else:
                 # Use NC transpose
                 kernel_assert(
@@ -2662,7 +2663,7 @@ def _load_q_tile(q, out, tp_q, batch_id, grp_i, seqlen_offset, load_dtype, sbuf_
 
                 nisa.nc_transpose(psum_buf[:d, :num_p], loaded[:num_p, :d])
                 num_f = min(seqlen - seqlen_offset, _Q_GRP_SZ)
-                nisa.tensor_copy(dst_buf[:d, :num_f], psum_buf[:d, :num_f])
+                nisa.tensor_copy(dst_buf[:d, :num_f], psum_buf[:d, :num_f], **_pin("v"))
     else:
         _, actual_d, seqlen = q.shape
         d_tile_size = out[0][0].shape[0]
@@ -2811,7 +2812,7 @@ def _load_k_tile(
                             ),
                         )
 
-                        nisa.tensor_copy(dst_buf[:d, :num_p], buffer[:d, :num_p])
+                        nisa.tensor_copy(dst_buf[:d, :num_p], buffer[:d, :num_p], **_pin("v"))
                 else:  # not use_dma_tp
                     num_pe_tps = _K_TILE_SZ // sb_p  # number of transposes (4)
                     loaded = local_allocator.alloc_sbuf_tensor(shape=(sb_p, num_pe_tps, d), dtype=load_dtype)
@@ -2831,8 +2832,7 @@ def _load_k_tile(
                                     ind_offset,
                                     load_offset,
                                     nl.add,
-                                    seqlen_offset + tp_idx * sb_p,
-                                )
+                                    seqlen_offset + tp_idx * sb_p, **_pin("v"))
                                 loaded_dst_pat = loaded.ap(
                                     pattern=[[num_pe_tps * d, num_p], [1, d]],
                                     offset=tp_idx * d,
@@ -2893,8 +2893,7 @@ def _load_k_tile(
                         num_f = min(seqlen - seqlen_offset, n)
                         nisa.tensor_copy(
                             dst_buf[:d, :num_f],
-                            psum_buf.reshape((d, _K_TILE_SZ))[:d, :num_f],
-                        )
+                            psum_buf.reshape((d, _K_TILE_SZ))[:d, :num_f], **_pin("v"))
     else:  # no tp k
         for tile in range(num_tiles):
             # for APC we need to use either k or k_prior and appropriately adjust sequence length and other quantities
@@ -2918,7 +2917,7 @@ def _load_k_tile(
                         # NOTE: NKI is incapable of handling both dynamic and constant offsets in IndirectLoad
                         ind_offset = local_allocator.alloc_sbuf_tensor(shape=(1, 1), dtype=nl.uint32)
                         sbuf_addr_max = max(sbuf_addr_max, local_allocator.get_current_address())
-                        nisa.tensor_scalar(ind_offset, load_offset, nl.add, seqlen_offset)
+                        nisa.tensor_scalar(ind_offset, load_offset, nl.add, seqlen_offset, **_pin("v"))
 
                         out_dst_pat = dst_buf.ap(pattern=[[stride_f, d], [1, num_f]], offset=0)
                         k_src_pat = k.ap(
@@ -3073,7 +3072,7 @@ def _load_q_impl(
                     d = min(atp.d_tile_size_par_dim, ac.d - d_tile * atp.d_tile_size_par_dim)
                     q_tile = bufs.q_sb[grp_i // atp.num_q_grps_per_load][d_tile][:d, :num_f]
                     if bufs.k_scale_sb is None:
-                        nisa.tensor_scalar(dst=q_tile, data=q_tile, op0=nl.multiply, operand0=ac.q_prescale)
+                        nisa.tensor_scalar(dst=q_tile, data=q_tile, op0=nl.multiply, operand0=ac.q_prescale, **_pin("v"))
                     else:
                         nisa.tensor_scalar(
                             dst=q_tile,
@@ -3081,8 +3080,7 @@ def _load_q_impl(
                             op0=nl.multiply,
                             operand0=bufs.k_scale_sb[:d, :],
                             op1=nl.multiply,
-                            operand1=ac.q_prescale,
-                        )
+                            operand1=ac.q_prescale, **_pin("v"))
 
 
 def _qk_and_max_impl(
@@ -3154,21 +3152,18 @@ def _update_max_impl(
                 nl.copy,
                 bufs.mm1_running_max[:, grp_i],
                 scale=-1.0,
-                bias=bufs.zero_bias_tensor,
-            )
+                bias=bufs.zero_bias_tensor, **_pin("s"))
             nisa.tensor_tensor(
                 bufs.mm1_running_max[:, grp_i],
                 bufs.mm1_running_max[:, grp_i],
                 bufs.mm1_section_max[grp_i],
-                op=nl.minimum,
-            )
+                op=nl.minimum, **_pin("v"))
             nisa.activation(
                 bufs.flash_attn_correction_factor[grp_i][:, 0],
                 nl.exp,
                 bufs.prev_mm1_running_max[grp_i],
                 bias=bufs.mm1_running_max[:, grp_i],
-                scale=1.0,
-            )
+                scale=1.0, **_pin("s"))
 
 
 @dataclass
@@ -3332,8 +3327,7 @@ def _exp_impl(
             exp_max_tile,
             bufs.mm1_running_max[:num_p, grp_i : grp_i + 1],
             op0=nl.multiply,
-            operand0=-1.0,
-        )
+            operand0=-1.0, **_pin("v"))
 
     # Precompute each exp tile's selection once (shared by the loop below) and chain the fused
     # sum: reset on the first executed tile, accumulate on the rest, single read-out on the last.
@@ -3381,6 +3375,14 @@ def _exp_impl(
                 else None
             )
             exp_reduce_cmd = nisa.reduce_cmd.reset_reduce if is_first_exp else nisa.reduce_cmd.reduce
+            if NO_EXP_CHAIN:
+                # every tile its own sum (slot per tile, summed in slot order by the tensor_reduce below): the
+                # chained accumulator's order followed the program's schedule, so the same call summed a row in
+                # a different order in different programs
+                exp_reduce_res = bufs.exp_partial_sum[grp_i][
+                    :num_p, large_tile_idx * atp.num_exp_insts_per_large_tile + exp_tile_idx
+                ]
+                exp_reduce_cmd = nisa.reduce_cmd.reset_reduce
             if use_vector_exp:
                 nisa.exponential(
                     dst=bufs.exp_sb[grp_i][large_tile_idx][:num_p, nl.ds(exp_tile_idx * atp.exp_inst_elems, num_f)],
@@ -3399,8 +3401,7 @@ def _exp_impl(
                     reduce_op=nl.add,
                     reduce_cmd=exp_reduce_cmd,
                     reduce_res=exp_reduce_res,
-                    bias=bufs.mm1_running_max[:num_p, grp_i],
-                )
+                    bias=bufs.mm1_running_max[:num_p, grp_i], **_pin("s"))
 
             # Step 2: Perform DMA transpose
             num_f_outer = num_f // atp.sb_p
@@ -3471,8 +3472,7 @@ def _exp_impl(
             bufs.exp_partial_sum[grp_i][:, frs_sink_idx],
             op=nl.exp,
             data=bufs.sink_sb,
-            bias=bufs.mm1_running_max[:, grp_i],
-        )
+            bias=bufs.mm1_running_max[:, grp_i], **_pin("s"))
 
 
 def _pv_impl(
@@ -3576,16 +3576,14 @@ def _write_back_impl(
         if sp.section_idx > 0:
             nisa.tensor_copy(
                 bufs.prev_exp_running_sum[grp_i][...],
-                bufs.exp_running_sum[:, grp_i],
-            )
+                bufs.exp_running_sum[:, grp_i], **_pin("v"))
             nisa.tensor_scalar(
                 bufs.exp_running_sum[:, grp_i],
                 bufs.prev_exp_running_sum[grp_i][:, 0],
                 nl.multiply,
                 bufs.flash_attn_correction_factor[grp_i],
                 op1=nl.add,
-                operand1=bufs.exp_section_sum[grp_i],
-            )
+                operand1=bufs.exp_section_sum[grp_i], **_pin("v"))
         if not ac.skip_output_normalization:
             if (sp.section_idx == atp.num_sections - 1) or is_last_section_with_compute:
                 nisa.reciprocal(
@@ -3648,20 +3646,17 @@ def _write_back_impl(
                     )
                     nisa.tensor_copy(
                         bufs.tp_flash_attn_correction_factor_sb[grp_i][d_tile][:d, :num_f],
-                        bufs.tp_flash_attn_correction_factor_psum[grp_i][d_tile][:d, :num_f],
-                    )
+                        bufs.tp_flash_attn_correction_factor_psum[grp_i][d_tile][:d, :num_f], **_pin("v"))
                     nisa.tensor_tensor(
                         bufs.mm2_prev_output_scaled[grp_i][d_tile][:d, :num_f],
                         bufs.mm2_prev_output[grp_i][d_tile][:d, :num_f],
                         bufs.tp_flash_attn_correction_factor_sb[grp_i][d_tile][:d, :num_f],
-                        nl.multiply,
-                    )
+                        nl.multiply, **_pin("v"))
                     nisa.tensor_tensor(
                         bufs.mm2_accum_flash_attn[grp_i][d_tile][:d, :num_f],
                         bufs.mm2_prev_output_scaled[grp_i][d_tile][:d, :num_f],
                         bufs.mm2_sb[grp_i][d_tile][:d, :num_f],
-                        nl.add,
-                    )
+                        nl.add, **_pin("v"))
                 else:
                     prev_dst_pat = bufs.mm2_prev_output[grp_i][d_tile].ap(pattern=[[d, num_p], [1, d]], offset=0)
                     o_src_pat = o.ap(
@@ -3721,14 +3716,12 @@ def _scale_reciprocal_write_back_impl(
             )
             nisa.tensor_copy(
                 bufs.tp_exp_sum_reciprocal_sb[grp_i][d_tile][:d, :num_f],
-                bufs.tp_exp_sum_reciprocal_psum[grp_i][d_tile][:d, :num_f],
-            )
+                bufs.tp_exp_sum_reciprocal_psum[grp_i][d_tile][:d, :num_f], **_pin("v"))
             nisa.tensor_tensor(
                 bufs.mm2_final[grp_i][d_tile][:d, :num_f],
                 src_buf[:d, :num_f],
                 bufs.tp_exp_sum_reciprocal_sb[grp_i][d_tile][:d, :num_f],
-                nl.multiply,
-            )
+                nl.multiply, **_pin("v"))
         else:
             nisa.tensor_scalar(
                 bufs.mm2_final[grp_i][d_tile][:num_p, :d],
@@ -4185,8 +4178,7 @@ def _qk_and_max_large_tile_impl(
         elif diagonal_sel_mask:  # static diagonal mask
             nisa.tensor_copy(
                 mm1_copy_sb_tile[:num_p, :num_f],
-                mm1_psum_tile[:num_p, :num_f],
-            )
+                mm1_psum_tile[:num_p, :num_f], **_pin("v"))
             nisa.affine_select(
                 mm1_affine_select_output_tile[:num_p, :num_f],
                 pattern=[[-1, num_f]],
@@ -4230,8 +4222,7 @@ def _qk_and_max_large_tile_impl(
                     dst=mm1_masked_tile[:num_p, nl.ds(k_tile_idx * _K_TILE_SZ, num_f)],
                     data=k_threshold_tile,
                     op0=nl.greater,
-                    operand0=adjusted_ub,
-                )
+                    operand0=adjusted_ub, **_pin("v"))
 
                 # SWA: also mask positions below lower bound
                 if ac.use_swa and bufs.range_sel_lbs is not None:
@@ -4491,9 +4482,9 @@ def _pv_large_tile_impl(
                 psum = mm2_psum_tile[d_tile][:num_p, :]
 
             if accumulate_into_sb:
-                nisa.tensor_tensor(dst, dst, psum, nl.add)
+                nisa.tensor_tensor(dst, dst, psum, nl.add, **_pin("v"))
             else:
-                nisa.tensor_copy(dst, psum)
+                nisa.tensor_copy(dst, psum, **_pin("v"))
 
 
 def _has_any_compute_causal(q_grp: int, k_start_pos: int, ac: AttnConfig, num_grps: int = 1):

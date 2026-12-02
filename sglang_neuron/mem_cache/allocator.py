@@ -269,6 +269,22 @@ class NeuronPagedTokenToKVPoolAllocator(PageSetFreeMixin, PagedTokenToKVPoolAllo
         super().merge_and_sort_free()
         self._staged_launches = []
 
+    def queue_staged(self) -> bool:
+        """Move every staged page to the free list's tail, sorted, keeping the free list's order: the pages are handed
+        out after every page already free, which a merge (sorting the free and staged pages together) would not keep.
+        The cross-node prefill's lookahead (models/ergo/serve/xnode.next_pages) calls it to fix the order of the pages
+        it describes ahead, so a page staged later (a radix eviction) never overtakes one. False on a launch-guarded
+        allocator (a disaggregated decode), whose staged pages wait for launches (merge_and_sort_free)."""
+        if getattr(self, "launch_guarded", False):
+            return False
+        if self.staged_pages:
+            staged, _ = torch.sort(torch.cat(self.staged_pages))
+            self.free_pages = torch.cat((self.free_pages, staged))
+            self.staged_pages = []
+            self.num_staged_pages = 0
+            self._staged_launches = []
+        return True
+
     def _merge_staged(self, take: list) -> None:
         """Move the staged batches ``take`` marks to the free list, sorted as SGLang's merge sorts it."""
         taken = [pages for pages, moved in zip(self.staged_pages, take) if moved]

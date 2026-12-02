@@ -31,6 +31,7 @@ from __future__ import annotations
 import collections
 import functools
 import logging
+import os
 import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -69,6 +70,16 @@ def configure(width: int, inline_results: bool = False, pp=None, host_ids: bool 
     # and one cross-thread wake less per step on every rank. A prefill polls its results' query() and keeps the copy
     # thread.
     _inline_results["on"] = bool(inline_results)
+
+
+def prefill_inline_results(environ=os.environ) -> bool:
+    """``SGLANG_NEURON_PREFILL_INLINE_RESULTS=1``: a result that is not read inline (``configure``), and has a launch
+    event, is read by its CompletionEvent's query() on the polling thread once the launch has finished, instead of
+    on the copy thread. The PD prefill's overlap loop polls query() on every rank (the MIN of the TP group) while it
+    takes input; its copy thread, woken when the launch retires, then contends for the GIL with that loop and
+    finished ~8 ms after the device (Ergo, TP 128, 300-token prompts). Read on the polling thread, the result is
+    ready ~2 ms after the device. Off by default."""
+    return environ.get("SGLANG_NEURON_PREFILL_INLINE_RESULTS", "") == "1"
 
 
 class SeamTokenInbox:
@@ -438,6 +449,8 @@ class CompletionEvent:
     def __init__(self, *args, **kwargs):
         self.future = None
         self.run = None  # an inline result: the copy synchronize() runs once on the calling thread
+        # an inline result that query() may also run: whether its launch has finished (prefill_inline_results)
+        self.ready = None
         self.recorded = False
         self.error = None  # the inline copy's failure, raised by every later synchronize() as a future's is
 
@@ -461,7 +474,15 @@ class CompletionEvent:
 
     def query(self):
         if self.run is not None:
-            return False
+            if self.ready is None or not self.ready():
+                return False
+            # the launch finished: the copy runs here, once, without waiting on the device; a failure is kept for
+            # the result's synchronize() to raise, as a failed future's done() is true and its result() raises
+            try:
+                self.synchronize()
+            except Exception:
+                pass
+            return True
         return self.future.done() if self.future is not None else self.recorded
 
     def wait(self, *args, **kwargs):
@@ -777,7 +798,9 @@ def _copy_result(original_fn, self, return_logprob, return_hidden_states=True):
     if pending is None:
         return original_fn(self, return_logprob, return_hidden_states)
     global _copy_executor
-    if _copy_executor is None and not _inline_results["on"]:
+    launched = getattr(pending, "launch_event", None)
+    ready = launched.query if launched is not None and prefill_inline_results() else None
+    if _copy_executor is None and not _inline_results["on"] and ready is None:
         _copy_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="neuron-output")
     event = CompletionEvent()
     self.copy_done = event
@@ -788,6 +811,8 @@ def _copy_result(original_fn, self, return_logprob, return_hidden_states=True):
 
     if _inline_results["on"]:
         event.run = copy
+    elif ready is not None:
+        event.run, event.ready = copy, ready
     else:
         event.future = _copy_executor.submit(copy)
 

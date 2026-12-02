@@ -13,6 +13,7 @@ A model's README gives its layout, the launch commands and the accuracy check; t
 | DeepSeek-V2-Lite | [deepseek_v2_lite](deepseek_v2_lite/) | one prefill and five decode servers | TP4 |
 | Qwen3.5-397B-A17B | [qwen35](qwen35/) | one prefill and one decode server, up to 256K tokens | - |
 | Kimi-K3 | [kimi_k3](kimi_k3/) | one prefill server and a decode server over two nodes, up to 1M tokens (three nodes) | - |
+| Ergo (MXFP4) | [ergo](ergo/) | one prefill and one decode server, up to 128K tokens as scripted (1M served) | one trn3.48xlarge, TP128 |
 | Wan2.2-T2V-A14B (text to video) | [wan22](wan22/) | - | one trn2.48xlarge, SGLang Diffusion |
 
 The other diffusion pipelines (FLUX.1-dev, FLUX.3-Action, MiniMax-H3, LingBot-World-V2) run in the image as their

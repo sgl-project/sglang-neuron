@@ -325,6 +325,7 @@ def register() -> None:
     from sglang_neuron import serving_policy
 
     register_launch_hooks()
+    _register_checkpoint_configs()
     if serving_policy.ENV_KEY not in os.environ:
         return  # the launching process, before its platform defaults resolve the launch
     try:
@@ -332,6 +333,15 @@ def register() -> None:
     except Exception as exc:
         logger.critical("sglang_neuron: runtime registration failed", exc_info=True)
         raise SystemExit(f"sglang_neuron: runtime registration failed ({type(exc).__name__}: {exc})") from exc
+
+
+def _register_checkpoint_configs() -> None:
+    """Config types of served checkpoints that Transformers does not know (an Ergo config.json ships no configuration
+    code): registered with AutoConfig in every process, the launching one included, since SGLang reads the checkpoint
+    config while it resolves the server args, before any model hook runs."""
+    from sglang_neuron.models.ergo import launch as ergo_launch
+
+    ergo_launch.prepare_process()
 
 
 def _register() -> None:
@@ -442,6 +452,10 @@ def _register() -> None:
     from sglang_neuron.managers import host_loop
 
     host_loop.register_hooks(HookRegistry, HookType.AROUND)
+    # an Ergo cross-node prefill head serves its tail's spans from the scheduler's idle loop (stdlib + numpy import)
+    from sglang_neuron.models.ergo.serve import xnode
+
+    xnode.register_hooks(HookRegistry, HookType.AROUND)
     if policy.request_broadcast_shm and not policy.dp_identity:
         # under the DP identity its control fence owns the broadcast
         from sglang_neuron.distributed.request_broadcast import broadcast_reqs_with_message_queue

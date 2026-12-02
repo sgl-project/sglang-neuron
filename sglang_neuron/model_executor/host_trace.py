@@ -25,6 +25,8 @@ argument:
   seam_seen   PP stage, with seam_wait: first drain holding the notification to first holding
               the commit (an instant if it came first, or with 0009) arg: kind and step
   fence       inside submit: program-switch fence's sync and meeting arg: old->new NEFF
+  dev         a graph launch on the device (SGLANG_NEURON_HOST_TRACE_DEVICE=1): from the launch's after_launch to its
+              event's completion as a watcher thread polls it (~0.1 ms)     arg: the thread's launch number
 A batch is P<requests>x<tokens> (extend), D<rows> (decode), I (idle) or - (none). Rows are buffered and written right
 after an asynchronous launch (managers.host_loop.run_batch), so the trace adds no I/O to the critical path of a step;
 a stretch without async launches that buffers HARD_ROWS rows writes them where it is. An idle loop trims its own rows:
@@ -118,7 +120,52 @@ class HostTrace:
             logger.warning("[neuron] host trace %s stopped: %s", self.path, e)
 
 
+class LaunchWatch:
+    """The device side of the timeline (SGLANG_NEURON_HOST_TRACE_DEVICE=1): a daemon thread polls each launch's event
+    in launch order and adds a ``dev`` row from the launch (after_launch) to the poll that saw it complete. Graphs run
+    in launch order on the default stream, so a launch's device interval is [max(its row's start, the previous row's
+    end), its row's end]; a gap between the previous end and a start is the device idle on the host."""
+
+    POLL_S = 1e-4
+
+    def __init__(self, tr):
+        import collections
+
+        self.tr = tr
+        self.queue = collections.deque()
+        self.cv = threading.Condition()
+        threading.Thread(target=self._run, name="sgn-launch-watch", daemon=True).start()
+
+    def launched(self, event, number: int) -> None:
+        with self.cv:
+            self.queue.append((event, time.time_ns(), number))
+            self.cv.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self.cv:
+                while not self.queue:
+                    self.cv.wait()
+                event, t0, number = self.queue[0]
+            try:
+                while not event.query():
+                    time.sleep(self.POLL_S)
+            except Exception as e:  # noqa: BLE001 - a profiling aid never takes the server down
+                logger.warning("[neuron] launch watch stopped: %r", e)
+                return
+            self.tr.add("dev", t0, time.time_ns(), number)
+            with self.cv:
+                self.queue.popleft()
+
+
 _trace = None
+_watch = None
+
+
+def launch_watch():
+    """The device-completion watcher of this process's trace, or None (no trace, or SGLANG_NEURON_HOST_TRACE_DEVICE
+    unset)."""
+    return _watch
 
 
 def trace():
@@ -143,6 +190,9 @@ def start(rank, tp_rank=None) -> None:
     if ranks is not None and tp_rank not in ranks:
         return
     _trace = HostTrace(directory, rank)
+    if envs.host_trace_device():
+        global _watch
+        _watch = LaunchWatch(_trace)
 
 
 def describe(batch) -> str:

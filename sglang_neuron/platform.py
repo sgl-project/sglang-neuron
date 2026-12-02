@@ -155,9 +155,11 @@ def refuse_unserved(server_args, spec=None) -> None:
         "--enable-hierarchical-cache with --pp-size above 1":
             bool(getattr(server_args, "enable_hierarchical_cache", False)) and _int(server_args, "pp_size") > 1
             and not hybrid_hicache,
+        # (and for a model whose pool builds its own host pool over whole chunk pages, ModelSpec.chunk_keyed_hicache)
         "--enable-hierarchical-cache with --radix-cache-backend neuron-chunk":
             bool(getattr(server_args, "enable_hierarchical_cache", False))
-            and getattr(server_args, "radix_cache_backend", None) == "neuron-chunk" and not hybrid_hicache,
+            and getattr(server_args, "radix_cache_backend", None) == "neuron-chunk" and not hybrid_hicache
+            and not getattr(spec, "chunk_keyed_hicache", False),
         # torch-memory-saver pauses CUDA allocations only; the KV pools and weights are torch-neuronx's
         "--enable-memory-saver": bool(getattr(server_args, "enable_memory_saver", False)),
         # the graphs return sampled tokens, but every forward of an embedding server needs pooled hidden states

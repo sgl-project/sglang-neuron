@@ -788,7 +788,12 @@ class NeuronCpHostKVPool(NeuronHostKVPool):
 
 
 def host_pool_cls(original, buffer_info):
-    """hybrid_pool_assembler.get_mha_host_pool_cls: the Neuron host pool for a Neuron pool's buffers."""
+    """hybrid_pool_assembler.get_mha_host_pool_cls: the Neuron host pool for a Neuron pool's buffers. A model pool
+    whose buffer info names its own host pool class (``neuron_host_pool``: a pool over the model's own caches, e.g.
+    models/ergo/serve/hicache.py) gets that class."""
+    own = getattr(buffer_info, "neuron_host_pool", None)
+    if own is not None:
+        return own
     k = buffer_info.buffers.k
     if len(k) and k[0].device.type == "neuron":
         if 0 < _row_tokens(buffer_info) < buffer_info.page_size:

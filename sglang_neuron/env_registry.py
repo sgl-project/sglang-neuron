@@ -32,6 +32,45 @@ KNOBS: dict = {
     "SGLANG_NEURON_GLM52_POINT": CONFIG,
     "SGLANG_NEURON_GLM52_MTP_SYNTHETIC_AL": BENCHMARK,
     "SGLANG_NEURON_GLM52_ATTN_W8": CONFIG,
+    # Ergo (models/ergo): the packed weights (pack_model.py + head / emb shards) and the checkpoint's config type
+    "SGLANG_NEURON_ERGO_PACK": CONFIG,
+    "SGLANG_NEURON_ERGO_MODEL_TYPE": CONFIG,
+    # the decode step's routed-expert layout (ep | tp) and the expert-TP pack (models/ergo/pack_dec.py)
+    "SGLANG_NEURON_ERGO_DECODE_MOE": CONFIG,
+    "SGLANG_NEURON_ERGO_DECODE_PACK": CONFIG,
+    # the small (T = 8192) prefill program for short prompts (1 | 0; models/ergo/launch.apply_defaults decides)
+    "SGLANG_NEURON_ERGO_SMALL_PREFILL": CONFIG,
+    # the resume program (spans of 4096 / 8192 from any 1024-aligned start; 1 | 0, launch.apply_defaults decides) and
+    # the partial-page entries beside the chunk-keyed tree it reads (a count; mem_cache/partial_pages.py)
+    "SGLANG_NEURON_ERGO_RESUME": CONFIG,
+    "SGLANG_NEURON_ERGO_PARTIAL_PAGES": CONFIG,
+    # the chunk-keyed tree's eviction order with partial entries (1: the tree's pages first, the default with HiCache;
+    # 0: the entries first) and a log of the entries' offers, lookups and evictions (mem_cache/chunk_keyed_tree.py)
+    "SGLANG_NEURON_PARTIAL_EVICT_LAST": CONFIG,
+    "SGLANG_NEURON_PARTIAL_DEBUG": CONFIG,
+    # the PD prefill's per-segment send of a prompt's last page and ring while its forward runs (models/ergo/pd/
+    # early_send; 1 | 0), the handoff's checksum proof (a directory; models/ergo/pd/checksum) and a forced cache slot
+    # (serve/pools.force_slot)
+    "SGLANG_NEURON_ERGO_PD_EARLY_SEND": CONFIG,
+    # an Ergo prefill forward whose MoE left out routes runs again on the safe spans (models/ergo/serve/runtime.py)
+    "SGLANG_NEURON_ERGO_MOE_RECOVER": CONFIG,
+    # the cross-node prefill (models/ergo/serve/xnode.py): this node's stage (head | tail | index), the upstream stages'
+    # addresses, the base port and the stages' segment boundaries; the landing crc32 check, the peer waits, the merge and
+    # a test knob forcing wrong lookahead guesses
+    "SGLANG_NEURON_ERGO_XNODE": CONFIG,
+    "SGLANG_NEURON_ERGO_XNODE_PEER": CONFIG,
+    "SGLANG_NEURON_ERGO_XNODE_PORT": CONFIG,
+    "SGLANG_NEURON_ERGO_XNODE_SPLIT": CONFIG,
+    "SGLANG_NEURON_ERGO_XNODE_MERGE": CONFIG,
+    "SGLANG_NEURON_ERGO_XNODE_CRC": DEBUG,
+    "SGLANG_NEURON_ERGO_XNODE_TIMEOUT_S": DEBUG,
+    "SGLANG_NEURON_ERGO_XNODE_DEPTH": DEBUG,
+    "SGLANG_NEURON_ERGO_XNODE_MISGUESS": DEBUG,
+    "SGLANG_NEURON_ERGO_XNODE_EXPERIMENTAL": DEBUG,
+    # a PD prefill's step result read on the polling thread once its launch finished (model_executor/async_execution)
+    "SGLANG_NEURON_PREFILL_INLINE_RESULTS": CONFIG,
+    "SGLANG_NEURON_ERGO_PD_CHECKSUM": DEBUG,
+    "SGLANG_NEURON_ERGO_FORCE_SLOT": DEBUG,
     # the Kimi-K3 prompt cache on the PD prefill (--radix-cache-backend kimi-prompt, mem_cache/kimi_prompt_backend):
     # its host tier, keep_previous, the chunk ends and the read-back of each page copy of a hit
     "SGLANG_NEURON_KIMI_PROMPT_HOST_SLOTS": CONFIG,
@@ -94,6 +133,7 @@ KNOBS: dict = {
     "SGLANG_NEURON_HOST_TRACE": DEBUG,
     "SGLANG_NEURON_HOST_TRACE_RANKS": DEBUG,
     "SGLANG_NEURON_HOST_TRACE_SPANS": DEBUG,
+    "SGLANG_NEURON_HOST_TRACE_DEVICE": DEBUG,
     "SGLANG_NEURON_WEIGHT_HASH_DIR": DEBUG,
     "SGLANG_NEURON_PP_BOUNDARY_DUMP_DIR": DEBUG,
     "SGLANG_NEURON_PP_BOUNDARY_DUMP_STEPS": DEBUG,

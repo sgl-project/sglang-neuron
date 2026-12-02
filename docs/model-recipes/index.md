@@ -30,5 +30,8 @@ needs and what its launch refuses.
 - [GLM-5.2](glm52.md): GLM-5.2-MXFP4, MLA with DeepSeek sparse attention, disaggregated only: a prefill of four
   TP32 or sixteen TP8 pipeline stages on the vendored prefill giga kernel in front of the vendored decode giga
   kernel at TP128, at 32 slots of 128k or 1M positions, with async MTP K7, on the pinned Neuron SDK 2.33.0.
+- [Ergo](ergo.md): `Amazon-FMR/Ergo`, a 64-layer MoE with sliding-window and global attention, on its own NKI
+  kernels at TP128 on one trn3 node: aggregated, P/D over NIXL with an expert-TP decode, and a cross-node prefill
+  for 1M-token prompts, with the chunk-keyed prefix cache and HiCache.
 
 [Onboarding a model](../model-dev/onboarding-models.md) covers adding one.

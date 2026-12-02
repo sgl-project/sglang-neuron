@@ -47,6 +47,11 @@ def host_trace_dir(environ=os.environ) -> str:
     return environ.get("SGLANG_NEURON_HOST_TRACE", "")
 
 
+def host_trace_device(environ=os.environ) -> bool:
+    """SGLANG_NEURON_HOST_TRACE_DEVICE=1: the host trace also records each graph launch's completion on the device."""
+    return environ.get("SGLANG_NEURON_HOST_TRACE_DEVICE", "") == "1"
+
+
 def host_trace_spans(environ=os.environ) -> list:
     """SGLANG_NEURON_HOST_TRACE_SPANS: dotted names of extra functions the host trace times, each on its own row."""
     return [name.strip() for name in environ.get("SGLANG_NEURON_HOST_TRACE_SPANS", "").split(",") if name.strip()]

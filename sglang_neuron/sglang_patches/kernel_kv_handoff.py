@@ -33,6 +33,16 @@ PREFILL_TARGETS = (
     (_NIXL, "NixlKVManager._add_remote_peer"),
     (_NIXL, "NixlKVManager.send_kvcache"),
 )
+# targets a hand-off may hook for a launch's options (``optional_decode_hooks()`` / ``optional_prefill_hooks()`` of the
+# hand-off module name the ones it takes): the decode's transfer commit, the prefill's bootstrap pop and the end of a
+# room
+OPTIONAL_DECODE_TARGETS = (
+    (_DECODE, "DecodeTransferQueue._commit_transfer_to_req"),
+)
+OPTIONAL_PREFILL_TARGETS = (
+    (_PREFILL, "PrefillBootstrapQueue.pop_bootstrapped"),
+    (_COMMON, "CommonKVManager.conclude_transfer"),
+)
 _RELIED_ON = (
     # the managers take the pool's layout before they register with peers, and map ranks after upstream's checks
     (_DECODE, "DecodePreallocQueue._init_kv_manager"),
@@ -73,25 +83,40 @@ def model_handoff() -> Optional[ModuleType]:
     return importlib.import_module(name) if name else None
 
 
-def _register(registry, around, targets, hooks, owner: str) -> None:
+def _register(registry, around, targets, hooks, owner: str, optional_targets=(), optional=None) -> None:
     from sglang_neuron.sglang_patches import source_guard
 
     missing = sorted(set(q for _, q in targets) - set(hooks))
     if missing:
         raise RuntimeError(f"the KV hand-off {owner} defines no hook for {missing}")
-    source_guard.check_pinned((*targets, *_RELIED_ON), __name__)
+    optional = dict(optional or {})
+    unknown = sorted(set(optional) - set(q for _, q in optional_targets))
+    if unknown:
+        raise RuntimeError(f"the KV hand-off {owner} hooks {unknown}, which are not optional hand-off targets")
+    taken = [(m, q) for m, q in optional_targets if q in optional]
+    source_guard.check_pinned((*targets, *taken, *_RELIED_ON), __name__)
     for module, qualname in targets:
         registry.register(f"{module}.{qualname}", hooks[qualname], around)
+    for module, qualname in taken:
+        registry.register(f"{module}.{qualname}", optional[qualname], around)
+
+
+def _optional(handoff: ModuleType, name: str) -> dict:
+    fn = getattr(handoff, name, None)
+    return fn() if fn is not None else {}
 
 
 def register_decode(registry, around, handoff: ModuleType) -> None:
     """The decode side of ``handoff``."""
-    _register(registry, around, DECODE_TARGETS, handoff.DECODE_HOOKS, handoff.__name__)
+    _register(registry, around, DECODE_TARGETS, handoff.DECODE_HOOKS, handoff.__name__, OPTIONAL_DECODE_TARGETS,
+              _optional(handoff, "optional_decode_hooks"))
 
 
 def register_prefill(registry, around, handoff: ModuleType) -> None:
     """The prefill side of ``handoff``, after every other hook on its peer registration and send."""
-    _register(registry, around, PREFILL_TARGETS, handoff.PREFILL_HOOKS, handoff.__name__)
+    _register(registry, around, PREFILL_TARGETS, handoff.PREFILL_HOOKS, handoff.__name__, OPTIONAL_PREFILL_TARGETS,
+              _optional(handoff, "optional_prefill_hooks"))
 
 
-__all__ = ["DECODE_TARGETS", "PREFILL_TARGETS", "model_handoff", "register_decode", "register_prefill"]
+__all__ = ["DECODE_TARGETS", "OPTIONAL_DECODE_TARGETS", "OPTIONAL_PREFILL_TARGETS", "PREFILL_TARGETS", "model_handoff",
+           "register_decode", "register_prefill"]

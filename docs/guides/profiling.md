@@ -170,6 +170,7 @@ flowchart LR
 | `launch` | building and launching a step and, for a synchronous step, waiting for its outputs; its batch is marked `+a` when the step was launched asynchronously: the launch returned without waiting for the step's outputs, so the host could go on while the device ran it |
 | `submit` | inside a launch, the graph call that submits the program |
 | `fence` | inside a submit, the program-switch fence's device sync and rank meeting |
+| `dev` | with `SGLANG_NEURON_HOST_TRACE_DEVICE=1`: one graph launch, from its launch to the moment a watcher thread saw its event complete (polled every 0.1 ms); graphs run in launch order, so a launch's device interval is [max(its start, the previous `dev` end), its end] and a gap between them is the device idle on the host |
 | `result` | processing a step's result |
 | `wait` | inside a result, waiting for an async step's outputs |
 | `finish` | inside a result, the finish-state handling of the batch's requests, summed into one row that starts with the result |

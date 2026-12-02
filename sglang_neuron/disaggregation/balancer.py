@@ -5,7 +5,11 @@ users run and the one the disaggregated e2e tests put in front of their servers.
 Routing. Each request goes to the prefill DP replica with the fewest outstanding prefills (a prefill server dispatches
 to replica ``bootstrap_room % dp_size``, so the balancer picks the replica by choosing the room) and to the decode
 server with the fewest requests in flight. A client's ``routed_dp_rank`` names a decode DP rank over every decode
-server in order, which the determinism check uses to reach every rank.
+server in order, which the determinism check uses to reach every rank. Session affinity: a request carrying a session
+header (``SESSION_HEADERS``, e.g. ``x-session-id``) goes to the prefill target and the decode server its session's
+first request went to (that one picked as above), so a multi-turn session's prefix stays in one prefill's radix cache
+and, with ``--disaggregation-decode-enable-radix-cache``, in one decode's; a second run (retry) picks afresh and the
+session follows it.
 
 Both halves are posted at once (SGLang's push protocol), and whichever fails first is the request's answer, so neither
 half waits out the other's bootstrap timeout. A streamed request does not wait for the prefill's answer: SGLang's chat
@@ -96,6 +100,8 @@ class Backends:
     decode_dp: List[int] = field(default_factory=list)
     outstanding: Dict[Tuple[int, int], int] = field(default_factory=dict)
     in_flight: Dict[int, int] = field(default_factory=dict)
+    prefill_of: Dict[str, Tuple[int, int]] = field(default_factory=dict)      # session -> prefill target
+    decode_of: Dict[str, int] = field(default_factory=dict)                   # session -> decode server
     retry: bool = True           # False under --no-retry
     retries: int = 0
     _sizes: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
@@ -117,11 +123,16 @@ class Backends:
                     sizes.append(max(1, len(_json(f"{url}/server_info", body, 503).get("internal_states") or [None])))
             self.prefill_dp, self.decode_dp = sizes[:len(self.prefill)], sizes[len(self.prefill):]
 
-    def pick_prefill(self) -> Tuple[int, int, Tuple[int, int]]:
-        """(prefill server, bootstrap room, target) for the least-loaded (server, replica) target."""
+    def pick_prefill(self, session: Optional[str] = None, fresh: bool = False) -> Tuple[int, int, Tuple[int, int]]:
+        """(prefill server, bootstrap room, target) for the least-loaded (server, replica) target, or the session's
+        own target (``fresh``: pick anew, and the session follows)."""
         targets = [(p, r) for p, dp in enumerate(self.prefill_dp) for r in range(dp)]
-        low = min(self.outstanding.get(t, 0) for t in targets)
-        target = random.choice([t for t in targets if self.outstanding.get(t, 0) == low])
+        target = self.prefill_of.get(session) if session and not fresh else None
+        if target not in targets:
+            low = min(self.outstanding.get(t, 0) for t in targets)
+            target = random.choice([t for t in targets if self.outstanding.get(t, 0) == low])
+            if session:
+                self.prefill_of[session] = target
         self.outstanding[target] = self.outstanding.get(target, 0) + 1
         server, replica = target
         dp = self.prefill_dp[server]
@@ -131,9 +142,9 @@ class Backends:
     def release(self, target: Tuple[int, int]) -> None:
         self.outstanding[target] = max(0, self.outstanding.get(target, 0) - 1)
 
-    def pick_decode(self, routed_dp_rank) -> Tuple[int, Optional[int]]:
+    def pick_decode(self, routed_dp_rank, session: Optional[str] = None, fresh: bool = False) -> Tuple[int, Optional[int]]:
         """(decode server, its DP rank or None) for a request: the server and rank a global ``routed_dp_rank`` names,
-        else the server with the fewest requests in flight."""
+        else the session's own server, else the server with the fewest requests in flight."""
         if routed_dp_rank is not None:
             total = sum(self.decode_dp)
             if not (isinstance(routed_dp_rank, int) and 0 <= routed_dp_rank < total):
@@ -145,8 +156,12 @@ class Backends:
                 routed_dp_rank -= dp
             decode, rank = server, routed_dp_rank
         else:
-            low = min(self.in_flight.get(d, 0) for d in range(len(self.decode)))
-            decode = random.choice([d for d in range(len(self.decode)) if self.in_flight.get(d, 0) == low])
+            decode = self.decode_of.get(session) if session and not fresh else None
+            if decode is None or not 0 <= decode < len(self.decode):
+                low = min(self.in_flight.get(d, 0) for d in range(len(self.decode)))
+                decode = random.choice([d for d in range(len(self.decode)) if self.in_flight.get(d, 0) == low])
+                if session:
+                    self.decode_of[session] = decode
             rank = None
         self.in_flight[decode] = self.in_flight.get(decode, 0) + 1
         return decode, rank
@@ -229,6 +244,7 @@ class _Request:
         self.auth = _authorization(headers)
         self.headers = {"Content-Type": "application/json", **session, **self.auth}
         self.retried = False
+        self.session = next(iter(session.values()), None)
         self.origin = origin
 
     def may_retry(self, failure: _Failure) -> bool:
@@ -252,10 +268,11 @@ class _Attempt:
     def __init__(self, request: _Request, retry_reason: Optional[_Failure] = None):
         self.request, self.retry_reason = request, retry_reason
         self.number = int(retry_reason is not None)
-        self.decode, self.decode_rank = backends.pick_decode(request.body.get("routed_dp_rank"))
+        fresh = self.number > 0
+        self.decode, self.decode_rank = backends.pick_decode(request.body.get("routed_dp_rank"), getattr(request, "session", None), fresh)
         self.released = self.finished = self.ended = False
         try:
-            self.server, self.room, self.target = backends.pick_prefill()
+            self.server, self.room, self.target = backends.pick_prefill(getattr(request, "session", None), fresh)
         except BaseException:
             self.finish()
             raise
