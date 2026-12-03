@@ -3,7 +3,6 @@
 cache, K in its packed layout, returning Q."""
 
 import nki
-import nki.language as nl
 import torch
 from nkilib.core.qkv.qkv import qkv
 from nkilib.core.utils.common_types import DtypeMode
@@ -12,7 +11,7 @@ from torch import Tensor
 from sglang_neuron.backend.stack import wrap_nki
 from sglang_neuron.ops.attention.attention_decode import swizzle_packed_k, unswizzle_packed_k
 from sglang_neuron.ops.attention.attention_decode_mask import P_MAX
-from sglang_neuron.utils.dtype_utils import FP8_CLAMP_MAX
+from sglang_neuron.utils.dtype_utils import FP8_CLAMP_MAX, nki_fp8_e4m3fn
 from sglang_neuron.utils.hardware_config import get_logical_nc_config
 from sglang_neuron.utils.neuron_utils import can_run_kernel
 
@@ -50,7 +49,7 @@ def qkv_proj(hidden: Tensor, *, qkv_weights: Tensor, bias: Tensor, d_head: int, 
         num_q_heads=num_q_heads, num_kv_heads=num_kv_heads, k_cache=k_cache, v_cache=v_cache,
         k_scale=k_scale.reshape(1, 1).expand(P_MAX, 1).contiguous(),
         v_scale=v_scale.reshape(1, 1).expand(P_MAX, 1).contiguous(), fp8_max=FP8_CLAMP_MAX, fp8_min=-FP8_CLAMP_MAX,
-        kv_dtype=nl.float8_e4m3fn, block_size=block_size, slot_mapping=slot_mapping,
+        kv_dtype=nki_fp8_e4m3fn(), block_size=block_size, slot_mapping=slot_mapping,
     )
 
 
