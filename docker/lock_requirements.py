@@ -2,8 +2,9 @@
 """Write the image's dependency locks, exact and hashed, so a build installs the same files every time and pip
 resolves nothing. Run by docker/lock_requirements.sh inside the Dockerfile's base image, with network access.
 
-- requirements-lock.txt: what SGLang's runtime set (tools/sglang_runtime_requirements.py) and SGLang Diffusion's
-  packages (docker/diffusion-requirements.txt) add to the base;
+- requirements-lock.txt: what SGLang's runtime set (tools/sglang_runtime_requirements.py), SGLang Diffusion's
+  packages (docker/diffusion-requirements.txt) and the image's own (docker/extra-requirements.txt: triton, Mooncake) add
+  to the base;
 - qa-requirements-lock.txt: what docker/qa-requirements.txt (the QA image's own requirements) adds on top of those;
 - torchvision-lock.txt: torchvision's CPU build;
 - wheel-build-lock.txt: the tools the two wheels are built with (docker/wheel-build-requirements.txt), resolved in an
@@ -37,6 +38,8 @@ PIP = [sys.executable, "-m", "pip"]
 BASE_CHANGES = {
     "tokenizers": "SGLang pins its own tokenizers",
     "huggingface-hub": "the tokenizers SGLang pins needs a newer huggingface-hub than the container's",
+    "python-dateutil": "botocore (SGLang's boto3) requires python-dateutil<3; the Neuron SDK 2.34.0 container ships 4.0.0, "
+                       "which only its pandas uses (pandas takes >=2.8.2)",
 }
 
 
@@ -212,6 +215,7 @@ def main() -> None:
             [sys.executable, str(args.repo / "tools/sglang_runtime_requirements.py"), str(sglang / "python")],
             check=True, capture_output=True, text=True).stdout.splitlines()
         runtime += requirement_lines(docker / "diffusion-requirements.txt")
+        runtime += requirement_lines(docker / "extra-requirements.txt")
         added = resolve(runtime, docker / "requirements-lock.txt", args.upgrade, upgrade_packages)
         problems = base_changes(added, base)
         if problems:

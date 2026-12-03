@@ -232,10 +232,10 @@ def register_hooks(registry, hook_type) -> None:
 def _set_nixl_progress_delay(delay_us: int) -> None:
     import importlib
 
-    import torch
+    from sglang_neuron.disaggregation.nixl_backend import nixl_backend_module
 
-    # NIXL's meta package imports the variant of the CUDA major the installed torch was built for
-    bind = importlib.import_module(f"nixl_cu{torch.version.cuda.split('.')[0]}._api").nixlBind
+    # NIXL's meta package imports the variant of the CUDA major the installed torch was built for (nixl_backend)
+    bind = importlib.import_module(f"{nixl_backend_module()}._api").nixlBind
     if getattr(bind, "_neuron_progress_delay", False):
         return
     agent = bind.nixlAgent
