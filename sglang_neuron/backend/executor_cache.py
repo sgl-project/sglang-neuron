@@ -194,6 +194,19 @@ def _prepare_inputs(original):
     return prepare
 
 
+def _noting_first_call(prepare):
+    """torch-neuronx 2.14.3.1's own _prepare_inputs, noting each executor's first call for the SPMD check (which the
+    binding cache's _prepare_inputs does on the older builds)."""
+    def prepare_noted(self, inputs, device_id):
+        prepared = prepare(self, inputs, device_id)
+        if "_sgn_noted" not in self.__dict__:
+            self._sgn_noted = True
+            spmd_check.note_first_call(self)
+        return prepared
+
+    return prepare_noted
+
+
 def _announcing(prepare):
     def announce(self, inputs, device_id):
         prepared = prepare(self, inputs, device_id)
@@ -300,7 +313,7 @@ def install() -> None:
                                f"{torch_pins.TORCH_NEURONX_BUILD} and 2.14.3.0.2115); re-validate "
                                "sglang_neuron/backend/executor_cache.py against this torch-neuronx")
     # 2.14.3.1 prepares only the inputs that need it itself: keep its method, announced for the program-switch fence
-    Executor._prepare_inputs = _announcing(Executor._prepare_inputs if native_prepare
+    Executor._prepare_inputs = _announcing(_noting_first_call(Executor._prepare_inputs) if native_prepare
                                            else _prepare_inputs(Executor._prepare_inputs))
     Executor._validate_copy_back_targets = _validate_copy_back_targets(Executor._validate_copy_back_targets)
     Executor._writeback_shadowed_aliases = _writeback_shadowed_aliases(Executor._writeback_shadowed_aliases)
