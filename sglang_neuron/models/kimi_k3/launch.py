@@ -176,7 +176,9 @@ def nixl_problems() -> list:
     try:
         import torch
 
-        variant = f"nixl_cu{torch.version.cuda.split('.')[0]}"
+        from sglang_neuron.disaggregation.nixl_backend import nixl_backend_module
+
+        variant = nixl_backend_module(torch.version.cuda)
         spec = importlib.util.find_spec(variant)
     except (ImportError, AttributeError, ValueError):
         spec = None

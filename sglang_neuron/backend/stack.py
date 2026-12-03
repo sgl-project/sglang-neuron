@@ -213,6 +213,29 @@ _COMPILER_ENV = ("NEURON_COMPILER_OPT_LEVEL", "NEURON_CC_FLAGS")
 # compiles every graph in one, and serving runs under fail_on_recompile.
 _COMPILER_ENV_DEFAULTS = {"NEURON_COMPILER_OPT_LEVEL": "-O1", "NEURON_CC_FLAGS": ""}
 _COMPILE_ENV_LOCK = threading.RLock()  # a scoped call may compile inside a warm-up's scope
+# neuronx-cc 2.29 (Neuron SDK 2.34.0) refuses a module that mixes the legacy float8_e4m3 with the OCP float8_e4m3fn
+# (NCC_EOCP001) and a trn2 module that returns float8_e4m3fn (NCC_EVRF051). Trn2 has no OCP e4m3fn
+# (torch_to_nki_dtype): the plugin's and nkilib's kernels write the legacy type, while torch-neuronx lowers
+# torch.float8_e4m3fn tensors (FP8 KV caches, FP8 checkpoints) to the OCP one, which the compilers before 2.29 took as
+# the legacy format. This option keeps that, storing float8_e4m3fn as float8_e4m3; the FP8 caches are clamped to its
+# range before they are written.
+FP8E4M3FN_AS_LEGACY_ARG = "--experimental-unsafe-fp8e4m3fn-as-fp8e4m3"
+_FP8E4M3FN_AS_LEGACY_COMPILER = (2, 29)
+
+
+def _fp8e4m3fn_args() -> list:
+    """[FP8E4M3FN_AS_LEGACY_ARG] for a trn2 target and a neuronx-cc that needs it, else []."""
+    import importlib.metadata as md
+
+    try:
+        version = tuple(int(p) for p in md.version("neuronx-cc").split(".")[:2])
+    except (md.PackageNotFoundError, ValueError):
+        return []
+    if version < _FP8E4M3FN_AS_LEGACY_COMPILER:
+        return []
+    if normalize_target_family(get_platform_target()) != "trn2":
+        return []
+    return [FP8E4M3FN_AS_LEGACY_ARG]
 
 
 def with_hlo_options(compiler_args: List[str], *, drop: tuple = (), add: tuple = ()) -> List[str]:
@@ -251,6 +274,7 @@ def torchneuronx_compiler_env(compiler_args: List[str]) -> dict:
         args.append(_HLO2TENSORIZER_ARG + SPLIT_FINDER_OPTION)
     if not any(arg.startswith(_MODEL_TYPE_ARG) for arg in args):
         args.append(GENERIC_MODEL_TYPE_ARG)
+    args += [arg for arg in _fp8e4m3fn_args() if arg not in args]
     return {"NEURON_COMPILER_OPT_LEVEL": level, "NEURON_CC_FLAGS": shlex.join(args)}
 
 
