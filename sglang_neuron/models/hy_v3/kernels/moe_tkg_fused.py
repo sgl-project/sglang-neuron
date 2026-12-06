@@ -53,7 +53,9 @@ _WKW = {}
 
 P = 128
 FP8_MAX = 240.0
-RING = 6
+# weight buffers in flight per stream. 14 on SDK 2.34: D-only TPOT -3.8% / -2.5% at 8 / 12 rows, level at 16; 20 is
+# slower (sglang_single_sdk234_tuning)
+RING = 14
 DN_COLS = 1024
 
 
