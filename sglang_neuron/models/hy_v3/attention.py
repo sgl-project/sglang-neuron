@@ -24,6 +24,7 @@ scale profile (``kv_scales.py``). Under ``--dcp-size D`` (an FP8 cache only) eac
 
 These paths run on a NeuronCore only."""
 
+import os
 from dataclasses import dataclass
 
 import nki
@@ -48,6 +49,14 @@ from sglang_neuron.utils.dtype_utils import FP8_CLAMP_MAX
 from sglang_neuron.utils.hardware_config import get_logical_nc_config
 from sglang_neuron.utils.weight_loader import SafetensorsWeightLoader, set_weight_loader
 from sglang_neuron.models.hy_v3.kernels import cp_sbuf
+
+
+def _kv_fp8():
+    """The NKI FP8 type the prefill QKV kernel writes the cache as: the one NKI compiles the torch float8_e4m3fn cache
+    as, Trn2's e4m3 under UNSAFE_FP8FNCAST=1 (launch.py) and OCP e4m3fn otherwise. neuronx-cc 2.29 (Neuron SDK 2.34)
+    rejects a graph mixing the two (NCC_EOCP001)."""
+    return nl.float8_e4m3 if os.environ.get("UNSAFE_FP8FNCAST") == "1" else nl.float8_e4m3fn
+
 
 cp_sbuf.install()  # before any decode trace
 
@@ -220,7 +229,7 @@ class Fp8Attention(Attention):
             # the prefill kernel quantizes by dividing by the scale it gets: the dequantization scale
             k_scale=self._scale_tensor(self.k_scale_float, P_MAX, x.device),
             v_scale=self._scale_tensor(self.v_scale_float, P_MAX, x.device),
-            fp8_max=FP8_CLAMP_MAX, fp8_min=-FP8_CLAMP_MAX, kv_dtype=nl.float8_e4m3fn, block_size=page,
+            fp8_max=FP8_CLAMP_MAX, fp8_min=-FP8_CLAMP_MAX, kv_dtype=_kv_fp8(), block_size=page,
             slot_mapping=slots.to(torch.int32).reshape(1, tokens),
         )
         q = q.view(tokens, self.num_heads, self.head_dim).transpose(0, 1)
