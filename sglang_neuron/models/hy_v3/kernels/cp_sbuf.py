@@ -13,14 +13,18 @@ all_gather takes SBUF tensors directly (2D, one free dimension, gathered on dim 
   batch rows, which are the only ones it reads;
 * the output's all_to_all (NKI has no SBUF all_to_all) becomes an SBUF all_reduce of every head's scaled partial,
   from which each rank keeps its own head with a one-hot of its DCP rank (``CTX["onehot"]``, [1, CP] fp32, a kernel
-  input set by the caller during the trace). Only without LNC batch sharding (both cores hold every row): a
-  batch-sharded bucket keeps nkilib's merge, whose one collective per rank runs through shared HBM.
+  input set by the caller during the trace). Each core reduces its own batch rows, then the two cores swap halves
+  (``sendrecv``) so both hold every row for the output projection. Before NKI 0.8 (Neuron SDK 2.34) a
+  batch-sharded bucket keeps nkilib's merge, whose one collective per rank runs through shared HBM: NKI 0.7 paired
+  ``sendrecv`` calls across ranks by pipe id, and on a PD decode under load a request joining the batch garbled
+  rows 4-7. NKI 0.8 pairs them by program order (its release notes), and the SBUF merge is clean there.
 
 install() swaps nkilib's two CP collective functions before the decode trace; any shape nkilib's own path would take differently
 (q_heads > 1) goes to the original."""
 
 import os
 
+import nki
 import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
@@ -28,6 +32,18 @@ import nki.language as nl
 MODE = os.environ.get("SGLANG_NEURON_HY3_CP_SBUF", "").strip().lower()
 _MODES = ("", "0", "qso")
 CTX = {}
+
+
+def _nki_at_least(major: int, minor: int) -> bool:
+    try:
+        v = tuple(int(x) for x in nki.__version__.split("+")[0].split(".")[:2])
+    except (AttributeError, ValueError):
+        return False
+    return v >= (major, minor)
+
+
+# the batch-sharded SBUF output merge: only where sendrecv pairs by program order (NKI 0.8, Neuron SDK 2.34)
+SHARDED_SBUF_MERGE = _nki_at_least(0, 8)
 _orig = {}
 
 
@@ -56,7 +72,7 @@ def _cp_output_sbuf(attn_sb, softmax_max, softmax_sum, CP, B, q_heads, d_head, S
     dtype = attn_sb.dtype
     BQS = B * H * S_tkg
     BQS_local = atp.s_active_bqh if atp is not None else BQS
-    if BQS_local < BQS:
+    if BQS_local < BQS and not SHARDED_SBUF_MERGE:
         # LNC batch sharding (a decode bucket of 8 rows or more): each core holds only its own rows, and an SBUF
         # collective is each core's own, so the cores of one rank would meet other ranks' cores in an order nothing
         # fixes; under load (a PD decode's KV transfers landing) a core reduced another core's rows and corrupted
@@ -65,7 +81,7 @@ def _cp_output_sbuf(attn_sb, softmax_max, softmax_sum, CP, B, q_heads, d_head, S
                                max_negated=max_negated, atp=atp, TC=TC, collective_mode=collective_mode)
     B_local = BQS_local // (H * S_tkg)
     pid = atp.bs_prg_id if atp is not None else 0
-    sharded = False
+    sharded = BQS_local < BQS
 
     # steps 1-3 of nkilib's merge (stats gather, correction, scale), the scaled rows kept in SBUF
     scaled = _scaled_rows_sbuf(attn_sb, softmax_max, softmax_sum, CP, B, H, d_head, S_tkg, BQS, BQS_local, dtype,
