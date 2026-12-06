@@ -65,10 +65,22 @@ runs nkilib's KV-parallel segmented attention, in 2048-token query segments over
 vendored `kernels/attention_kv_parallel_fp8.py` takes the two apart; the stock kernel is wrong past 1024), the decode
 `attention_block_tkg` with `CP = 8`.
 
-`SGLANG_NEURON_HY3_SPARSE_DECODE=<fraction>` (0.0625 below) makes the DCP decode block-sparse (`sparse.py`): each layer
+`SGLANG_NEURON_HY3_SPARSE_DECODE=<fraction>` (0.125 below) makes the DCP decode block-sparse (`sparse.py`): each layer
 keeps a min / max summary of every local KV page; every 8 layers a step scores the pages with the Quest bound and keeps
 the sink, recent and best pages, and the layers between reuse the choice. A bucket whose table is not wider than the
-kept pages attends densely. Under it a prefill chunk over a longer prior attends to 16384 of its prior tokens, picked by
+kept pages attends densely. A step keeps ceil(fraction x table pages) + 5 pages (1 sink, 2 recent, 2 for the step's own
+tokens), rounded up to a multiple of 32 (`sparse.kept_pages`). So for the decode context buckets of a TP64 DCP8 rank
+(96, 160 and 288 pages of 128 tokens: contexts up to 98k, 164k and 295k), 0.125 keeps 32 / 32 / 64 pages, the same as
+0.0625 except above 164k. A larger fraction costs the step: at 85k (96 pages), 64 kept pages (0.5) run as slow as dense.
+
+| fraction (pages kept of 96) | D-only TPOT at C=8 / 12 / 16 | MTP accepted length |
+| --- | --- | --- |
+| 0.0625 to 0.25 (32) | 16.14 / 18.26 / 19.6 ms | 2.21 |
+| 0.5 (64) | 17.35 / 19.89 / 22.2 ms | 2.23 |
+| dense (96) | 16.55 / 20.42 / 22.5 ms | 2.30 |
+
+(Single node, SDK 2.34, the D-only replay below.) The acceptance gap to dense comes from the selection, not the page
+budget; a dense decode is 15% slower at C=16. Under it a prefill chunk over a longer prior attends to 16384 of its prior tokens, picked by
 the page summaries under the chunk's query-group envelopes (`sparse.prefill_select`).
 
 ## MTP speculative decoding
@@ -86,7 +98,7 @@ Aggregated, on the 64 logical cores of a trn2.48xlarge (the configuration measur
 
 ```bash
 SGLANG_NEURON_HY3_KV_SCALES=/profiles/Hy3-FP8_mtp_neuron.safetensors \
-SGLANG_NEURON_HY3_SPARSE_DECODE=0.0625 SGLANG_NEURON_SAMPLER=temperature \
+SGLANG_NEURON_HY3_SPARSE_DECODE=0.125 SGLANG_NEURON_SAMPLER=temperature \
 python3 -m sglang.launch_server --model-path /models/Hy3-FP8 --served-model-name hy3 \
   --tp-size 64 --ep-size 64 --context-length 262144 --max-total-tokens 262144 \
   --chunked-prefill-size 2048 --max-running-requests 16 --mem-fraction-static 0.85 \
@@ -105,10 +117,11 @@ python3 -m sglang.launch_server --model-path /models/Hy3-FP8 --served-model-name
   always extends is scored as a fresh row of the next decode step. `=1` does the last part only.
 - `SGLANG_NEURON_HY3_CP_SBUF=qso` (optional, `models/hy_v3/kernels/cp_sbuf.py`): the decode's DCP collectives a
   layer on SBUF instead of through HBM. In a bucket of 8 rows or more the two cores of a logical NeuronCore each hold
-  half the rows, and an SBUF collective is each core's own, so there only the Q all_gather stays on SBUF and the output
-  merge is nkilib's (per-core merges met other ranks' cores out of order on a PD decode and garbled rows 4-7, which
-  read as an MTP acceptance drop). 1P1D AgentX hour at concurrency 16: 449.7 output tokens/s, P90 ITL 23.9 ms,
-  acceptance 2.35 (without it 440.8, 25.0 ms, 2.34).
+  half the rows, and each merges its own before the two swap halves. That needs NKI 0.8 (Neuron SDK 2.34), which pairs
+  `sendrecv` calls across ranks by program order: under NKI 0.7 (SDK 2.33) the merge met other ranks' cores out of
+  order on a PD decode and garbled rows 4-7 (an MTP acceptance drop), so there batch-sharded buckets keep nkilib's
+  output merge. 1P1D AgentX hour at concurrency 16: 467.8 output tokens/s, P90 ITL 22.3 ms, acceptance 2.37 on SDK
+  2.34 (SDK 2.33 with nkilib's merge in those buckets: 449.7, 23.9 ms, 2.35; without qso: 440.8, 25.0 ms, 2.34).
 - `--cuda-graph-bs-prefill 512 1024`: a 512-token prefill graph for a prompt's last piece of at most 512 tokens.
 
 Disaggregated over NIXL (the measured configuration: one trn2.48xlarge for the prefill, one for the decode), every
@@ -216,6 +229,35 @@ server above with buckets 4 8 12 16, `--cuda-graph-bs-prefill 512 1024`, `SGLANG
 
 Within the SLO up to concurrency 12 (16: 24.30 ms without the tail reuse, the 512 bucket and qso). qso adds little at
 12 and 16 now that its batch-sharded buckets keep nkilib's output merge.
+
+### Neuron SDK 2.34
+
+The image of #29 (torch-neuronx 2.14.3.1, neuronx-cc 2.29, NKI 0.8; driver aws-neuronx-dkms 2.32.6.0). Single node,
+the D-only replay above with the server above (buckets 4 8 12 16, `--cuda-graph-bs-prefill 512 1024`, qso,
+`SGLANG_NEURON_MTP_EXTEND1_DECODE=2`, `SGLANG_NEURON_HY3_SPARSE_DECODE=0.125`); qso merges every bucket on SBUF here:
+
+| concurrency | TPOT mean / p50 / p99 | TTFT mean / p99 | output tokens/s |
+| --- | --- | --- | --- |
+| 1 | 15.00 / 14.86 / 19.95 ms | 0.25 / 0.26 s | 66 |
+| 4 | 15.24 / 15.01 / 20.59 ms | 0.34 / 0.45 s | 247 |
+| 8 | 16.17 / 16.10 / 19.84 ms | 0.36 / 0.73 s | 464 |
+| 12 | 18.05 / 17.87 / 23.16 ms | 0.40 / 1.16 s | 614 |
+| 16 | 19.46 to 19.59 / 19.38 to 19.45 ms | 0.48 to 0.52 / 1.64 to 1.77 s | 745 to 755 |
+
+Within the SLO at every concurrency; GSM8K 100 0.94, MTP accepted length 2.23.
+
+AgentX (1 h, harness 1.0.14, a fresh server a point):
+
+| | output tokens/s | TTFT p50/p90 | ITL p50/p90 | accepted length |
+| --- | --- | --- | --- | --- |
+| single node, concurrency 1 | 66.9 | 0.82/3.98 s | 16.9/22.1 ms | 2.45 |
+| single node, concurrency 2 | 88.0 | 0.71/3.22 s | 18.1/26.3 ms | 2.35 |
+| single node, concurrency 4 | 151.9 | 0.74/3.18 s | 18.6/28.6 ms | 2.41 |
+| single node, concurrency 8 | 229.1 (0.125: 227.2) | 0.83/3.43 s | 23.7/41.3 ms | 2.36 |
+| single node, concurrency 16 | 216.6 | 4.66/43.0 s | 40.4/97.5 ms | 2.39 |
+| 1P1D over Mooncake (EFA), concurrency 16 | 467.8 | 1.42/4.58 s | 19.7/22.3 ms | 2.37 |
+
+One node is KV-bound at concurrency 16 (token usage up to 0.99, prefix hit 87.5%); serve that load disaggregated.
 
 ## Status and next steps
 
