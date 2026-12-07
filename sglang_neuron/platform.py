@@ -724,7 +724,7 @@ class NeuronSRTPlatform(SRTPlatform, NeuronDeviceMixin):
 
     # Native SGLang megakernel platform methods.
     def get_megakernel_target(self) -> str:
-        """The device target megakernel specs are matched on (Requirements.isas, register(..., target=...)): the
+        """The device target megakernel specs are matched on (Requirements.device_targets, register(..., target=...)): the
         platform target's family (trn2, trn3, ...), from NEURON_PLATFORM_TARGET_OVERRIDE or the runtime's instance
         family; static, so the tokenizer process answers it too."""
         from sglang_neuron.backend.stack import get_platform_target, normalize_target_family
