@@ -111,12 +111,11 @@ API, or rejects the resolved configuration fails startup with its reason.
   Its general plugin registers spec paths in launcher, tokenizer, and worker
   processes before their respective lookups. Import a provider spec only when
   the active target and architecture select its path.
-- Start with an SGLang PR that moves the v3 contract and registry into
-  `sglang.kernels.plugin_kernels.megakernel.spec`. Keep `nvidia.spec` as a
-  compatibility import while `sgl-nvidia-mega` uses the old path. Coordinate
-  the provider's source-contract checks with the move so they inspect the
-  shared definitions. Remove the compatibility import after supported external
-  providers use the new path. AMD continues to use its `MonoSpec` contract.
+- Land the NVIDIA companion first so it can run on both the old and shared
+  spec paths. SGLang #53199 moves the contract and registry into
+  `sglang.kernels.plugin_kernels.megakernel.spec` and removes the old import
+  path. CUDA images using API v5 need the migrated NVIDIA provider. AMD
+  continues to use its `MonoSpec` contract.
   Extend
   `register(architecture=..., path=...)` with an optional target and update
   Neuron's patched `isa=` registration call at cutover. For each HF
