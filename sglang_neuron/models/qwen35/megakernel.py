@@ -388,27 +388,45 @@ def _cohort_program(prefill_rt, meta, md, local: str):
 def spec():
     from sglang_neuron.megakernel import upstream
 
-    MegakernelSpec, Requirements, Numerics, NumericsKind, Feature, _, _ = upstream.contract()
-    return MegakernelSpec(
+    contract = upstream.require()
+    api_version = contract.MEGAKERNEL_API_VERSION
+    if api_version == 5:
+        # The platform uses torch.compile for graph runners. HiCache reads the
+        # host pools before the prefill graph starts.
+        requires = {
+            "device_targets": frozenset({"trn3"}),
+            "server_args": dict.fromkeys((
+                "attn_dp_size", "ep_size", "disaggregation_mode",
+                "enable_torch_compile", "enable_hierarchical_cache",
+                "disaggregation_decode_enable_offload_kvcache", "enable_lmcache",
+                "enable_flexkv",
+            ), frozenset()),
+        }
+        legacy = {}
+    else:
+        requires = {"isas": frozenset({"trn3"})}
+        feature = getattr(contract, "Feature")
+        legacy = {"features": frozenset({
+            feature.DP_ATTENTION, feature.EXPERT_PARALLEL, feature.PD_DISAGGREGATION,
+            feature.TORCH_COMPILE, feature.KV_OFFLOAD,
+        })}
+    return contract.MegakernelSpec(
         name=NAME,
-        requires=Requirements(
-            isas=frozenset({"trn3"}),
+        requires=contract.Requirements(
+            **requires,
             tp_sizes=frozenset(),
             decode_graph_backends=frozenset(),
             dtypes=frozenset({"bfloat16"}),
             hf_config={"model_type": MODEL_TYPE},
         ),
-        # the platform turns torch.compile on for every launch: SGLang builds an out-of-tree platform's graph runner
-        # only then (platform.py), and the giga decode runs inside that runner
-        # KV_OFFLOAD: HiCache L2 over the chunk-keyed tree (the paged KV pool's and the state pool's Neuron host pools;
-        # a host hit's load completes before the prefill graph reads the pools)
-        features=frozenset({Feature.DP_ATTENTION, Feature.EXPERT_PARALLEL, Feature.PD_DISAGGREGATION,
-                            Feature.TORCH_COMPILE, Feature.KV_OFFLOAD}),
         # the kernels' MXFP8 experts round differently from the BF16 reference: first tokens against HF are the bound
-        numerics=Numerics(kind=NumericsKind.TOLERANCE, tolerances={"first_token_match_min": 0.9}),
+        numerics=contract.Numerics(
+            kind=contract.NumericsKind.TOLERANCE, tolerances={"first_token_match_min": 0.9},
+        ),
         max_rows=MAX_ROWS,
         build=build,
-        api_version=upstream.API_VERSION,
+        api_version=api_version,
+        **legacy,
         model_disable_reasons=model_disable_reasons,
         config_disable_reasons=config_disable_reasons,
         request_disable_reasons=request_disable_reasons,

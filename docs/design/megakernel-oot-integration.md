@@ -48,6 +48,7 @@ builds from a loaded model, and how the runtime plans and runs a step.
 | --- | --- |
 | v2 at `43881a7` | `MegakernelSpec.build(model, hf_config, context)` returns a `BuiltMegakernel` with `plan` and `forward` for covered steps. The binding stores the built object directly on the model. Neuron supplies its post-pool preparation and eager dispatch through patches. |
 | v3 at `a3f0bff5ba` | The binding stores an installed record and exposes the built object through `built_megakernel(model)`. A spec can supply an idempotent `prepare(built, view)` after pool allocation and opt into additional entry points, including prefill and tensor-entry verify. Built objects must expose `speculative_runtime_hooks`, which can be `None`. |
+| v5 in the upstream stack | Providers opt into concrete resolved launch settings through `Requirements.server_args`. Worker checks still use the assigned device and loaded model. The Neuron provider also supports the v3 contract on the image pin. |
 
 The cutover updates the adapter's version check, built objects, installed-object
 lookups, and preparation wiring as one unit. Neuron can leave optional v3
