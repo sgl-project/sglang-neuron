@@ -47,7 +47,7 @@ def check_layout(config: MiMoV2Config, tp: int, ep: int, attn_dp: int, role: str
         raise ValueError(f"{NAME}: " + "; ".join(problems))
 
 
-# the decode graphs' context rungs, a comma list (tokens, or K = 1024 tokens); the ladder of 1/1..1/64 by default
+# the decode graphs' context rungs, a comma list (tokens, or K = 1024 tokens); decode_context_ladder's by default
 DECODE_CONTEXTS_ENV = "SGLANG_NEURON_MIMO_DECODE_CONTEXTS"
 
 
@@ -71,8 +71,11 @@ class MiMoV2ForCausalLM(ModelHost):
     @staticmethod
     def decode_context_ladder(context: int) -> list:
         """The decode's contexts (graph_runner.BucketConfig): the decode attention reads its graph's whole table, so a
-        row's step costs its graph's context, not its own. Rungs at 1/2, 1/4, 1/16 and 1/64 of the context, none
-        below 8K: an AgentX step of rows of 10K-200K at a 1M server runs a 16K-256K graph instead of a 256K one."""
+        row's step costs its graph's context, not its own. Rungs at every power-of-two fraction of the context down to
+        1/64, and at 3/4 of the top three (3/4, 3/8, 3/16: above an eighth of the context no rung is more than 4/3 of the
+        next), none below 8K. At a 1M server: 16K 32K 64K 128K 192K 256K 384K 512K 768K 1M. A 100K row runs the 128K
+        graph, not the 256K one: its 9 full-attention layers take about 485 us each instead of 712, 23.3 -> 20.4 ms a
+        step at 8 rows of 100K, and AgentX 1M conc 8 measured P90 interactivity 51.8 against 48.6."""
         import os
 
         listed = os.environ.get(DECODE_CONTEXTS_ENV, "").strip()
@@ -89,7 +92,7 @@ class MiMoV2ForCausalLM(ModelHost):
                 rungs.add(min(value, context))
             rungs.add(context)
             return sorted(rungs)
-        rungs = {context // q for q in (1, 2, 4, 16, 64)}
+        rungs = {context >> k for k in range(7)} | {3 * (context >> k) // 4 for k in range(3)}
         return sorted(r for r in rungs if r >= min(8192, context))
 
     def check_launch(self, config) -> None:

@@ -112,7 +112,13 @@ middle (every local expert's weights through the PE each step) is PE-bound, and 
 of its peak, so only fewer PE instructions help there. A decode row uses T of the 128 partitions: a `[T, H]`
 elementwise op costs about H cycles, `[128, H x T / 128]` about T, which is what the transposed layouts buy.
 
-Two switches (`env_registry.py`):
+Three switches (`env_registry.py`):
+
+- `SGLANG_NEURON_MIMO_DECODE_CONTEXTS` (default unset): the decode graphs' context rungs, a comma list in tokens or
+  with a K suffix (`16k,32k,128k`); the server's context is always one. The decode attention reads its graph's whole
+  table, so a step costs its longest row's rung, not its rows' lengths. Unset, `decode_context_ladder` compiles every
+  power-of-two fraction of the context down to 1/64 and 3/4 of the top three, none below 8K (at 1M: 16K 32K 64K 128K
+  192K 256K 384K 512K 768K 1M). Each rung compiles every decode batch bucket again.
 
 - `SGLANG_NEURON_MIMO_SWA_MASK_VEC` (default `1`): `attn_half.install_swa_mask_patch` replaces nkilib's
   `gen_mask_tkg._create_batch_masks_swa` (about 9 instructions a row and token) with the same mask built over
@@ -355,18 +361,25 @@ InferenceX AgentX (agentx-bench `client/run_point.sh`, the full 1M corpus, 3600 
 
 | Deployment | Tree | P50 / P90 interactivity | ITL P50 / P90 | TTFT P90 | output tok/s | a chip |
 | --- | --- | --- | --- | --- | --- | --- |
-| one trn2.48xlarge (16 chips) | 2f27e9a | 80.9 / 48.6 | 12.3 / 20.5 ms | 3.40 s | 283.4 | 17.71 |
+| one trn2.48xlarge (16 chips) | 2f27e9a (five rungs) | 80.9 / 48.6 | 12.3 / 20.5 ms | 3.40 s | 283.4 | 17.71 |
+| one trn2.48xlarge (16 chips), SDK 2.34 | the ten rungs above | 85.2 / 51.8 | 11.7 / 19.3 ms | 3.24 s | 288.6 | 18.04 |
 | 1P1D, two trn2.48xlarge (32 chips), [above](#pd-two-trn248xlarge-nixl-over-efa) | 6eaa5cd (FA exit on) | 101.9 / 65.1 | 9.8 / 15.4 ms | 3.12 s | 300.6 | 9.39 |
 
 The H100 SGLang reference on the same point: P90 interactivity 135.3, 47.2 output tok/s a GPU. On the 1P1D pair the
 FA exit off (this tree's default) measured P90 interactivity 68.3 against 67.2 over the first 40 minutes (a partial
-run). A decode step at long contexts is bound by the 9 full-attention layers (the K transposes on the PE: about 2.6 ms
-a step at 100K rows) and by the experts' weights streaming through the PE every step; the per-step all-reduces wait
-about 1.3 ms.
+run). The ten-rung row is the agentx-harness client on the server's own host, a server that had served other
+requests first (not a fresh one per point), MAX_TOTAL_TOKENS 2106624 (SDK 2.34's limit); SDK 2.34 against 2.33 measured
+the same step at 8K. A decode step at long contexts is bound by the 9 full-attention layers and by the experts' weights
+streaming through the PE every step; the per-step all-reduces wait about 1.3 ms. At 8 rows of 100K a step is 23.3 ms
+over the five rungs of 2f27e9a (16K 64K 256K 512K 1M) and 20.4 ms over the ten: the rows ran the 256K graph, whose full
+layers take about 712 us each against the 128K graph's 485 (nkilib attention_tkg alone at this shape: 380 us at
+100K, 485 at 128K, 901 at 256K). The K transposes on the PE are a smaller share than they look: the same bytes as a
+bf16 128-channel head, which nkilib loads with a DMA transpose, measured 344 us against 380 at 100K.
 
 ### Compile times and caches
 
-A first start compiles every graph: about 13 min at 8K, 26 min at 256K, 54 min at 1M. The compile cache keys hash
+A first start compiles every graph: about 13 min at 8K, 26 min at 256K, 54 min at 1M (over five rungs; the ten
+rungs' five new ones added 31 min to a warm 1M start). The compile cache keys hash
 the NKI kernel sources (`backend/compile_cache.py`), so a cache directory serves one kernel tree: after a kernel edit,
 start with another `CACHE_DIR`.
 
@@ -395,8 +408,9 @@ start with another `CACHE_DIR`.
 
 ## Next
 
-- **Long-context decode**, where AgentX spends its steps: the full layers' K transposes off the PE (a DMA transpose
-  needs heads of at most 128 channels: K split into two 128-channel halves, or V stored at its 128), and block-sparse
+- **Long-context decode**, where AgentX spends its steps: a rung a rank rather than a batch (under KVDP a rank
+  attends its own rows, but every rank runs the batch's longest row's rung), the full layers' K transposes off the PE
+  (about 10% of a full layer at 100K: a DMA transpose of K's FP8 channel pairs as 128 bf16 channels), and block-sparse
   attention on the 9 full layers (per-page K summaries, a page selection every few layers, as Hy3's decode; an
   approximation, so gated on needles and AgentX accuracy).
 - **The all-reduces**: about 1.3 ms a step waiting; the lever left is prefetching the next layer's weights across them.
