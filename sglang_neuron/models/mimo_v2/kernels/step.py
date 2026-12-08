@@ -58,11 +58,13 @@ def _i(t, R: int):
     return out
 
 
-def _slot(table, position_i, frame_i, valid_f, R: int, S: int, page_shift: int):
+def _slot(table, position_i, frame_i, valid_f, R: int, S: int, page_shift: int, block_shift=None):
     """[128, 1] int32 each token's pool slot: table[w, frame >> page_shift] x page + position mod page, 0 where the
-    token is invalid, its frame negative or past the table, or the block unallocated (-1)."""
+    token is invalid, its frame negative or past the table, or the block unallocated (-1). With ``block_shift`` (a DCP
+    table of virtual pages) the slot is the page's block on this rank, table[w, frame >> page_shift] x block +
+    position mod block."""
     W, blocks = table.shape
-    page = 1 << page_shift
+    page = 1 << (page_shift if block_shift is None else block_shift)
     raw = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=raw[0:R, 0:1], data=frame_i[0:R, 0:1], op0=nl.maximum, operand0=0)
     nisa.tensor_scalar(dst=raw[0:R, 0:1], data=raw[0:R, 0:1], op0=nl.right_shift, operand0=page_shift)
@@ -168,13 +170,81 @@ def _rope(position_f, inv_freq, R: int, half: int, name: str):
 
 
 @nki.jit
+def _dcp_owned(pos_i, rank_f, R: int, dcp: int, block_shift: int):
+    """[128, 1] fp32: 1 where this DCP rank keeps the position (block ``pos >> block_shift`` mod ``dcp`` is its rank:
+    distributed.decode_context_parallel.DcpLayout.owner)."""
+    o_i = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=o_i[0:R, 0:1], data=pos_i[0:R, 0:1], op0=nl.right_shift, operand0=block_shift,
+                       op1=nl.bitwise_and, operand1=dcp - 1)
+    owned = _f(o_i, R)
+    nisa.tensor_tensor(dst=owned[0:R, 0:1], data1=owned[0:R, 0:1], data2=rank_f[0:R, 0:1], op=nl.equal)
+    return owned
+
+
+def _dcp_local_count(base_i, rank_f, R: int, dcp: int, block_shift: int):
+    """[128, 1] fp32: how many of a row's first ``base`` positions this DCP rank keeps (DcpLayout.local_count): whole
+    virtual pages of ``dcp`` blocks give it one block each, and the partial page what lies in its block."""
+    vshift = block_shift + (dcp - 1).bit_length()
+    block = 1 << block_shift
+    pages_i = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=pages_i[0:R, 0:1], data=base_i[0:R, 0:1], op0=nl.right_shift, operand0=vshift)
+    rem_i = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=rem_i[0:R, 0:1], data=base_i[0:R, 0:1], op0=nl.bitwise_and, operand0=(1 << vshift) - 1)
+    rem = _f(rem_i, R)
+    start = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=start[0:R, 0:1], data=rank_f[0:R, 0:1], op0=nl.multiply, operand0=float(block))
+    nisa.tensor_tensor(dst=rem[0:R, 0:1], data1=rem[0:R, 0:1], data2=start[0:R, 0:1], op=nl.subtract)
+    nisa.tensor_scalar(dst=rem[0:R, 0:1], data=rem[0:R, 0:1], op0=nl.maximum, operand0=0.0, op1=nl.minimum,
+                       operand1=float(block))
+    count = _f(pages_i, R)
+    nisa.tensor_scalar(dst=count[0:R, 0:1], data=count[0:R, 0:1], op0=nl.multiply, operand0=float(block))
+    nisa.tensor_tensor(dst=count[0:R, 0:1], data1=count[0:R, 0:1], data2=rem[0:R, 0:1], op=nl.add)
+    return count
+
+
+def _dcp_span_mask(owned, W: int, S: int, h: int, name: str):
+    """[S, W x h, S] uint8: key k visible to query q of row w where k <= q and this rank keeps the row's span token k
+    (``owned`` [128, 1] per token r = w x S + k), so the group's merge counts each active key once."""
+    staged = nl.ndarray((W * S, 1), dtype=nl.float32, buffer=nl.shared_hbm, name=f"step_owned_{name}")
+    nisa.dma_copy(dst=staged, src=owned[0:W * S, 0:1])
+    g = nl.ndarray((P, W), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=g[0:S, 0:W], src=staged.reshape((W, S)).permute((1, 0)))
+    F = W * h * S
+    k_f = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.iota(k_f[0:S, 0:1], pattern=[[0, 1]], offset=0, channel_multiplier=1)
+    idx_f = nl.ndarray((P, F), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.iota(idx_f[0:S, 0:F], pattern=[[1, F]], offset=0, channel_multiplier=0)
+    q_i = nl.ndarray((P, F), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=q_i[0:S, 0:F], src=idx_f[0:S, 0:F])
+    nisa.tensor_scalar(dst=q_i[0:S, 0:F], data=q_i[0:S, 0:F], op0=nl.bitwise_and, operand0=S - 1)
+    q_f = nl.ndarray((P, F), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=q_f[0:S, 0:F], src=q_i[0:S, 0:F])
+    m_f = nl.ndarray((P, F), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=m_f[0:S, 0:F], data=q_f[0:S, 0:F], op0=nl.greater_equal, operand0=k_f[0:S, 0:1])
+    for w in range(W):
+        nisa.tensor_scalar(dst=m_f[0:S, w * h * S:(w + 1) * h * S], data=m_f[0:S, w * h * S:(w + 1) * h * S],
+                           op0=nl.multiply, operand0=g[0:S, w:w + 1])
+    m_u = nl.ndarray((P, F), dtype=nl.uint8, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=m_u[0:S, 0:F], src=m_f[0:S, 0:F])
+    out = nl.ndarray((S, W * h, S), dtype=nl.uint8, buffer=nl.shared_hbm, name=f"step_dmask_{name}")
+    nisa.dma_copy(dst=out.reshape((S, F)), src=m_u[0:S, 0:F])
+    return out
+
+
 def step_inputs(carry, length, ctrl, row_slots, full_table, swa_table, swa_offset, full_inv_freq, swa_inv_freq,
-                page_shift=7, window=128, half=128, mask_heads=()):
+                page_shift=7, window=128, half=128, mask_heads=(), dcp=1, dcp_rank=None, dcp_heads=0,
+                block_shift=7):
     """carry [N, S] int32; length [N] int32; ctrl [W, 4] int32; row_slots [W] int32; full_table [W, Bf] /
     swa_table [W, Bs] int32 (-1 past a row's pages); swa_offset [W] int32; the inverse frequencies [1, F] fp32. Returns
     int32 [R, 1] each of (tokens, positions, full slots, sliding slots, valid, fresh, live, base), fp32 [R, 1] each of
     (full pos, sliding pos, sliding start), bf16 [half, R] (full cos, full sin, sliding cos, sliding sin), then a
-    uint8 [S, W x heads, S] active mask for each of ``mask_heads``."""
+    uint8 [S, W x heads, S] active mask for each of ``mask_heads``.
+
+    ``dcp`` > 1 (the full layers' KV over DCP shards, the sliding layers' replicated: model.MiMoV2Graph._dcp_full)
+    takes ``full_table`` in virtual pages (``dcp`` blocks of ``1 << block_shift`` tokens, ``page_shift`` their
+    log2) and ``dcp_rank`` [1] int32, the attention-TP rank (its DCP rank is that mod ``dcp``): a full slot is this
+    rank's block of the page where it keeps the token, 0 elsewhere; full pos is its share of the prior
+    (_dcp_local_count); the ``dcp_heads`` mask (the full layers' gathered heads) is owner-gated (_dcp_span_mask)."""
     N, S = carry.shape
     W = ctrl.shape[0]
     R = W * S
@@ -239,11 +309,26 @@ def step_inputs(carry, length, ctrl, row_slots, full_table, swa_table, swa_offse
     nisa.tensor_tensor(dst=pos[0:R, 0:1], data1=pos[0:R, 0:1], data2=base[0:R, 0:1], op=nl.add)
     pos_i = _i(pos, R)
 
-    full_slot = _slot(full_table, pos_i, pos_i, valid, R, S, page_shift)
+    if dcp > 1:
+        r_u = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=r_u[0:R, 0:1], src=dcp_rank.ap(pattern=[[0, R], [1, 1]], offset=0))
+        nisa.tensor_scalar(dst=r_u[0:R, 0:1], data=r_u[0:R, 0:1], op0=nl.bitwise_and, operand0=dcp - 1)
+        rank_f = _f(r_u, R)
+        owned = _dcp_owned(pos_i, rank_f, R, dcp, block_shift)
+        # this rank's block of the virtual page, where it keeps the token (0 elsewhere: the null slot)
+        fs_f = _f(_slot(full_table, pos_i, pos_i, valid, R, S, page_shift, block_shift=block_shift), R)
+        nisa.tensor_tensor(dst=fs_f[0:R, 0:1], data1=fs_f[0:R, 0:1], data2=owned[0:R, 0:1], op=nl.multiply)
+        full_slot = _i(fs_f, R)
+        base_i = _i(base, R)
+        full_pos = _dcp_local_count(base_i, rank_f, R, dcp, block_shift)
+    else:
+        full_slot = _slot(full_table, pos_i, pos_i, valid, R, S, page_shift)
+        full_pos = base
     off_f = _f(off, R)
     frame = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=frame[0:R, 0:1], data1=pos[0:R, 0:1], data2=off_f[0:R, 0:1], op=nl.subtract)
-    swa_slot = _slot(swa_table, pos_i, _i(frame, R), valid, R, S, page_shift)
+    # the sliding table is in blocks either way (the window pool is not DCP-sharded)
+    swa_slot = _slot(swa_table, pos_i, _i(frame, R), valid, R, S, block_shift if dcp > 1 else page_shift)
 
     # the sliding layers' prior end and window start in their trimmed table's frame
     send = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
@@ -268,8 +353,9 @@ def step_inputs(carry, length, ctrl, row_slots, full_table, swa_table, swa_offse
     sc, ss = _rope(pos, swa_inv_freq, R, half, "swa")
     return (out_i(tok, "tokens"), out_i(pos_i, "positions"), out_i(full_slot, "full_slots"),
             out_i(swa_slot, "swa_slots"), out_i(valid, "valid"), out_i(fresh, "fresh"), out_i(live, "live"),
-            out_i(base, "base"), out_f(base, "full_pos"), out_f(send, "swa_pos"), out_f(sstart, "swa_start"),
-            fc, fs, sc, ss, *(_active_mask(S, W * h, str(h)) for h in mask_heads))
+            out_i(base, "base"), out_f(full_pos, "full_pos"), out_f(send, "swa_pos"), out_f(sstart, "swa_start"),
+            fc, fs, sc, ss, *(_dcp_span_mask(owned, W, S, h, str(h)) if dcp > 1 and h == dcp_heads
+                              else _active_mask(S, W * h, str(h)) for h in mask_heads))
 
 
 def _gated_mask(owner, B: int, h: int, name: str):
