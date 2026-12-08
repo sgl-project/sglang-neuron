@@ -100,6 +100,9 @@ class ModelSpec:
     prefill_context_parallel: bool = False
     # sliding-window layers read SGLang's window pool through the runtime's translated tables (mem_cache.hybrid_swa)
     hybrid_swa_memory: bool = False
+    # a PD decode under --dcp-size keeps the hybrid SWA pool: the full pool's KV is DCP-sharded and the window pool
+    # stays whole on every rank, whose sliding layers attend without DCP (decode_context_parallel.full_layers_only)
+    dcp_window_pool: bool = False
     # the logical-core degree (NEURON_LOGICAL_NC_CONFIG, platform.set_logical_nc_config) the model's graphs and kernels
     # are built for; the giga-kernel decode runs 1 and a declared decode layout its own degree, whatever the model's
     logical_nc: int = 2
@@ -236,6 +239,8 @@ MODELS = {
                                    # --dcp-size on an aggregated server: its decode and prefill attend over the DCP
                                    # shards (models/mimo_v2/attention.py)
                                    decode_context_parallel=True, prefill_context_parallel=True,
+                                   # a DCP PD decode shards the full layers' KV alone, the window pool replicated
+                                   dcp_window_pool=True,
                                    # NEURON_MTP: the checkpoint's first MTP layer drafts in the decode step
                                    mtp_host="sglang_neuron.models.mimo_v2.mtp_step"),
     "DeepseekV2ForCausalLM": ModelSpec(package="sglang_neuron.models.deepseek_v2",

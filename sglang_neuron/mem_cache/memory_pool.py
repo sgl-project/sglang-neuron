@@ -97,9 +97,14 @@ class NeuronMHATokenToKVPool(KVCache):
         # virtual page i in block i, so the pool's shape is unchanged (distributed.decode_context_parallel).
         # dcp_interleave is the run of consecutive tokens one rank keeps, which a PD transfer follows: a block (1
         # without DCP).
-        from sglang_neuron.distributed.decode_context_parallel import runtime_layout
+        from sglang_neuron.distributed.decode_context_parallel import full_layers_only, runtime_layout
 
         self.dcp = runtime_layout(page_size)
+        # the allocator's page over this pool's: a virtual page under DCP; the hybrid SWA pool's window pool under DCP on
+        # the full layers alone holds every block of a virtual page (decode_context_parallel.full_layers_only)
+        self.allocator_page_blocks = 1 if self.dcp is None else self.dcp.size
+        if self.dcp is not None and kwargs.get("allocation_label") == "SWA" and full_layers_only():
+            self.dcp = None
         if self.dcp is not None and self.kv_cp_size > 1:
             raise ValueError("decode context parallelism over a context-parallel KV layout is not supported")
         self.dcp_interleave = page_size if self.dcp is not None else 1
@@ -498,8 +503,14 @@ def fill_pages(pages: torch.Tensor, ids, chunk: int = ZERO_CHUNK) -> int:
 
 def full_attention_pool(pool):
     """The pool that holds a KV pool's full-attention layers: SGLang's hybrid linear-attention pool's leaf
-    (``full_kv_pool``), else the pool itself."""
+    (``full_kv_pool``), the hybrid SWA pool's full pool when it is DCP-sharded (decode_context_parallel.
+    full_layers_only), else the pool itself."""
     from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
-    return pool.full_kv_pool if isinstance(pool, HybridLinearKVPool) else pool
+    if isinstance(pool, HybridLinearKVPool):
+        return pool.full_kv_pool
+    if isinstance(pool, SWAKVPool) and getattr(pool.full_kv_pool, "dcp", None) is not None:
+        return pool.full_kv_pool
+    return pool
 

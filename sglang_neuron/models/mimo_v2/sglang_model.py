@@ -111,12 +111,17 @@ class MiMoV2ForCausalLM(ModelHost):
 
             from sglang_neuron.distributed.decode_context_parallel import validate_dcp_heads
 
-            # each DCP group's ranks share one KV head of every layer kind (8 sliding KV heads: at most 8 at TP64)
-            for kind in (mimo.full, mimo.swa):
+            from sglang_neuron.distributed.decode_context_parallel import full_layers_only
+
+            # each DCP group's ranks share one KV head of every layer kind it shards (8 sliding KV heads: at most 8 at
+            # TP64); on the hybrid SWA pool (a PD decode) it shards the full layers alone
+            only_full = full_layers_only(get_server_args())
+            for kind in ((mimo.full,) if only_full else (mimo.full, mimo.swa)):
                 validate_dcp_heads(NAME, kind.num_heads, kind.num_kv_heads, int(pc.tp_size), dcp)
-            if not getattr(get_server_args(), "disable_hybrid_swa_memory", False):
-                raise ValueError(f"{NAME}: --dcp-size {dcp} is served on one KV pool; launch with "
-                                 "--disable-hybrid-swa-memory (and SGLANG_NEURON_HYBRID_SWA_RADIX=0)")
+            if only_full and mimo.full.num_heads * dcp // int(pc.tp_size) == mimo.swa.num_heads // int(pc.tp_size):
+                # the step kernel tells the full layers' owner-gated span mask from the sliding layers' by head count
+                raise ValueError(f"{NAME}: --dcp-size {dcp} gathers as many full-layer query heads as a sliding "
+                                 "layer holds; their span masks would share one key")
         if int(getattr(pc, "pp_size", 1) or 1) > 1:
             raise ValueError(f"{NAME}: --pp-size is not served; the graphs build every layer")
 

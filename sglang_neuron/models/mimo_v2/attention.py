@@ -159,7 +159,12 @@ class MiMoAttention(nn.Module):
         self.fp8_kv = fp8_kv_cache()
         self.kv_scale = kv_scale() if self.fp8_kv else 1.0
         group = groups.get_neuron_dcp_group()
-        self.dcp_group = group if group is not None and group.world_size > 1 else None
+        from sglang_neuron.distributed.decode_context_parallel import full_layers_only
+
+        # on the hybrid SWA pool DCP shards the full layers' KV alone: a sliding layer's window pool is whole on every
+        # rank, and it attends without DCP (decode_context_parallel.full_layers_only)
+        local = kind.sliding_window is not None and group is not None and full_layers_only()
+        self.dcp_group = group if group is not None and group.world_size > 1 and not local else None
         self.dcp_size = 1 if self.dcp_group is None else self.dcp_group.world_size
         self.set_qkv_disk_tp(1)
         set_weight_loader(self.o_weight, weights.o_proj_loader(self.num_heads, self.v_head_dim))

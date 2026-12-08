@@ -565,9 +565,11 @@ def _register_decode_context_parallel(policy) -> None:
     """Let SGLang build its DCP groups on Neuron (sglang_patches.dcp_groups); nothing without --dcp-size above 1."""
     if policy.dcp_size <= 1:
         return
-    from sglang_neuron.sglang_patches import dcp_groups
+    from sglang_neuron.sglang_patches import dcp_groups, dcp_window_pool
 
     dcp_groups.register(HookRegistry, HookType.REPLACE)
+    # the hybrid SWA pool under DCP on the full layers alone (its hooks change nothing on one pool)
+    dcp_window_pool.register(HookRegistry, HookType.AROUND)
 
 
 def _register_megakernel_launch_seams() -> None:

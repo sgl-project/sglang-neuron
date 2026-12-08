@@ -18,6 +18,7 @@ The metadata is exact; the graph runner pads it to the compiled buckets. NeuronM
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 
 import numpy as np
 import torch
@@ -36,6 +37,9 @@ class NeuronForwardMetadata:
     seq_lens: torch.Tensor  # [bs] int64 (CPU) total lens (prefix + new)
     positions: torch.Tensor  # [num_tokens] int64 (CPU)
     cached_seq_len: int = 0  # the prefill request's radix-cache prefix length (SGLang's extend_prefix_lens)
+    # under DCP, the allocator's (virtual) slots slot_mapping localizes: the hybrid SWA pool's window slots translate
+    # from them (decode_context_parallel.full_layers_only); None without DCP
+    virtual_slot_mapping: Optional[torch.Tensor] = None
 
 
 class NeuronAttnBackend(AttentionBackend):
@@ -103,12 +107,13 @@ class NeuronAttnBackend(AttentionBackend):
             )
 
         cached = int(fb.extend_prefix_lens[:bs].max()) if is_prefill else 0
+        virtual = None
         if self.dcp is not None:
-            out_cache_loc = self.dcp.local_slots(out_cache_loc)
+            virtual, out_cache_loc = out_cache_loc, self.dcp.local_slots(out_cache_loc)
         return NeuronForwardMetadata(
             is_prefill=is_prefill, batch_size=bs, num_tokens=int(out_cache_loc.shape[0]),
             block_table=self._block_table(req_pool_indices, seq_lens, bs), slot_mapping=out_cache_loc,
-            seq_lens=seq_lens, positions=positions, cached_seq_len=cached,
+            seq_lens=seq_lens, positions=positions, cached_seq_len=cached, virtual_slot_mapping=virtual,
         )
 
     def _block_table(self, req_pool_indices: torch.Tensor, seq_lens: torch.Tensor, bs: int) -> torch.Tensor:
