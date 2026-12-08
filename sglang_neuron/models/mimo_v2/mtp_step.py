@@ -145,8 +145,12 @@ AGGREGATED = True
 
 def launch_problems(server_args) -> list:
     problems = []
-    if int(getattr(server_args, "dcp_size", 1) or 1) > 1:
-        problems.append("--dcp-size (the step's span attention does not run over DCP shards yet)")
+    from sglang_neuron.distributed.decode_context_parallel import full_layers_only
+
+    if int(getattr(server_args, "dcp_size", 1) or 1) > 1 and not full_layers_only(server_args):
+        problems.append("--dcp-size on one KV pool (the step's sliding layers' span attention does not run over DCP "
+                        "shards; a PD decode on the hybrid SWA pool, SGLANG_NEURON_PD_HYBRID_SWA=1, shards the full "
+                        "layers alone)")
     mode = str(getattr(server_args, "disaggregation_mode", "null"))
     if mode not in ("null", "decode"):
         problems.append(f"a --disaggregation-mode {mode} (the step is the decode's)")

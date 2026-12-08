@@ -62,6 +62,19 @@ def dcp_size(server_args) -> int:
     return int(getattr(server_args, "dcp_size", 1) or 1)
 
 
+def full_layers_only(server_args=None) -> bool:
+    """Whether a DCP launch shards the full-attention layers' KV alone: a PD decode on the hybrid SWA pool
+    (catalog.ModelSpec.dcp_window_pool; mem_cache.hybrid_swa.unserved keeps one pool otherwise). The allocator's
+    pages are virtual pages of ``size`` blocks for both of its sub-allocators, so a full page still pairs with one
+    window page at the same offsets; the full pool keeps each rank's block of a virtual page (DcpLayout) and the window
+    pool every block of it, its sliding layers attending without DCP over it."""
+    if server_args is None:
+        from sglang.srt.runtime_context import get_server_args
+
+        server_args = get_server_args()
+    return dcp_size(server_args) > 1 and not bool(getattr(server_args, "disable_hybrid_swa_memory", True))
+
+
 def runtime_layout(block: int) -> Optional[DcpLayout]:
     """This rank's DCP placement for ``block``-token KV blocks, or None without DCP. The plugin's DCP group mirrors
     SGLang's and exists before SGLang builds the KV pool."""

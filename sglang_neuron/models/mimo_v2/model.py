@@ -242,12 +242,27 @@ class MiMoV2Graph(nn.Module):
         from sglang_neuron.models.mimo_v2.kernels.step import step_inputs
         from sglang_neuron.utils.hardware_config import get_logical_nc_config
 
+        block_shift = int(md[False]["block_size"]).bit_length() - 1
+        full_attn = self.layers[self.config.swa_layers.index(False)].self_attn
+        dcp = {}
+        if full_attn.dcp_size > 1:
+            # DCP on the full layers alone (decode_context_parallel.full_layers_only): their table is in virtual pages
+            # of dcp_size blocks, each rank's slots, prior share and owner-gated span mask its own
+            if any(layer.self_attn.dcp_size > 1 for layer in self.decoder_layers() if layer.is_swa):
+                raise ValueError("NEURON_MTP under DCP shards the full layers' KV alone: launch the PD decode on the "
+                                 "hybrid SWA pool (SGLANG_NEURON_PD_HYBRID_SWA=1)")
+            size = full_attn.dcp_size
+            dcp = dict(dcp=size, dcp_rank=full_attn.dcp_group.rank_in_group_tensor.reshape(1).to(torch.int32),
+                       dcp_heads=int(full_attn.num_heads * size), block_shift=block_shift)
+            page_shift = (int(md[False]["block_size"]) * size).bit_length() - 1
+        else:
+            page_shift = block_shift
         outs = wrap_nki(step_inputs)[get_logical_nc_config()](
             self.mtp_carry, self.mtp_len, ctrl.to(torch.int32), row_slots.to(torch.int32),
             md[False]["block_table_tensor"].to(torch.int32), md[True]["block_table_tensor"].to(torch.int32),
             md[True]["swa_kv_pos_offset"].to(torch.int32), self.full_rope.inv_freq.view(1, -1),
-            self.swa_rope.inv_freq.view(1, -1), page_shift=int(md[False]["block_size"]).bit_length() - 1,
-            window=int(self.config.swa.sliding_window), mask_heads=self._mask_heads())
+            self.swa_rope.inv_freq.view(1, -1), page_shift=page_shift,
+            window=int(self.config.swa.sliding_window), mask_heads=self._mask_heads(), **dcp)
         (tokens, positions, full_slots, swa_slots, valid, fresh, live, base, full_pos, swa_pos, swa_start,
          full_cos, full_sin, swa_cos, swa_sin, *masks) = outs
         grid = lambda t: t.reshape(width, spec)  # noqa: E731
@@ -428,6 +443,9 @@ class MiMoV2Graph(nn.Module):
         half = self.full_rope.inv_freq.shape[0] + self.full_rope.pass_through
         attn0 = self.layers[0].self_attn
         dcp = {}
+        if any(layer.self_attn.dcp_size > 1 for layer in self.layers) and attn0.dcp_size == 1:
+            raise ValueError("a decode without NEURON_MTP shards every layer's KV under DCP, on one KV pool: launch "
+                             "with --disable-hybrid-swa-memory, or with NEURON_MTP (the full layers' KV alone)")
         if attn0.dcp_size > 1:
             # DCP: this rank's share's bounds and the rows whose new token it keeps (the runtime's)
             i32 = lambda t: t.reshape(-1).to(torch.int32)  # noqa: E731

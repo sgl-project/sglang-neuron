@@ -136,6 +136,11 @@ def unserved(server_args, architecture: str, spec, policy) -> list:
                        "token-major, while the Neuron pool's pages are head-major (sglang_patches.nixl_head_major "
                        f"adapts the KV pages only); {PD_MODE}=1 serves a pair of equal attention-TP sizes, whose "
                        "window pages SGLang moves whole")
+    dcp = int(getattr(server_args, "dcp_size", 1) or 1)
+    if dcp > 1 and not (getattr(spec, "dcp_window_pool", False) and policy.role == "decode"):
+        # (the full pool DCP-sharded, the window pool whole on every rank: decode_context_parallel.full_layers_only)
+        reasons.append(f"--dcp-size {dcp}: only a PD decode of a model whose sliding layers attend without DCP "
+                       "(catalog.ModelSpec.dcp_window_pool) keeps the window pool under DCP")
     # None: SGLang sets a positive chunk after the platform's defaults (handle_gpu_memory_settings)
     chunk = getattr(server_args, "chunked_prefill_size", None)
     if chunk is not None and chunk <= 0:
@@ -278,12 +283,16 @@ def check_window_pool(model_runner, window: int) -> None:
         return
     tree = not bool(resolution_result(sa, "disable_radix_cache", False))
     chunk = int(resolution_result(sa, "chunked_prefill_size", 0) or 0)
+    # the allocator's page: a virtual page of D blocks under DCP on the full layers alone, which the window pool pages
+    # at too (decode_context_parallel.full_layers_only)
+    allocator = getattr(model_runner, "token_to_kv_pool_allocator", None)
+    page = int(getattr(allocator, "page_size", 0) or model_runner.page_size)
     if chunk <= 0:
         raise ValueError("hybrid SWA memory needs chunked prefill, which SGLang resolved off: an unchunked prompt keeps "
                          "all of its window KV until its prefill ends; launch with --chunked-prefill-size, or with "
                          "--disable-hybrid-swa-memory")
     demand = window_demand(
-        window=window, page=int(model_runner.page_size), requests=int(model_runner.max_running_requests),
+        window=window, page=page, requests=int(model_runner.max_running_requests),
         interval=max(1, int(envs.SGLANG_SWA_EVICTION_INTERVAL.get())), chunk=chunk,
         # a PD decode runs no prefill chunk: its requests' window pages arrive by transfer, into pages it allocates
         # (and waits for) before each transfer, so they never retract a running request
@@ -295,9 +304,9 @@ def check_window_pool(model_runner, window: int) -> None:
         share = window_cell_share(model_runner.token_to_kv_pool)
         raise ValueError(
             f"hybrid SWA memory: the window pool holds {pool} tokens and {model_runner.max_running_requests} running "
-            f"requests on the {cache} can hold {demand} of it (window {window}, page {model_runner.page_size}), so "
+            f"requests on the {cache} can hold {demand} of it (window {window}, page {page}), so "
             f"SGLang would retract running requests; launch with --swa-full-tokens-ratio "
-            f"{fitting_ratio(full, pool, demand + int(model_runner.page_size), share):.4f}, lower "
+            f"{fitting_ratio(full, pool, demand + page, share):.4f}, lower "
             "--max-running-requests, or launch with --disable-hybrid-swa-memory")
     logger.info("[neuron] hybrid SWA memory: window pool %d tokens, at least the %d that %d running requests can hold "
                 "on the %s", pool, demand, model_runner.max_running_requests, cache)
