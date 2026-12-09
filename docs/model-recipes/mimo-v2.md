@@ -274,8 +274,27 @@ Measured at 8K (bf16 cache, no MTP): GSM8K 0.901 (1319, parallel 8); decode TPOT
 c = 1 / 8 / 16 (19.45 / 21.32 ms without DCP: the DCP step runs nkilib's attention kernel with its collectives on all 48
 layers, not the fused attention half). The pool holds 2620 pages of 128 tokens a rank for every layer, 2.68M tokens of
 context over the group: DCP is the capacity point (1M contexts, more of them), not the latency one. With the FP8 cache
-(`--kv-cache-dtype fp8_e4m3`): GSM8K 0.910, TPOT 34.96 / 46.88 ms at c = 1 / 8, 5240 pages a rank (5.37M tokens). Not yet with
-NEURON_MTP or the hybrid window pool.
+(`--kv-cache-dtype fp8_e4m3`): GSM8K 0.910, TPOT 34.96 / 46.88 ms at c = 1 / 8, 5240 pages a rank (5.37M tokens).
+
+**On a PD decode, the full layers only** (the [PD](#pd-two-trn248xlarge-nixl-over-efa) decode's launch plus
+`--dcp-size 8`, the hybrid window pool and NEURON_MTP kept; the prefill unchanged, without DCP): only the 9 full layers'
+KV is sharded; the sliding and MTP layers stay whole on every rank in the window pool
+(`decode_context_parallel.full_layers_only`, `catalog`: `dcp_window_pool`). Both of the hybrid allocator's sides page
+in virtual pages of 8 blocks, the full side over 8x its pool (`sglang_patches/dcp_window_pool.py`), so a full virtual
+page still pairs with one window page at the same offsets; the window pool keeps all 8 blocks of its page, the full
+pool this rank's one. The full layers run the vendored CP path inside the fused attention half (Q gathered over the
+group, the partial softmaxes merged over the d-tile of V's 128 channels only: `CP_out_channels`); the sliding layers
+are the non-DCP ones. The transfer: the full pages go whole to their owners (`sglang_patches/dcp_page_transfer.py`),
+the window state re-cut in the window pool's blocks from a block-aligned window start, as the prefill sends it.
+`tools/mimo_v2/check_dcp_span.py` checks a full layer's verify span on 8 ranks (spans across a block and a virtual
+page).
+
+Measured on the 1P1D pair: with `--max-total-tokens 2106624`, 16.85M full-layer tokens over the group (2.11M without
+DCP); GSM8K 0.910 (200), needles 3 / 3 at 12K; the decode step 16.25 ms at 8K c = 1 (15.6 ms without DCP) and
+21.52 ms at 100K with 8 rows (23.92 ms before the merge took only V's tile and one Q gather). The step's DCP cost is
+the merge's collectives: each rank attends 8x the query heads over 1/8 of the KV, the same work as without DCP.
+The serve profiler (`SGLANG_NEURON_PROFILE_SERVE_RANKS`) needs device memory for its buffers: at 2106624 tokens it
+fails to allocate them and the server exits; at 1835008 it records.
 
 ### PD (two trn2.48xlarge, NIXL over EFA)
 
@@ -376,6 +395,23 @@ layers take about 712 us each against the 128K graph's 485 (nkilib attention_tkg
 100K, 485 at 128K, 901 at 256K). The K transposes on the PE are a smaller share than they look: the same bytes as a
 bf16 128-channel head, which nkilib loads with a DMA transpose, measured 344 us against 380 at 100K.
 
+### AgentX 1M, conc 16, 1P1D
+
+The same client and corpus (3600 s, prefill, decode and balancer restarted for each point), on the
+[1P1D pair](#pd-two-trn248xlarge-nixl-over-efa) at `MAX_RUNNING=16`, NEURON_MTP, the FP8 cache; the decode with and
+without [DCP over its full layers](#on-a-pd-decode-the-full-layers-only) (`--dcp-size 8`, `--max-total-tokens 1835008`):
+
+| Decode | full-layer tokens | requests | P50 / P90 interactivity | ITL P50 / P90 | TTFT P50 / P90 | output tok/s | a chip | retractions |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| without DCP | 2.11M | 954 | 100.3 / 63.9 | 9.96 / 15.63 ms | 17.9 / 94.9 s | 294.8 | 9.21 | 3028 |
+| DCP 8, the full layers only | 14.68M | 1049 | 110.9 / 71.9 | 9.00 / 13.87 ms | 21.0 / 77.7 s | 332.2 | 10.38 | 0 |
+
+Both runs fail the same 2 requests (the client's "no responses with actual content", 11K and 171K tokens of input).
+Under DCP the decode held at most 3.36M full-layer tokens and 12 running requests, and accepted 3.22 tokens a step.
+Without DCP the full pool ran short and SGLang retracted running requests, which went back through the prefill. At
+16 the prefill is the bound: over the DCP point's hour its queue held 10 requests at the median (15 at P90) while the
+decode ran 2 (2.7 on average), so TTFT is mostly the prefill's queue.
+
 ### Compile times and caches
 
 A first start compiles every graph: about 13 min at 8K, 26 min at 256K, 54 min at 1M (over five rungs; the ten
@@ -398,13 +434,14 @@ start with another `CACHE_DIR`.
 
 ## What a launch refuses
 
-- DP attention but on a PD decode with `--ep-size` equal to `--tp-size`, `--pp-size`; `--dcp-size` above 8, or with the hybrid window pool or NEURON_MTP; a layout whose heads, KV heads, experts or intermediate sizes do not shard
+- DP attention but on a PD decode with `--ep-size` equal to `--tp-size`, `--pp-size`; `--dcp-size` above 8, or with the hybrid window pool or NEURON_MTP but on a PD decode (there over the full layers only); a layout whose heads, KV heads, experts or intermediate sizes do not shard
   (every rank holds exactly one KV head: `--tp-size` a multiple of 8).
 - A `--kv-cache-dtype` other than bf16 or `fp8_e4m3`, a dtype other than bfloat16.
 - The split q/k/v projection layout (MiMo-V2-Flash), a scaled RoPE, grouped routing, shared experts, attention biases.
 - `--enable-multimodal`, `--mm-enable-dp-encoder`.
 - `NEURON_MTP` on a PD prefill (it takes `SGLANG_NEURON_MIMO_PD_MTP_KV=1` instead and writes the MTP layers' KV for the
-  decode), with DCP or DP attention, with other chain-shape flags than 3 / 1 / 4, or with logprobs.
+  decode), with DCP but on a PD decode's full layers, with DP attention, with other chain-shape flags than 3 / 1 / 4,
+  or with logprobs.
 
 ## Next
 
@@ -420,4 +457,4 @@ start with another `CACHE_DIR`.
 - **Deployment**: a bigger decode batch behind the PD prefill, replicas, DP attention on the PD decode (measured as the
   throughput layout above).
 - **FP8 KV cache**: per-layer KV scales from a calibration.
-- **DCP**: with NEURON_MTP and over the hybrid window pool.
+- **DCP**: the aggregated server over the hybrid window pool (only a PD decode shards the full layers alone).
