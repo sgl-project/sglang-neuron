@@ -34,6 +34,9 @@ SERVED_PACKAGES = (
     "sglang_neuron.models.qwen3_moe",
     "sglang_neuron.models.glm4",
     "sglang_neuron.models.hy_v3",
+    # the hybrid SWA pool's two MHA pools (full and window), the window state as upstream's SWA state component, and
+    # the MTP layers' KV as SGLang's draft entries (SGLANG_NEURON_MIMO_PD_MTP_KV on the prefill)
+    "sglang_neuron.models.mimo_v2",
 )
 # The model packages served under --dcp-size between a prefill and a decode of the same DCP size and attention TP:
 # rank r's pool holds the same DCP share of every request on both sides (memory_pool dcp_interleave), so upstream's
