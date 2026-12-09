@@ -961,13 +961,23 @@ def _cp_gather_correct_and_scale_to_hbm(
     # With batch sharding, the NC's tiles are at offset nc_offset in the full buffer.
     nc_offset = atp.bs_prg_id * n_bsq_tiles if is_batch_sharded else 0
 
+    # [MiMo-V2] every rank's stats in one DMA (rank-major on the free dim), sliced in SBUF below: nkilib loaded them
+    # rank by rank, max then sum and max again (3 x CP small DMAs on one queue, ~40 us a full layer at CP 8)
+    w_stats = 2 * n_bsq_tiles_full
+    all_stats_sb = sbm.alloc_stack((s_active_bqh_tile, CP * w_stats), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(all_stats_sb.reshape((s_active_bqh_tile, CP, w_stats)),
+                  all_stats_hbm.rearrange(("C", "p", "f"), ("p", "C", "f"), {}))
+
+    def _rank_stats(rank_idx, col):
+        lo = rank_idx * w_stats + col + nc_offset
+        return all_stats_sb[:, lo : lo + n_bsq_tiles]
+
     global_max_reduce_op = nl.minimum if max_negated else nl.maximum
     global_max_sb = sbm.alloc_stack(stats_shape, dtype=nl.float32, buffer=nl.sbuf)
-    nisa.dma_copy(global_max_sb, all_stats_hbm[0, :, nc_offset : nc_offset + n_bsq_tiles])
+    nisa.tensor_copy(global_max_sb, _rank_stats(0, 0))
     for rank_idx in nl.static_range(1, CP):
-        rank_max = sbm.alloc_stack(stats_shape, dtype=nl.float32, buffer=nl.sbuf)
-        nisa.dma_copy(rank_max, all_stats_hbm[rank_idx, :, nc_offset : nc_offset + n_bsq_tiles])
-        nisa.tensor_tensor(dst=global_max_sb, data1=global_max_sb, data2=rank_max, op=global_max_reduce_op)
+        nisa.tensor_tensor(dst=global_max_sb, data1=global_max_sb, data2=_rank_stats(rank_idx, 0),
+                           op=global_max_reduce_op)
 
     # Local correction: exp(local_max - global_max)
     local_correction = sbm.alloc_stack(stats_shape, dtype=nl.float32, buffer=nl.sbuf)
@@ -980,20 +990,13 @@ def _cp_gather_correct_and_scale_to_hbm(
     """
     Global sum = sum_i(local_sum_i * correction_i)
 
-    Note: rank_max is re-loaded from HBM here (not cached from the max loop above)
-    because NKI doesn't support loop-variable-indexed SBUF arrays. The stats tensor
-    is small (tile layout), so the extra DMA is negligible vs collective latency.
+    Every rank's max and sum are slices of all_stats_sb (loaded once above).
     """
     global_sum_sb = sbm.alloc_stack(stats_shape, dtype=nl.float32, buffer=nl.sbuf)
     nisa.memset(global_sum_sb, value=0.0)
     for rank_idx in nl.static_range(CP):
-        rank_sum = sbm.alloc_stack(stats_shape, dtype=nl.float32, buffer=nl.sbuf)
-        rank_max = sbm.alloc_stack(stats_shape, dtype=nl.float32, buffer=nl.sbuf)
-        nisa.dma_copy(
-            rank_sum,
-            all_stats_hbm[rank_idx, :, n_bsq_tiles_full + nc_offset : n_bsq_tiles_full + nc_offset + n_bsq_tiles],
-        )
-        nisa.dma_copy(rank_max, all_stats_hbm[rank_idx, :, nc_offset : nc_offset + n_bsq_tiles])
+        rank_sum = _rank_stats(rank_idx, n_bsq_tiles_full)
+        rank_max = _rank_stats(rank_idx, 0)
         rank_correction = sbm.alloc_stack(stats_shape, dtype=nl.float32, buffer=nl.sbuf)
         if max_negated:
             nisa.tensor_tensor(dst=rank_correction, data1=global_max_sb, data2=rank_max, op=nl.subtract)
@@ -1104,23 +1107,13 @@ def _cp_output_reduce_scatter(
         collective_dim=0,
     )
 
-    # Transpose back to SBUF: (q_heads, B, d, S) -> (d, B, q_heads, S)
+    # Load straight to SBUF with d on the partitions: (q_heads, B, d, S) -> (d, B, q_heads, S), as the all_to_all
+    # path loads its chunks. [MiMo-V2] nkilib reshaped (H, B, d, S) to (B*H*S, d) and transposed, which holds only at
+    # S_tkg = 1 (a NEURON_MTP verify span came back token-scrambled); an HBM-to-HBM (B, H, S, d) rearrange first fixed
+    # the order but moved one element a descriptor (~270 us a full layer at B 5, S 4)
     attn_final_sb = sbm.alloc_stack((d_head, BQS_out), dtype=dtype, buffer=nl.sbuf)
-    sbm.open_scope()
-    if q_heads == 1:
-        attn_load = nl.ndarray((BQS_out, d_head), dtype=dtype, buffer=nl.sbuf)
-        nisa.dma_copy(attn_load, attn_scattered_hbm.reshape((BQS_out, d_head)))
-    else:
-        # Rearrange in HBM: (H, B, d, S) -> (B, H, d, S)
-        attn_bhds = nl.ndarray((B, q_heads, d_head, S_tkg), dtype=dtype, buffer=nl.shared_hbm, name="cp_attn_bhds" + tag)
-        attn_scattered_view = attn_scattered_hbm.rearrange(("H", "B", "d", "S"), ("B", "H", "d", "S"), {})
-        nisa.dma_copy(attn_bhds, attn_scattered_view)
-        attn_load = nl.ndarray((BQS_out, d_head), dtype=dtype, buffer=nl.sbuf)
-        nisa.dma_copy(attn_load, attn_bhds.reshape((BQS_out, d_head)))
-    psum = nl.ndarray((d_head, BQS_out), dtype=dtype, buffer=nl.psum)
-    nisa.nc_transpose(psum, attn_load)
-    nisa.tensor_copy(attn_final_sb, psum)
-    sbm.close_scope()
+    nisa.dma_copy(dst=attn_final_sb.reshape((d_head, B, q_heads, S_tkg)),
+                  src=attn_scattered_hbm.rearrange(("H", "B", "d", "S"), ("d", "B", "H", "S"), {}))
 
     return attn_final_sb
 
