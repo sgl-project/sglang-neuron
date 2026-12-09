@@ -8,39 +8,19 @@ marks empty. Its blocks are 256 tokens (the I-sharded kernels take a multiple of
 intermediate dimension.
 
 The FP8 experts (moe.py) go to the kernel as they are, with their per-row scales spread per channel; their SwiGLU
-clamps the gate above and the up both ways at ``swiglu_limit``."""
+clamps the gate above and the up both ways at ``swiglu_limit``. They run on a copy of the hybrid kernel that feeds the
+FP8 tiles to the matmul directly (kernels/moe_cte_fp8w.py, kernels/PROVENANCE.md): nkilib's copies each weight tile to
+bf16 on the vector engine first."""
 
-import nki
-import nki.language as nl
 import torch
 import torch.nn.functional as F
-from nkilib.core.moe.moe_cte.moe_cte import (ActFnType, ExpertAffinityScaleMode, MoECTEImplementation, MoECTESpec,
-                                             ShardOnBlockConfig, ShardOnIConfig, SkipMode)
-from nkilib.core.moe.moe_cte.moe_cte import moe_cte as _nki_moe_cte
 
 from sglang_neuron.backend.stack import wrap_nki
+from sglang_neuron.models.hy_v4_flash.kernels.moe_cte_fp8w import moe_cte_fp8w
 from sglang_neuron.ops.moe.moe_blockwise import build_blockwise_mapping
 from sglang_neuron.utils.hardware_config import get_logical_nc_config
 
 BLOCK_SIZE = 256
-
-
-@nki.jit(mode="trace")
-def _moe_cte_hybrid(hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
-                    token_position_to_id, block_to_expert, conditions, gate_up_proj_scale, down_proj_scale,
-                    num_static_block, limit):
-    spec = MoECTESpec(implementation=MoECTEImplementation.shard_on_i_hybrid, shard_on_block=ShardOnBlockConfig(),
-                      shard_on_I=ShardOnIConfig(num_static_block=num_static_block))
-    return _nki_moe_cte(
-        hidden_states=hidden_states, expert_affinities_masked=expert_affinities_masked,
-        gate_up_proj_weight=gate_up_proj_weight, down_proj_weight=down_proj_weight,
-        token_position_to_id=token_position_to_id, block_to_expert=block_to_expert, block_size=BLOCK_SIZE, spec=spec,
-        conditions=conditions, gate_up_proj_scale=gate_up_proj_scale, down_proj_scale=down_proj_scale,
-        activation_function=ActFnType.SiLU, skip_dma=SkipMode(skip_token=True, skip_weight=False),
-        compute_dtype=nl.bfloat16, is_tensor_update_accumulating=True,
-        expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
-        gate_clamp_upper_limit=limit, gate_clamp_lower_limit=None, up_clamp_upper_limit=limit,
-        up_clamp_lower_limit=-limit)
 
 
 def prefill_experts(x: torch.Tensor, gate_up: torch.Tensor, down: torch.Tensor, gate_up_scale: torch.Tensor,
@@ -60,7 +40,8 @@ def prefill_experts(x: torch.Tensor, gate_up: torch.Tensor, down: torch.Tensor, 
     conditions = F.pad(conditions, (0, 2))
     gu_scale = gate_up_scale.float().reshape(experts, 1, 2 * intermediate)
     dn_scale = down_scale.float().reshape(experts, 1, hidden)
-    out = wrap_nki(_moe_cte_hybrid)[get_logical_nc_config()](
-        x, affinities.to(x.dtype).reshape(-1, 1), gate_up, down, token_position_to_id, block_to_expert.reshape(-1, 1),
-        conditions, gu_scale, dn_scale, num_static_block=experts, limit=float(limit))
+    out = wrap_nki(moe_cte_fp8w)[get_logical_nc_config()](
+        conditions, x, affinities.to(x.dtype).reshape(-1, 1), gate_up, down, token_position_to_id,
+        block_to_expert.reshape(-1, 1), gu_scale, dn_scale, block_size=BLOCK_SIZE, num_static_block=experts,
+        skip_token=True, limit=float(limit))
     return (out[:, 0] if out.dim() == 3 else out)[:tokens]
