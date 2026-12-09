@@ -12,9 +12,19 @@ which libfabric needs to load its Neuron HMEM support.
 The plugin's other PD patches are written against ``NixlKVManager`` (the head-major slice transfer, DCP, PP, the
 token context-parallel scatter, the kernel-cache hand-offs and the recurrent-state components). None of them applies
 to ``MooncakeKVManager``, so a Mooncake launch is served only where upstream's own transfer is correct for the Neuron
-pools: a model of ``SERVED_PACKAGES`` without PP, DCP, attention CP or a declared decode layout, and a prefill and a
-decode of the same attention TP. The last is checked per peer (``refuse_head_slice``), since a prefill learns its
-decode's attention TP only when the decode registers."""
+pools: a model of ``SERVED_PACKAGES`` without PP, attention CP or a declared decode layout, and a prefill and a
+decode of the same attention TP; under DCP, peers of one DCP size of a model of ``DCP_SERVED_PACKAGES``
+(``refuse_other_dcp``: upstream's page-for-page transfer), or a DCP decode from a prefill without DCP (below). The
+attention TP is checked per peer (``refuse_head_slice``), since a prefill learns its decode's attention TP only when
+the decode registers.
+
+A DCP decode of an MHA pool is served the way sglang_patches.dcp_page_transfer serves it over NIXL, from a prefill
+without DCP: the decode announces its pool's DCP run in a trailing registration frame (``decode_registration``), the
+prefill reads it (``register_info_from_zmq``), refuses a decode it cannot send whole pages to (``publish_peer``:
+the room fails with the reason, as upstream's state-layout rejection does), and sends each request page whole to the
+DCP rank that keeps it (``send_kvcache_dcp``, dcp_page_transfer.build_dcp_page_transfer_plan). The window state of a
+hybrid SWA pool goes as upstream's SWA state component, in the window pool's blocks (sglang_patches.dcp_window_pool).
+dcp_page_transfer's decode- and prefill-side hooks on SGLang's common classes run under both backends."""
 
 from __future__ import annotations
 
@@ -55,6 +65,17 @@ _TARGETS_MD5 = {
     # where the transfer worker picks the slice path and fails the room on a nonzero return
     (_CONN, "MooncakeKVManager.transfer_worker"): "0b7a713e13d1037299f1ba9443cd506f",
 }
+# the DCP page transfer's targets: the decode's registration message (21 frames, read by index, so a trailing frame
+# is past what KVArgsRegisterInfo.from_zmq reads), its parse, the prefill's peer registration (returns the rejection
+# reason, kept in state_layout_rejections, which fails the session's rooms) and the DCP send the transfer worker calls
+# for a peer requires_dcp_relayout marks (with the request's whole decode page list, its chunk's start and prefix)
+_DCP_TARGETS_MD5 = {
+    (_CONN, "MooncakeKVManager.build_receiver_registration_message"): "e6ba4712a1129d1293001101c598aada",
+    (_CONN, "KVArgsRegisterInfo.from_zmq"): "fb312425d7b78a6ba28a3353e5515aa3",
+    (_CONN, "MooncakeKVManager._publish_peer_registration"): "7c732b51f7df63bb42eb2bbb787947e4",
+    (_CONN, "MooncakeKVManager.send_kvcache_dcp"): "aaff8e95cc88b44aabaf5914564595f2",
+    (_CONN, "MooncakeKVManager.send_kvcache"): "3b4215b2f4ecc77eade50b4da0023e0e",
+}
 
 
 def launch_problems(server_args, policy, spec, environ=os.environ) -> list:
@@ -66,8 +87,9 @@ def launch_problems(server_args, policy, spec, environ=os.environ) -> list:
                         + ", ".join(p.rsplit(".", 1)[-1] for p in SERVED_PACKAGES))
     if policy.pp_size > 1:
         problems.append(f"--pp-size {policy.pp_size}: a pipelined server's stage transfers are NIXL's")
-    if policy.dcp_size > 1 and package not in DCP_SERVED_PACKAGES:
-        problems.append(f"--dcp-size {policy.dcp_size}: the DCP page transfer of this model is NIXL's")
+    if policy.dcp_size > 1 and package not in DCP_SERVED_PACKAGES and policy.role != "decode":
+        problems.append(f"--dcp-size {policy.dcp_size} on a prefill: the DCP page transfer of this model is NIXL's (a "
+                        "DCP decode is served, its prefill without DCP sending it whole pages)")
     if int(getattr(server_args, "attn_cp_size", 1) or 1) > 1:
         problems.append(f"--attn-cp-size {server_args.attn_cp_size}: the context-parallel KV scatter is NIXL's")
     if policy.decode_layout:
@@ -177,13 +199,115 @@ def registerable_regions(original_fn, self, *args, **kwargs):
 
 
 def refuse_other_dcp(original_fn, self, dst_dcp_size, dst_dcp_rank, *args, **kwargs):
-    """AROUND CommonKVManager.requires_dcp_relayout on a Mooncake server: only a decode of this prefill's DCP size (a
-    page-for-page transfer) is served; the page and stripe relayouts are NIXL's (sglang_patches/dcp_page_transfer)."""
-    if int(dst_dcp_size) != int(self.dcp_size):
-        raise RuntimeError(f"Mooncake moves the KV between peers of one DCP size only (prefill --dcp-size "
-                           f"{self.dcp_size}, decode --dcp-size {dst_dcp_size}); use --disaggregation-transfer-backend "
-                           "nixl for this pairing")
+    """AROUND CommonKVManager.requires_dcp_relayout on a Mooncake server: a decode of this prefill's DCP size (a
+    page-for-page transfer), or a DCP decode of an MHA pool from a prefill without DCP (whole pages, send_kvcache_dcp;
+    publish_peer refuses a decode they cannot reach) is served; the other relayouts are NIXL's
+    (sglang_patches/dcp_page_transfer)."""
+    if int(dst_dcp_size) != int(self.dcp_size) and (int(self.dcp_size) != 1 or _mla(self)):
+        raise RuntimeError(f"Mooncake moves the KV between peers of one DCP size, or from an MHA prefill without DCP "
+                           f"to a DCP decode (prefill --dcp-size {self.dcp_size}, decode --dcp-size {dst_dcp_size}); "
+                           "use --disaggregation-transfer-backend nixl for this pairing")
     return original_fn(self, dst_dcp_size, dst_dcp_rank, *args, **kwargs)
+
+
+# The DCP page transfer
+def _mla(mgr) -> bool:
+    return bool(mgr.is_mla_backend or mgr.is_hybrid_mla_backend)
+
+
+def decode_registration(original_fn, self, *args, **kwargs):
+    """AROUND MooncakeKVManager.build_receiver_registration_message: the decode's DCP frame, trailing upstream's."""
+    from sglang_neuron.sglang_patches import dcp_page_transfer
+
+    msg = list(original_fn(self, *args, **kwargs))
+    if int(getattr(self, "dcp_size", 1)) > 1:
+        msg.append(dcp_page_transfer.DCP_INTERLEAVE_FRAME + dcp_page_transfer.decode_frame(self).encode())
+    return msg
+
+
+def register_info_from_zmq(original_fn, cls, msg, *args, **kwargs):
+    """AROUND KVArgsRegisterInfo.from_zmq: the decode's DCP frame (a run of 1 without one)."""
+    from sglang_neuron.sglang_patches import dcp_page_transfer
+
+    return dcp_page_transfer.from_zmq(original_fn, cls, msg, *args, **kwargs)
+
+
+def page_peer_problem(mgr, info):
+    """Why this prefill cannot send the DCP decode ``info`` whole pages, or None. The decode's DCP run must be this
+    prefill's page, both sides of one attention TP with the same page bytes in every KV entry, and of state only a
+    hybrid SWA pool's window, to a decode that keeps a window pool (as dcp_page_transfer.check_page_peer over NIXL)."""
+    from sglang.srt.disaggregation.base.conn import StateType
+
+    if _mla(mgr):
+        return "a DCP decode of an MLA pool takes upstream's token plan, which the Neuron MLA pool does not match"
+    if int(mgr.dcp_size) > 1:
+        return f"this prefill runs --dcp-size {mgr.dcp_size}: a DCP prefill's stripe transfer is NIXL's"
+    page = int(mgr.kv_args.page_size)
+    run = int(getattr(info, "dst_dcp_interleave", 1) or 1)
+    if run != page:
+        return (f"the decode's DCP run is {run} tokens, not this prefill's {page}-token page (a decode without the "
+                "Neuron DCP pool)")
+    if int(info.dst_attn_tp_size) != int(mgr.attn_tp_size):
+        return (f"prefill attention TP {mgr.attn_tp_size}, decode {info.dst_attn_tp_size}: the head-major page "
+                "slices are NIXL's")
+    states = list(getattr(mgr.kv_args, "state_types", None) or [])
+    if any(state != StateType.SWA for state in states):
+        return f"the DCP page transfer sends no state but a hybrid SWA pool's window ({states})"
+    if states and not list(info.dst_state_data_ptrs or []):
+        return ("the decode registered no window pool: a DCP decode takes the window state only on the hybrid SWA "
+                "pool, which keeps it whole on every rank (decode_context_parallel.full_layers_only)")
+    src = [int(n) for n in mgr.kv_args.kv_item_lens]
+    dst = [int(n) for n in (info.dst_kv_item_lens or [info.dst_kv_item_len] * len(src))]
+    if src != dst:
+        return f"page bytes differ: prefill {sorted(set(src))}, decode {sorted(set(dst))}"
+    return None
+
+
+def publish_peer(original_fn, self, mooncake_session_id, decode_kv_args, *args, **kwargs):
+    """AROUND MooncakeKVManager._publish_peer_registration: a DCP decode this prefill cannot send whole pages to is
+    rejected (page_peer_problem); its rooms fail with the reason."""
+    mismatch = original_fn(self, mooncake_session_id, decode_kv_args, *args, **kwargs)
+    if mismatch is not None or int(self.dcp_size) != 1 or int(decode_kv_args.dst_dcp_size) <= 1:
+        return mismatch
+    problem = page_peer_problem(self, decode_kv_args)
+    if problem is None:
+        return None
+    problem = f"PD DCP page transfer to decode session {mooncake_session_id}: {problem}"
+    with self.session_lock:
+        self.state_layout_rejections[mooncake_session_id] = problem
+    return problem
+
+
+def send_kvcache_dcp(original_fn, self, mooncake_session_id, prefill_kv_indices, dst_kv_ptrs, dst_kv_indices, *args,
+                     dst_dcp_size, dst_dcp_rank, src_page_offset, decode_prefix_len, executor, dst_layer_ids,
+                     dst_kv_item_lens=None, dst_attn_tp_size=None, **kwargs):
+    """AROUND MooncakeKVManager.send_kvcache_dcp: an MHA pool sends the chunk's request pages whole, page k to DCP rank
+    k % D at its virtual page's entry of the decode's page list (dcp_page_transfer.build_dcp_page_transfer_plan), as
+    the NIXL page transfer does; a rank that owes this peer nothing of the chunk sends nothing. A nonzero return fails
+    the room."""
+    if _mla(self):
+        return original_fn(self, mooncake_session_id, prefill_kv_indices, dst_kv_ptrs, dst_kv_indices, *args,
+                           dst_dcp_size=dst_dcp_size, dst_dcp_rank=dst_dcp_rank, src_page_offset=src_page_offset,
+                           decode_prefix_len=decode_prefix_len, executor=executor, dst_layer_ids=dst_layer_ids,
+                           dst_kv_item_lens=dst_kv_item_lens, dst_attn_tp_size=dst_attn_tp_size, **kwargs)
+    import numpy as np
+
+    from sglang_neuron.sglang_patches import dcp_page_transfer
+
+    try:
+        src, dst = dcp_page_transfer.build_dcp_page_transfer_plan(
+            prefill_kv_indices, dst_kv_indices, dcp_size=int(dst_dcp_size), dcp_rank=int(dst_dcp_rank),
+            src_page_offset=int(src_page_offset or 0), decode_prefix_len=int(decode_prefix_len or 0),
+            physical_page_size=int(self.kv_args.page_size))
+    except ValueError as exc:
+        logger.error("[neuron] Mooncake DCP page transfer (session %s): %s", mooncake_session_id, exc)
+        return 1
+    if src.size == 0:
+        return 0
+    return self.send_kvcache(mooncake_session_id, src.astype(np.int32), dst_kv_ptrs, dst.astype(np.int32), executor,
+                             dst_layer_ids=dst_layer_ids,
+                             dst_kv_item_len=int(dst_kv_item_lens[0]) if dst_kv_item_lens else None,
+                             dst_attn_tp_size=dst_attn_tp_size)
 
 
 def register_hooks(registry, around) -> None:
@@ -194,3 +318,8 @@ def register_hooks(registry, around) -> None:
     registry.register(f"{_CONN}.MooncakeKVManager._registerable_regions", registerable_regions, around)
     registry.register("sglang.srt.disaggregation.common.conn.CommonKVManager.requires_dcp_relayout", refuse_other_dcp,
                       around)
+    source_guard.check_targets(_DCP_TARGETS_MD5, __name__)
+    registry.register(f"{_CONN}.MooncakeKVManager.build_receiver_registration_message", decode_registration, around)
+    registry.register(f"{_CONN}.KVArgsRegisterInfo.from_zmq", register_info_from_zmq, around)
+    registry.register(f"{_CONN}.MooncakeKVManager._publish_peer_registration", publish_peer, around)
+    registry.register(f"{_CONN}.MooncakeKVManager.send_kvcache_dcp", send_kvcache_dcp, around)
