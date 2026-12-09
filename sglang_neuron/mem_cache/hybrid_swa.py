@@ -287,6 +287,11 @@ def check_window_pool(model_runner, window: int) -> None:
     # at too (decode_context_parallel.full_layers_only)
     allocator = getattr(model_runner, "token_to_kv_pool_allocator", None)
     page = int(getattr(allocator, "page_size", 0) or model_runner.page_size)
+    # what the window sub-allocator hands out: under DCP on the full layers alone, whole virtual pages inside the pool
+    # (sglang_patches.dcp_window_pool.allocator_init), fewer than the pool's tokens
+    handed = getattr(getattr(allocator, "swa_attn_allocator", None), "size", None)
+    if handed is not None:
+        pool = min(pool, int(handed))
     if chunk <= 0:
         raise ValueError("hybrid SWA memory needs chunked prefill, which SGLang resolved off: an unchunked prompt keeps "
                          "all of its window KV until its prefill ends; launch with --chunked-prefill-size, or with "

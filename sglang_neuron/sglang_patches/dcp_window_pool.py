@@ -56,10 +56,14 @@ def allocator_init(original_fn, self, size, size_swa, page_size, *args, **kwargs
     pages of D blocks and the full one over D x its pool."""
     size_d = _dcp_size()
     if size_d > 1:
+        # the window pool's blocks, its reserved block 0 included (NeuronMHATokenToKVPool.num_blocks)
+        blocks = size_swa // page_size + 1
         size, page_size = size * size_d, page_size * size_d
-        # whole virtual pages of window: the sub-allocator hands out only those, and SGLang's idle leak check
-        # compares its free tokens against size_swa
-        size_swa = size_swa // page_size * page_size
+        # whole virtual pages of window, and only those inside the pool: the sub-allocator hands out pages 1..n and
+        # page p is the pool's blocks [p * D, p * D + D), so (n + 1) * D <= blocks (a last page past the pool's end
+        # is a NIXL_ERR_NOT_FOUND on its transfer and an out-of-bounds write in the decode kernel). SGLang's idle
+        # leak check compares the free tokens against size_swa.
+        size_swa = (blocks // size_d - 1) * page_size
     return original_fn(self, size, size_swa, page_size, *args, **kwargs)
 
 
