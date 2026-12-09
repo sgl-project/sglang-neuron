@@ -264,7 +264,7 @@ def _attention_kvdp(X, H, eps, gamma, W_qkv, cos, sin, table, K_cache, V_cache, 
 
 
 def _attention_dcp(X, H, eps, gamma, W_qkv, cos, sin, table, K_cache, V_cache, active_mask, sink, softmax_scale,
-                   k_scale, v_scale, pos, start, dcp, dcp_mesh, dcp_mode):
+                   k_scale, v_scale, pos, start, dcp, dcp_mesh, dcp_mode, v_head_dim):
     """The attention over the DCP group's KV shards (attn_half's ``dcp``): masked by position over this rank's share of
     the prior (``pos`` the runtime's dcp_kv_end, ``start`` its dcp_kv_start on a sliding layer), the span's active part
     gated by the row's owner in ``active_mask``, the group's query heads gathered and the partial softmaxes merged
@@ -285,7 +285,7 @@ def _attention_dcp(X, H, eps, gamma, W_qkv, cos, sin, table, K_cache, V_cache, a
         W_out=None, bias_out=None, quantization_type_out=QuantizationType.NONE, weight_dequant_scale_out=None,
         input_dequant_scale_out=None, transposed_out=False, out_in_sb=False, softmax_scale=softmax_scale,
         pos_ids=pos, swa_start_pos_ids=start, k_scale=k_scale, v_scale=v_scale, CP=dcp,
-        CP_replica_group=nccl.ReplicaGroup(cells), CP_collective_mode=dcp_mode,
+        CP_replica_group=nccl.ReplicaGroup(cells), CP_collective_mode=dcp_mode, CP_out_channels=v_head_dim,
     )
 
 
@@ -333,7 +333,8 @@ def attn_half(X, rmsnorm_X_gamma, W_qkv, cos, sin, active_blocks_table, K_cache,
     if dcp > 1:
         heads_out, k_new, v_new = _attention_dcp(X, H, rmsnorm_X_eps, rmsnorm_X_gamma, W_qkv, cos, sin,
                                                  active_blocks_table, K_cache, V_cache, attention_mask, sink,
-                                                 softmax_scale, k_scale, v_scale, pos, start, dcp, dcp_mesh, dcp_mode)
+                                                 softmax_scale, k_scale, v_scale, pos, start, dcp, dcp_mesh, dcp_mode,
+                                                 v_head_dim)
     elif kvdp > 1:
         heads_out, k_new, v_new = _attention_kvdp(X, H, rmsnorm_X_eps, rmsnorm_X_gamma, W_qkv, cos, sin,
                                                   active_blocks_table, K_cache, V_cache, attention_mask, sink,

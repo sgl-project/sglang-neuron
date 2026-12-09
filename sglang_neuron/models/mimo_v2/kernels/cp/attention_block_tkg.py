@@ -159,6 +159,7 @@ def attention_block_tkg(
     CP: int = 1,
     CP_replica_group: Optional[ReplicaGroup] = None,
     CP_collective_mode: Optional[CPCollectiveMode] = None,
+    CP_out_channels: Optional[int] = None,
     seq_packed_attention_mask: Optional[nl.NkiTensor] = None,
     seq_packed_active_blocks_table: Optional[nl.NkiTensor] = None,
     seq_packed_q_index_table: Optional[nl.NkiTensor] = None,
@@ -718,7 +719,9 @@ def attention_block_tkg(
             _bqs_in = B_attn * cp_in_q_heads * S_tkg
             _bqs_out = _bqs_in * CP
             _Q_gathered = sbm.alloc_stack((nl.tile_size.pmax, _n_t * _bqs_out), dtype=Q_tkg_sb.dtype, buffer=nl.sbuf)
-            for _t in range(_n_t):
+            if cp_in_q_heads == 1:
+                _cp_q_gather_d_tiled_one_head(Q_tkg_sb, _Q_gathered, _n_t, CP, B_attn, S_tkg, CP_replica_group, sbm)
+            for _t in range(_n_t if cp_in_q_heads != 1 else 0):
                 _q_t = _CP_attention_input_collectives(
                     Q_tkg_sb[:, nl.ds(_t * _bqs_in, _bqs_in)],
                     cp_in_q_heads,
@@ -961,7 +964,8 @@ def attention_block_tkg(
         if d_head > nl.tile_size.pmax:
             attn_out = _cp_output_d_tiled(attn_out, cp_softmax_stats_out, CP, B_attn, q_heads_attn, q_heads_after_cp,
                                           d_head, S_tkg, CP_replica_group, sbm,
-                                          CP_collective_mode or CPCollectiveMode.ALL_TO_ALL)
+                                          CP_collective_mode or CPCollectiveMode.ALL_TO_ALL,
+                                          out_channels=CP_out_channels)
         else:
           attn_out = _CP_attention_output_collectives(
             attn_out,
@@ -1185,13 +1189,38 @@ def _kvdp_output_d_tiled(attn_hbm, q_heads, d_head, KVDP, B_attn, S, replica_gro
     return dst.reshape((KVDP * B_attn, q_heads, d_head, S))
 
 
-def _cp_output_d_tiled(attn_hbm, stats, CP, B, q_heads_attn, q_heads, d_head, S_tkg, replica_group, sbm, mode):
+def _cp_q_gather_d_tiled_one_head(Q_tkg_sb, Q_gathered, n_t, CP, B, S_tkg, replica_group, sbm):
+    """[MiMo-V2] The CP Q gather of one query head a rank above pmax channels: every d-tile in ONE all_gather (a
+    collective a tile costs its latency on the critical path), then each tile read back with runs of B*S tokens and
+    ordered on chip, (C, B, S) -> (B, C, S). Q_tkg_sb [pmax, n_t * B*S], d-tile outermost; Q_gathered
+    [pmax, n_t * B*CP*S], the same tiles over the CP group's heads."""
+    pmax = nl.tile_size.pmax
+    BS = B * S_tkg
+    q_hbm = nl.ndarray((n_t * pmax, BS), dtype=Q_tkg_sb.dtype, buffer=nl.shared_hbm, name="Q_hbm_cp_dt")
+    for t in range(n_t):
+        nisa.dma_copy(q_hbm[t * pmax:(t + 1) * pmax, :], Q_tkg_sb[:, nl.ds(t * BS, BS)])
+    q_all = nl.ndarray((CP * n_t * pmax, BS), dtype=Q_tkg_sb.dtype, buffer=nl.shared_hbm, name="Q_gathered_hbm_cp_dt")
+    ncc.all_gather(dsts=[q_all], srcs=[q_hbm], replica_group=replica_group, collective_dim=0)
+    q_view = q_all.reshape((CP, n_t, pmax, BS))
+    for t in range(n_t):
+        q_t = sbm.alloc_stack((pmax, CP * BS), dtype=Q_tkg_sb.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=q_t.reshape((pmax, CP, BS)),
+                      src=q_view.select(1, t).rearrange(("C", "d", "f"), ("d", "C", "f"), {}))
+        nisa.tensor_copy(Q_gathered[:, nl.ds(t * CP * BS, CP * BS)].reshape((pmax, B, CP, S_tkg)),
+                         q_t.reshape((pmax, CP, B, S_tkg)).rearrange(("d", "C", "B", "S"), ("d", "B", "C", "S"), {}))
+
+
+def _cp_output_d_tiled(attn_hbm, stats, CP, B, q_heads_attn, q_heads, d_head, S_tkg, replica_group, sbm, mode,
+                       out_channels=None):
     """[MiMo-V2] The CP output of heads above pmax channels: attention_tkg's unnormalized [B, q_heads_attn, d, S] HBM
     output (its d-tiled store), merged one pmax-channel d-tile at a time by nkilib's own CP output collectives (the
     softmax stats are the heads', shared by every tile; each tile's collectives have their own buffer names). Returns
-    [B, q_heads, d, S] @ HBM, the layout of the non-CP path."""
+    [B, q_heads, d, S] @ HBM, the layout of the non-CP path. ``out_channels`` (default d_head): merge only the d-tiles
+    holding a head's first out_channels channels, the rest of ``out`` left unwritten (a V padded past v_head_dim, whose
+    tail the caller never reads: each tile costs two collectives)."""
     pmax = nl.tile_size.pmax
-    n_t = d_head // pmax
+    n_t = div_ceil(out_channels or d_head, pmax)
+    kernel_assert(n_t <= d_head // pmax, f"out_channels {out_channels} exceeds d_head {d_head}")
     if nl.num_programs(axes=0) > 1:
         # both programs stored rows of attn_hbm, and each reads all of them below
         nisa.core_barrier(data=attn_hbm, cores=(0, 1))
