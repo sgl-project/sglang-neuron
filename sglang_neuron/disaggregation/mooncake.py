@@ -33,7 +33,14 @@ SERVED_PACKAGES = (
     "sglang_neuron.models.qwen3",
     "sglang_neuron.models.qwen3_moe",
     "sglang_neuron.models.glm4",
+    "sglang_neuron.models.hy_v3",
 )
+# The model packages served under --dcp-size between a prefill and a decode of the same DCP size and attention TP:
+# rank r's pool holds the same DCP share of every request on both sides (memory_pool dcp_interleave), so upstream's
+# page-for-page transfer (requires_dcp_relayout False) moves it as it is, the page side buffers (Hy3's sparse
+# summaries, memory_pool.PAGE_SIDE_BUFFERS) and the MTP layer's KV with it. Other DCP pairings (a prefill without DCP,
+# or of another DCP size: the page and stripe hand-offs of sglang_patches/dcp_page_transfer) are NIXL's.
+DCP_SERVED_PACKAGES = ("sglang_neuron.models.hy_v3",)
 # libfabric loads its Neuron HMEM support from the Neuron SDK's libraries
 NEURON_LIB_DIR = "/opt/aws/neuron/lib"
 
@@ -56,8 +63,8 @@ def launch_problems(server_args, policy, spec, environ=os.environ) -> list:
                         + ", ".join(p.rsplit(".", 1)[-1] for p in SERVED_PACKAGES))
     if policy.pp_size > 1:
         problems.append(f"--pp-size {policy.pp_size}: a pipelined server's stage transfers are NIXL's")
-    if policy.dcp_size > 1:
-        problems.append(f"--dcp-size {policy.dcp_size}: the DCP page transfer is NIXL's")
+    if policy.dcp_size > 1 and package not in DCP_SERVED_PACKAGES:
+        problems.append(f"--dcp-size {policy.dcp_size}: the DCP page transfer of this model is NIXL's")
     if int(getattr(server_args, "attn_cp_size", 1) or 1) > 1:
         problems.append(f"--attn-cp-size {server_args.attn_cp_size}: the context-parallel KV scatter is NIXL's")
     if policy.decode_layout:
@@ -166,9 +173,21 @@ def registerable_regions(original_fn, self, *args, **kwargs):
     return coalesced
 
 
+def refuse_other_dcp(original_fn, self, dst_dcp_size, dst_dcp_rank, *args, **kwargs):
+    """AROUND CommonKVManager.requires_dcp_relayout on a Mooncake server: only a decode of this prefill's DCP size (a
+    page-for-page transfer) is served; the page and stripe relayouts are NIXL's (sglang_patches/dcp_page_transfer)."""
+    if int(dst_dcp_size) != int(self.dcp_size):
+        raise RuntimeError(f"Mooncake moves the KV between peers of one DCP size only (prefill --dcp-size "
+                           f"{self.dcp_size}, decode --dcp-size {dst_dcp_size}); use --disaggregation-transfer-backend "
+                           "nixl for this pairing")
+    return original_fn(self, dst_dcp_size, dst_dcp_rank, *args, **kwargs)
+
+
 def register_hooks(registry, around) -> None:
     from sglang_neuron.sglang_patches import source_guard
 
     source_guard.check_targets(_TARGETS_MD5, __name__)
     registry.register(f"{_CONN}.{_SEND_SLICE}", refuse_head_slice, around)
     registry.register(f"{_CONN}.MooncakeKVManager._registerable_regions", registerable_regions, around)
+    registry.register("sglang.srt.disaggregation.common.conn.CommonKVManager.requires_dcp_relayout", refuse_other_dcp,
+                      around)
