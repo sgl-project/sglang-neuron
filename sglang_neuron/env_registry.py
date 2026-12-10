@@ -94,6 +94,9 @@ KNOBS: dict = {
     "SGLANG_NEURON_HBM_TAIL_GUARD": CONFIG,
     # HiCache L2's host<->device copies (mem_cache/host_pool.py)
     "SGLANG_NEURON_HICACHE_ASYNC_LOAD": CONFIG,
+    # the bounds of one L2 batch copy call (mem_cache/host_pool.MAX_BATCH_OPS / MAX_BATCH_BYTES)
+    "SGLANG_NEURON_HICACHE_BATCH_MB": CONFIG,
+    "SGLANG_NEURON_HICACHE_BATCH_OPS": CONFIG,
     "SGLANG_NEURON_HICACHE_STATS": DEBUG,
     "SGLANG_NEURON_HICACHE_VERIFY": DEBUG,
     # the HBM the recurrent-state radix checkpoint store leaves free (mem_cache/state_checkpoint_pool.RESERVE_ENV)
