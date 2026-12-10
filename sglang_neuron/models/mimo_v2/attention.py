@@ -291,7 +291,7 @@ class MiMoAttention(nn.Module):
                 n_cols = min(n_cols, table.shape[1])
                 k_cache, v_cache, table = wrap_nki(prefill_pack)[get_logical_nc_config()](
                     k_cache, v_cache, table.to(torch.int32), md["cached_seq_len"].to(torch.int32).reshape(1, 1),
-                    n_cols=n_cols, window=window)
+                    n_cols=n_cols, window=window, tokens=0 if window else tokens)
             else:
                 window = {}
                 if self.sliding_window:
