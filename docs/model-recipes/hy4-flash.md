@@ -77,13 +77,17 @@ The random 8192 / 1024 benchmark (`python3 -m sglang.bench_serving --dataset-nam
 
 | concurrency (prompts) | TTFT mean | TPOT mean | total tokens/s |
 | --- | --- | --- | --- |
-| 1 (10) | 1857 ms | 24.2 ms | 347 |
-| 64 (128) | 43.7 s | 225 ms | 2125 |
+| 1 (10) | 1459 ms | 24.2 ms | 352 |
+| 64 (128) | 34.5 s | 210 ms | 2335 |
 
 A decode of one token runs only the local experts it chose (`moe_hits.py`, about half an expert a rank against all
 16), and of 4 rows or more selects its IndexPool groups in nkilib's top-k. A decode of 2 rows or more runs each MoE
 block from the iHC mix to its all-reduce in one kernel (`kernels/moe_half.py`), and of up to 16 rows each sliding
-layer's attention (`kernels/attn_swa.py`); a prefill chunk's iHC mixes run in `kernels/hc_prefill.py`. At 64
-concurrent requests a decode step is 144 ms and a 2048-token prefill chunk about 380 ms, and the decode steps wait
-behind the chunks: about half of a chunk's time is fixed (a 35-token chunk takes 188 ms), most of it the prefill
-experts, whose hybrid kernel runs all 16 local experts' static blocks whatever the chunk's routing.
+layer's attention (`kernels/attn_swa.py`). A prefill chunk runs its layers sequence parallel over the attention TP:
+each rank keeps 1 / 32 of the chunk's rows of the streams, so the iHC mixes and adds, the norms and the Engram gates
+run on 64 rows a rank, and the attention and the MoE take the normed rows all-gathered and return their partials
+reduce-scattered. Its experts run on a copy of nkilib's hybrid moe_cte that feeds the FP8 weight tiles to the matmul
+(`kernels/moe_cte_fp8w.py`). At 64 concurrent requests a decode step is 146 ms and a 2048-token prefill chunk about
+296 ms, and the decode steps wait behind the chunks: more than half of a chunk's time is fixed (a 35-token chunk takes
+175 ms), most of it the prefill experts, whose hybrid kernel runs all 16 local experts' static blocks whatever the
+chunk's routing.
