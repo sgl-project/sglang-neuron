@@ -7,9 +7,9 @@ Per layer and rank, for T <= 128 decode rows and the rank's ``h`` heads (2 at TP
   -> q_a, q_a_layernorm, q_b; kv_a, kv_a_layernorm on the latent; interleaved RoPE of the query's and the key's last
      64 channels (x cos + (x @ Pm) sin, Pm the pair swap with the sign: no strided access)
   -> the absorbed query (q_nope @ w_uk) and the sigmoid output gate
-  -> per row: its window's keys (gathered by the graph a page at a time; the kernel's own per-partition gathers were
-     software-DGE DMAs, a notification each, and overflowed the runtime's notification queue at 64 rows,
-     NRT_EXEC_SW_NQ_OVERFLOW; K and V halves come as two tensors: a concatenated copy was half-row DMA descriptors),
+  -> per row: its window's keys, a DMA a page from the pool at the page its table names (a register offset; the
+     graph's gather of the pages copied them through HBM first, and per-partition gathers were software-DGE DMAs, a
+     notification each, that overflowed the runtime's notification queue at 64 rows, NRT_EXEC_SW_NQ_OVERFLOW),
      the keys transposed on the PE, the scores of the row's heads by matmuls (queries stationary, 512 keys a matmul),
      the window mask (positions after the window's start and before the row's own), softmax with the head's sink and
      the row's own key (its MLA row from SBUF: the pool's copy is written after the kernel), the probabilities
@@ -117,10 +117,44 @@ def _heads(xT, qrT, q_b, kv_a, kv_ln, w_uk, gate_w, cos, sin, pm, T: int, eps: f
 
 
 
-def _attend(q_sb, own, sinks, keys_hbm, vals_hbm, bias_row, T: int, NB: int, scale: float, name: str,
-               rope: int = 64):
-    """[T, h x latent] bf16 in shared HBM (``name``) of each row's attention over its keys (``keys_hbm`` and
-    ``vals_hbm`` [T, NB x 128, 288]: the K and V halves of the MLA rows, gathered before the kernel), the row's own key
+def gathered_rows(keys_hbm, vals_hbm):
+    """_attend's ``load_row`` of keys gathered before the kernel: ``keys_hbm`` and ``vals_hbm`` [T, NB x 128, 288],
+    the K and V halves of each row's MLA rows, one DMA a half."""
+    HALF = keys_hbm.shape[-1]
+    NB = keys_hbm.shape[1] // P
+
+    def load(r, kraw):
+        for src, c0 in ((keys_hbm, 0), (vals_hbm, HALF)):
+            nisa.dma_copy(dst=kraw[0:P, 0:NB, c0:c0 + HALF],
+                          src=src.ap(pattern=[[HALF, P], [P * HALF, NB], [1, HALF]], offset=r * NB * P * HALF),
+                          dge_mode=nisa.dge_mode.hwdge)
+    return load
+
+
+def pool_pages(k_pool, v_pool, table, T: int):
+    """_attend's ``load_row`` straight from the pool's pages: ``k_pool`` and ``v_pool`` [pages, 128 x 288] (the K and
+    V halves), ``table`` [T, NB] int32 each row's pages (whole, in order; no -1). One DMA a page and half, at the page
+    the row's table names (a register offset): the graph's gather of the pages was a copy of them through HBM, about
+    a third of a sliding layer at 64 rows."""
+    HALF = k_pool.shape[1] // P
+    NB = table.shape[1]
+    tbl = nl.ndarray((1, T * NB), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=tbl[0:1, 0:T * NB], src=table.reshape((1, T * NB)))
+
+    def load(r, kraw):
+        for j in range(NB):
+            page = tbl[0:1, r * NB + j:r * NB + j + 1]
+            for src, c0 in ((k_pool, 0), (v_pool, HALF)):
+                nisa.dma_copy(dst=kraw[0:P, j, c0:c0 + HALF],
+                              src=src.ap(pattern=[[HALF, P], [1, HALF]], offset=0, scalar_offset=page,
+                                         indirect_dim=0))
+    return load
+
+
+def _attend(q_sb, own, sinks, load_row, kdtype, HALF: int, bias_row, T: int, NB: int, scale: float, name: str,
+            rope: int = 64):
+    """[T, h x latent] bf16 in shared HBM (``name``) of each row's attention over its keys (``load_row(r, kraw)``
+    fills kraw [128, NB, 576] ``kdtype``, key j x 128 + p at [p, j], with the row's MLA rows), the row's own key
     from ``own`` [128, 576] (None: the gathered keys hold it) and the head's sink in the softmax; the two programs split
     the rows. The scores and the softmax run on the heads' partitions: each row's keys transposed on the tensor engine
     (the contraction dim on the partitions), the scores of both heads one matmul a 512-key group against the
@@ -130,7 +164,6 @@ def _attend(q_sb, own, sinks, keys_hbm, vals_hbm, bias_row, T: int, NB: int, sca
     ``bias_row(r)`` is row r's additive mask [128, NB x 128] fp32 (heads' partitions), key j x 128 + p at column
     j x 128 + p."""
     h = sinks.shape[1]
-    HALF = keys_hbm.shape[-1]
     KD = 2 * HALF
     LAT = KD - rope
     K = NB * P
@@ -161,11 +194,8 @@ def _attend(q_sb, own, sinks, keys_hbm, vals_hbm, bias_row, T: int, NB: int, sca
             nisa.tensor_copy(dst=ownT[0:cw, c, 0:T], src=tp[0:cw, 0:T])
     att = nl.ndarray((T, h * LAT), dtype=nl.bfloat16, buffer=nl.shared_hbm, name=name)
     for r in range(pid, T, n_prg):
-        kraw = nl.ndarray((P, NB, KD), dtype=keys_hbm.dtype, buffer=nl.sbuf)
-        for src, c0 in ((keys_hbm, 0), (vals_hbm, HALF)):
-            nisa.dma_copy(dst=kraw[0:P, 0:NB, c0:c0 + HALF],
-                          src=src.ap(pattern=[[HALF, P], [P * HALF, NB], [1, HALF]], offset=r * NB * P * HALF),
-                          dge_mode=nisa.dge_mode.hwdge)
+        kraw = nl.ndarray((P, NB, KD), dtype=kdtype, buffer=nl.sbuf)
+        load_row(r, kraw)
         keys = nl.ndarray((P, NB, KD), dtype=nl.bfloat16, buffer=nl.sbuf)
         nisa.tensor_copy(dst=keys[0:P, 0:NB, 0:KD], src=kraw[0:P, 0:NB, 0:KD], engine=nisa.gpsimd_engine)
         # the keys transposed: [d chunk on the partitions, chunk, key]
@@ -282,10 +312,11 @@ def _output(att, gs, w_uvT, o_w, T: int):
 
 @nki.jit
 def attn_swa(streams, fn_hi, fn_lo, hc_base, hc_scale, ln_w, q_a, qa_ln, q_b, kv_a, kv_ln, w_uk, w_uvT, gate_w, o_w,
-             sinks, cos, sin, pm, keys, vals, first, pos, eps=1e-5, hc_eps=1e-6, hc_mag=2.0, scale=1.0, window=512):
+             sinks, cos, sin, pm, k_pool, v_pool, table, first, pos, eps=1e-5, hc_eps=1e-6, hc_mag=2.0, scale=1.0,
+             window=512):
     T, HC, H = streams.shape
     QL = q_a.shape[1]
-    NB = keys.shape[1] // P
+    NB = table.shape[1]
     n_prg = nl.num_programs(axes=0)
     pid = nl.program_id(axis=0)
     HH = H // n_prg
@@ -326,7 +357,8 @@ def attn_swa(streams, fn_hi, fn_lo, hc_base, hc_scale, ln_w, q_a, qa_ln, q_b, kv
                            operand1=-NEG)
         return b
 
-    att = _attend(qcat, own, sinks, keys, vals, window_bias, T, NB, scale, "attn_swa_attended")
+    att = _attend(qcat, own, sinks, pool_pages(k_pool, v_pool, table, T), k_pool.dtype, k_pool.shape[1] // P,
+                  window_bias, T, NB, scale, "attn_swa_attended")
     part = _output(att, gs, w_uvT, o_w, T)
     out = nl.ndarray((T, H), dtype=streams.dtype, buffer=nl.shared_hbm, name="attn_swa_out")
     nisa.dma_copy(dst=out.ap(pattern=[[H, T], [1, HH]], offset=h0), src=part[0:T, 0:HH])
@@ -356,4 +388,5 @@ def attn_gathered(qcat, keys, vals, bias, sinks, scale=1.0):
         nisa.dma_copy(dst=b[0:h, 0:K], src=bias.ap(pattern=[[0, h], [1, K]], offset=r * K))
         return b
 
-    return _attend(q_sb, None, sinks, keys, vals, row_bias, T, NB, scale, "attn_gathered_out")
+    return _attend(q_sb, None, sinks, gathered_rows(keys, vals), keys.dtype, keys.shape[-1], row_bias, T, NB, scale,
+                   "attn_gathered_out")
