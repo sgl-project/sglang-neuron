@@ -158,6 +158,35 @@ class DecoderLayer(nn.Module):
         return m
 
 
+# the graph whose per-slot state travels with each page (bind_state); both role graphs share one state
+_PAGE_STATE_GRAPH = []
+
+
+def _register_page_state(graph) -> None:
+    """List ``graph``'s per-slot state with the pool's page side buffers (memory_pool.PAGE_SIDE_BUFFERS), so a PD
+    transfer moves each page's IndexPool keys and token ids with its KV: a decode needs the prompt's group keys to
+    select, the token keys of its last incomplete group to pool it, and the last token ids for the Engram n-grams. A
+    platform without page side buffers registers nothing (an aggregated server needs none)."""
+    try:
+        from sglang_neuron.mem_cache import memory_pool
+    except ImportError:
+        return
+    if not hasattr(memory_pool, "PAGE_SIDE_BUFFERS"):
+        return
+    _PAGE_STATE_GRAPH[:] = [graph]
+
+    def provider(pool):
+        if not _PAGE_STATE_GRAPH:
+            return []
+        blocks = int(pool.num_blocks)
+        return [(layer, t.view(blocks, t.shape[0] // blocks, *t.shape[1:]))
+                for layer, t in _PAGE_STATE_GRAPH[0].page_state()]
+
+    provider.__name__ = "hy4_flash_page_state"
+    if not any(getattr(p, "__name__", "") == provider.__name__ for p in memory_pool.PAGE_SIDE_BUFFERS):
+        memory_pool.PAGE_SIDE_BUFFERS.append(provider)
+
+
 class Hy4FlashGraph(nn.Module):
     """One role graph (``phase`` "prefill" or "decode")."""
 
@@ -291,7 +320,18 @@ class Hy4FlashGraph(nn.Module):
                 state[key] = (torch.zeros(slots, INDEX_DIM, dtype=DTYPE, device=device),
                               torch.zeros(slots // INDEX_RATIO, INDEX_DIM, dtype=DTYPE, device=device))
             idx.token_keys, idx.group_keys = state[key]
+        _register_page_state(self)
         return state
+
+    def page_state(self) -> list:
+        """(layer, tensor) of the per-slot state a PD prefill hands to its decode with each page: every sparse layer's
+        token keys and group keys, then the token history. Slot s is row s of each, and a page is 128 slots."""
+        out = []
+        for layer in self.layers:
+            idx = layer.self_attn.indexer
+            if idx is not None:
+                out += [(layer.layer_idx, idx.token_keys), (layer.layer_idx, idx.group_keys)]
+        return out + [(0, self.token_history)]
 
     def hf_weight_mappings(self, rank: int) -> dict:
         lm = "model.embed_tokens.weight" if self.config.tie_word_embeddings else "lm_head.weight"
