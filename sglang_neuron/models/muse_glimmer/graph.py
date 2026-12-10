@@ -200,6 +200,10 @@ class Attention(nn.Module):
             prior_ok = prior_ok & (slot_pos > pos - self.sliding_window)
             new_ok = new_ok & (new_pos > pos - self.sliding_window)
         allowed = torch.cat([prior_ok, new_ok], dim=-1)  # [B, S, C + S]
+        # a masked slot's softmax weight is 0, but 0 * NaN is NaN: a slot no query of the row may read (a free or reused
+        # page, the reserved page 0 that padding writes to, a stale page tail) can hold non-finite values from another
+        # request, and its V would turn the row's whole output NaN. Read zeros there instead.
+        vc = vc.masked_fill(~prior_ok.any(dim=1).view(B, 1, -1, 1), 0)
 
         qb = q.view(B, S, nq, D).permute(0, 2, 1, 3)
         kb = torch.cat([kc, k.view(B, S, nkh, D).permute(0, 2, 1, 3).to(kc.dtype)], dim=2)
