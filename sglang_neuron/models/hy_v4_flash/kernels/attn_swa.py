@@ -9,10 +9,12 @@ Per layer and rank, for T <= 128 decode rows and the rank's ``h`` heads (2 at TP
   -> the absorbed query (q_nope @ w_uk) and the sigmoid output gate
   -> per row: its window's keys (gathered by the graph a page at a time; the kernel's own per-partition gathers were
      software-DGE DMAs, a notification each, and overflowed the runtime's notification queue at 64 rows,
-     NRT_EXEC_SW_NQ_OVERFLOW), the scores of each head on
-     the vector engine (keys on the partitions, the query broadcast to them), the window mask (positions after the
-     window's start and before the row's own), softmax with the head's sink and the row's own key (its MLA row from
-     SBUF: the pool's copy is written after the kernel), the attended latent by a matmul of the probabilities
+     NRT_EXEC_SW_NQ_OVERFLOW; K and V halves come as two tensors: a concatenated copy was half-row DMA descriptors),
+     the keys transposed on the PE, the scores of the row's heads by matmuls (queries stationary, 512 keys a matmul),
+     the window mask (positions after the window's start and before the row's own), softmax with the head's sink and
+     the row's own key (its MLA row from SBUF: the pool's copy is written after the kernel), the probabilities
+     transposed on the PE and the attended latent by a matmul (_attend, shared with attn_gathered: a sparse layer's
+     chosen keys with a [T, K] additive mask)
   -> w_uv, the gate, o_proj: this rank's partial [T, H] for the all-reduce
 Outputs: the partial [T, H] bf16, post [T, hc] fp32, the rows' MLA rows [T, 576] bf16 (the caller writes them to
 the pool). The two programs of a logical core split the rows of the attention and the columns of o_proj; both run the
@@ -59,9 +61,9 @@ def _rope(x, T: int, n: int, cos, sin, pmT):
     return out
 
 
-def _heads(xT, qrT, q_b, kv_a, kv_ln, w_uk, gate_w, cos, sin, pm, T: int, eps: float, scale: float, name: str):
-    """(the rows' queries [128, h x 576] bf16 ([latent | rope] a head), their MLA rows [128, 576] bf16, their own
-    scores [128, h] fp32, the sigmoid gate [128, h x v] fp32) of the normed input ``xT`` and q_resid ``qrT``
+def _heads(xT, qrT, q_b, kv_a, kv_ln, w_uk, gate_w, cos, sin, pm, T: int, eps: float, name: str):
+    """(the rows' queries [128, h x 576] bf16 ([latent | rope] a head), their MLA rows [128, 576] bf16, the sigmoid
+    gate [128, h x v] fp32) of the normed input ``xT`` and q_resid ``qrT``
     (transposed); the MLA rows stored to ``name`` [T, 576] in shared HBM."""
     h, NOPE, LAT = w_uk.shape
     QD = q_b.shape[1] // h
@@ -106,134 +108,151 @@ def _heads(xT, qrT, q_b, kv_a, kv_ln, w_uk, gate_w, cos, sin, pm, T: int, eps: f
     KH = KD // n_prg
     nisa.dma_copy(dst=rows_out.ap(pattern=[[KD, T], [1, KH]], offset=pid * KH),
                   src=own[0:T, pid * KH:(pid + 1) * KH])
-    # each row's own score of each head: q . its own MLA row (the einsums' two parts each rounded to bf16)
-    s_own = nl.ndarray((P, h), dtype=nl.float32, buffer=nl.sbuf)
-    for i in range(h):
-        prod = nl.ndarray((P, KD), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_tensor(prod[0:T, 0:KD], qcat[0:T, i * KD:(i + 1) * KD], own[0:T, 0:KD], nl.multiply)
-        nisa.tensor_reduce(s_own[0:T, i:i + 1], op=nl.add, data=prod[0:T, 0:KD], axis=1, keepdims=True)
-    nisa.tensor_scalar(dst=s_own[0:T, 0:h], data=s_own[0:T, 0:h], op0=nl.multiply, operand0=scale)
-
     # ---- the output gate ----
     gl = common.project(xT, T, gate_w, nl.bfloat16)
     gs = nl.ndarray((P, h * V), dtype=nl.float32, buffer=nl.sbuf)
     nisa.activation(dst=gs[0:T, 0:h * V], op=nl.sigmoid, data=gl[0:T, 0:h * V])
 
-    return qcat, own, s_own, gs, rows_out
+    return qcat, own, gs, rows_out
 
 
-def _attend(qcat, own, s_own, sinks, keys_hbm, vals_hbm, bias_all, T: int, NB: int, scale: float, name: str,
-            rope: int = 64):
-    """[T, h x latent] bf16 in shared HBM (``name``) of each row's attention over its keys ``keys_hbm`` [T, NB x 128,
-    576] (gathered before the kernel, loaded by a plain DMA a row), tile j of row r with the additive mask
-    ``bias_all`` (0 or NEG) column r x NB + j; the row's own key from ``own`` and the head's sink in the softmax. The
-    two programs split the rows."""
+
+def _attend(q_sb, own, sinks, keys_hbm, vals_hbm, bias_row, T: int, NB: int, scale: float, name: str,
+               rope: int = 64):
+    """[T, h x latent] bf16 in shared HBM (``name``) of each row's attention over its keys (``keys_hbm`` and
+    ``vals_hbm`` [T, NB x 128, 288]: the K and V halves of the MLA rows, gathered before the kernel), the row's own key
+    from ``own`` [128, 576] (None: the gathered keys hold it) and the head's sink in the softmax; the two programs split
+    the rows. The scores and the softmax run on the heads' partitions: each row's keys transposed on the tensor engine
+    (the contraction dim on the partitions), the scores of both heads one matmul a 512-key group against the
+    transposed queries, the softmax along the free dim, the probabilities transposed back for the value matmul (the
+    vector engine's per-head products of every [128, 576] key tile took twice as long at 64 rows).
+
+    ``bias_row(r)`` is row r's additive mask [128, NB x 128] fp32 (heads' partitions), key j x 128 + p at column
+    j x 128 + p."""
     h = sinks.shape[1]
-    KD = own.shape[1]
     HALF = keys_hbm.shape[-1]
-    assert 2 * HALF == KD and vals_hbm.shape[-1] == HALF, f"K and V halves of {KD}: {keys_hbm.shape}, {vals_hbm.shape}"
+    KD = 2 * HALF
     LAT = KD - rope
+    K = NB * P
+    NC = (KD + P - 1) // P
+    G = 512
     n_prg = nl.num_programs(axes=0)
     pid = nl.program_id(axis=0)
-    sk = nl.ndarray((P, h), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=sk[0:1, 0:h], src=sinks)
+    sk = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=sk[0:h, 0:1], src=sinks.ap(pattern=[[1, h], [1, 1]], offset=0))
     row_ids = nl.ndarray((P, P), dtype=nl.float32, buffer=nl.sbuf)
     nisa.iota(row_ids[0:P, 0:P], pattern=[[0, P]], offset=0, channel_multiplier=1)
-    zeros = nl.ndarray((P, P), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.memset(zeros[0:P, 0:P], 0.0)
-    ones = nl.ndarray((P, 1), dtype=nl.bfloat16, buffer=nl.sbuf)
-    nisa.memset(ones[0:P, 0:1], 1.0)
+    # every row's queries (and own MLA rows) transposed: [d chunk on the partitions, chunk, row, head]
+    qT = nl.ndarray((P, NC, T, h), dtype=nl.bfloat16, buffer=nl.sbuf)
+    for i in range(h):
+        for c in range(NC):
+            c0 = c * P
+            cw = min(P, KD - c0)
+            tp = nl.ndarray((P, P), dtype=nl.bfloat16, buffer=nl.psum)
+            nisa.nc_transpose(dst=tp[0:cw, 0:T], data=q_sb[0:T, i * KD + c0:i * KD + c0 + cw])
+            nisa.tensor_copy(dst=qT[0:cw, c, 0:T, i], src=tp[0:cw, 0:T])
+    if own is not None:
+        ownT = nl.ndarray((P, NC, T), dtype=nl.bfloat16, buffer=nl.sbuf)
+        for c in range(NC):
+            c0 = c * P
+            cw = min(P, KD - c0)
+            tp = nl.ndarray((P, P), dtype=nl.bfloat16, buffer=nl.psum)
+            nisa.nc_transpose(dst=tp[0:cw, 0:T], data=own[0:T, c0:c0 + cw])
+            nisa.tensor_copy(dst=ownT[0:cw, c, 0:T], src=tp[0:cw, 0:T])
     att = nl.ndarray((T, h * LAT), dtype=nl.bfloat16, buffer=nl.shared_hbm, name=name)
     for r in range(pid, T, n_prg):
-        cols = [r * NB + j for j in range(NB)]
-        # one-hot of row r over the T rows, its columns all alike: a matmul against it copies row r anywhere
-        sel32 = nl.ndarray((P, P), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=sel32[0:T, 0:P], data=row_ids[0:T, 0:P], op0=nl.equal, operand0=float(r))
-        sel = nl.ndarray((P, P), dtype=nl.bfloat16, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=sel[0:T, 0:P], src=sel32[0:T, 0:P])
         kraw = nl.ndarray((P, NB, KD), dtype=keys_hbm.dtype, buffer=nl.sbuf)
-        # the K and V halves of the MLA rows come as two gathers of whole pages: one gather of the two side by side
-        # (a torch.cat on the last dim) wrote half-rows, a DMA descriptor each, and stalled a 64-row step ~19 ms a layer
         for src, c0 in ((keys_hbm, 0), (vals_hbm, HALF)):
             nisa.dma_copy(dst=kraw[0:P, 0:NB, c0:c0 + HALF],
                           src=src.ap(pattern=[[HALF, P], [P * HALF, NB], [1, HALF]], offset=r * NB * P * HALF),
                           dge_mode=nisa.dge_mode.hwdge)
         keys = nl.ndarray((P, NB, KD), dtype=nl.bfloat16, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=keys[0:P, 0:NB, 0:KD], src=kraw[0:P, 0:NB, 0:KD])
-        # row r's own scores and MLA row onto partition 0
-        own_ps = nl.ndarray((P, LAT), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_matmul(dst=own_ps[0:1, 0:LAT], stationary=sel[0:T, 0:1], moving=own[0:T, 0:LAT])
-        own_lat = nl.ndarray((P, LAT), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=own_lat[0:1, 0:LAT], src=own_ps[0:1, 0:LAT])
-        # the own scores in fp32 (a bf16 move would round the logits)
-        so_ps = nl.ndarray((P, h), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_matmul(dst=so_ps[0:1, 0:h], stationary=sel32[0:T, 0:1], moving=s_own[0:T, 0:h])
-        for i in range(h):
-            # the head's query on every partition
-            qb = nl.ndarray((P, KD), dtype=nl.bfloat16, buffer=nl.sbuf)
-            for c0 in range(0, KD, 512):
-                cw = min(512, KD - c0)
-                qps = nl.ndarray((P, 512), dtype=nl.float32, buffer=nl.psum)
-                nisa.nc_matmul(dst=qps[0:P, 0:cw], stationary=sel[0:T, 0:P],
-                               moving=qcat[0:T, i * KD + c0:i * KD + c0 + cw])
-                nisa.tensor_copy(dst=qb[0:P, c0:c0 + cw], src=qps[0:P, 0:cw])
-            sc = nl.ndarray((P, NB), dtype=nl.float32, buffer=nl.sbuf)
-            for j in range(NB):
-                prod = nl.ndarray((P, KD), dtype=nl.float32, buffer=nl.sbuf)
-                nisa.tensor_tensor(prod[0:P, 0:KD], keys[0:P, j, 0:KD], qb[0:P, 0:KD], nl.multiply)
-                nisa.tensor_reduce(sc[0:P, j:j + 1], op=nl.add, data=prod[0:P, 0:KD], axis=1, keepdims=True)
-            for j in range(NB):
-                nisa.scalar_tensor_tensor(dst=sc[0:P, j:j + 1], data=sc[0:P, j:j + 1], op0=nl.multiply,
-                                          operand0=scale, op1=nl.add, operand1=bias_all[0:P, cols[j]:cols[j] + 1])
-            # the max over the window, the sink and the own score, broadcast back to the partitions
-            cmax = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_reduce(cmax[0:P, 0:1], op=nl.maximum, data=sc[0:P, 0:NB], axis=1, keepdims=True)
-            cmT = nl.ndarray((P, P), dtype=nl.float32, buffer=nl.psum)
-            nisa.nc_transpose(dst=cmT[0:1, 0:P], data=cmax[0:P, 0:1])
-            m0 = nl.ndarray((P, 4), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_reduce(m0[0:1, 0:1], op=nl.maximum, data=cmT[0:1, 0:P], axis=1, keepdims=True)
-            nisa.tensor_tensor(m0[0:1, 0:1], m0[0:1, 0:1], sk[0:1, i:i + 1], nl.maximum)
-            nisa.tensor_copy(dst=m0[0:1, 1:2], src=so_ps[0:1, i:i + 1])
-            nisa.tensor_tensor(m0[0:1, 0:1], m0[0:1, 0:1], m0[0:1, 1:2], nl.maximum)
-            mb_ps = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.psum)
-            mrow = nl.ndarray((P, P), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=mrow[0:1, 0:P], data=zeros[0:1, 0:P], op0=nl.add, operand0=m0[0:1, 0:1])
-            nisa.nc_transpose(dst=mb_ps[0:P, 0:1], data=mrow[0:1, 0:P])
-            negm = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=negm[0:P, 0:1], data=mb_ps[0:P, 0:1], op0=nl.multiply, operand0=-1.0)
-            pr = nl.ndarray((P, NB), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.activation(dst=pr[0:P, 0:NB], op=nl.exp, data=sc[0:P, 0:NB], bias=negm[0:P, 0:1])
-            prb = nl.ndarray((P, NB), dtype=nl.bfloat16, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=prb[0:P, 0:NB], src=pr[0:P, 0:NB])
-            # the attended latent and the denominator over the window
-            av = nl.ndarray((P, LAT), dtype=nl.float32, buffer=nl.psum)
-            dn = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.psum)
-            for j in range(NB):
-                nisa.nc_matmul(dst=av[0:1, 0:LAT], stationary=prb[0:P, j:j + 1], moving=keys[0:P, j, 0:LAT])
-                nisa.nc_matmul(dst=dn[0:1, 0:1], stationary=prb[0:P, j:j + 1], moving=ones[0:P, 0:1])
-            # the own key and the sink: exp(s - m) each, on partition 0
-            ex = nl.ndarray((P, 2), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=ex[0:1, 0:1], src=m0[0:1, 1:2])
-            nisa.tensor_copy(dst=ex[0:1, 1:2], src=sk[0:1, i:i + 1])
-            nisa.activation(dst=ex[0:1, 0:2], op=nl.exp, data=ex[0:1, 0:2], bias=negm[0:1, 0:1])
-            den = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_tensor(den[0:1, 0:1], dn[0:1, 0:1], ex[0:1, 0:1], nl.add)
-            nisa.tensor_tensor(den[0:1, 0:1], den[0:1, 0:1], ex[0:1, 1:2], nl.add)
-            rden = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.reciprocal(dst=rden[0:1, 0:1], data=den[0:1, 0:1])
-            # own_bf: the probability of the own key rounded to bf16 as the window's
+        nisa.tensor_copy(dst=keys[0:P, 0:NB, 0:KD], src=kraw[0:P, 0:NB, 0:KD], engine=nisa.gpsimd_engine)
+        # the keys transposed: [d chunk on the partitions, chunk, key]
+        kT = nl.ndarray((P, NC, K), dtype=nl.bfloat16, buffer=nl.sbuf)
+        for c in range(NC):
+            c0 = c * P
+            cw = min(P, KD - c0)
+            for g0 in range(0, NB, G // P):
+                gn = min(G // P, NB - g0)
+                tp = nl.ndarray((P, G), dtype=nl.bfloat16, buffer=nl.psum)
+                for jj in range(gn):
+                    nisa.nc_transpose(dst=tp[0:cw, jj * P:(jj + 1) * P], data=keys[0:P, g0 + jj, c0:c0 + cw])
+                eng = nisa.vector_engine if (c + g0) % 2 == 0 else nisa.scalar_engine
+                nisa.tensor_copy(dst=kT[0:cw, c, g0 * P:(g0 + gn) * P], src=tp[0:cw, 0:gn * P], engine=eng)
+        # the scores of the heads [h, K]: scale x q . k + the row's mask
+        bias = bias_row(r)
+        sc = nl.ndarray((P, K), dtype=nl.float32, buffer=nl.sbuf)
+        for k0 in range(0, K, G):
+            kw = min(G, K - k0)
+            ps = nl.ndarray((P, G), dtype=nl.float32, buffer=nl.psum)
+            for c in range(NC):
+                cw = min(P, KD - c * P)
+                nisa.nc_matmul(dst=ps[0:h, 0:kw], stationary=qT[0:cw, c, r, 0:h], moving=kT[0:cw, c, k0:k0 + kw])
+            nisa.scalar_tensor_tensor(dst=sc[0:h, k0:k0 + kw], data=ps[0:h, 0:kw], op0=nl.multiply, operand0=scale,
+                                      op1=nl.add, operand1=bias[0:h, k0:k0 + kw])
+        # the max over the keys, the sink and the own score
+        m = nl.ndarray((P, 2), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_reduce(m[0:h, 0:1], op=nl.maximum, data=sc[0:h, 0:K], axis=1, keepdims=True)
+        nisa.tensor_tensor(m[0:h, 0:1], m[0:h, 0:1], sk[0:h, 0:1], nl.maximum)
+        if own is not None:
+            so = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.psum)
+            for c in range(NC):
+                cw = min(P, KD - c * P)
+                nisa.nc_matmul(dst=so[0:h, 0:1], stationary=qT[0:cw, c, r, 0:h], moving=ownT[0:cw, c, r:r + 1])
+            nisa.tensor_scalar(dst=m[0:h, 1:2], data=so[0:h, 0:1], op0=nl.multiply, operand0=scale)
+            nisa.tensor_tensor(m[0:h, 0:1], m[0:h, 0:1], m[0:h, 1:2], nl.maximum)
+        negm = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=negm[0:h, 0:1], data=m[0:h, 0:1], op0=nl.multiply, operand0=-1.0)
+        # the probabilities and the sink's and the own key's exp(s - m)
+        pr = nl.ndarray((P, K), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.activation(dst=pr[0:h, 0:K], op=nl.exp, data=sc[0:h, 0:K], bias=negm[0:h, 0:1])
+        prb = nl.ndarray((P, K), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=prb[0:h, 0:K], src=pr[0:h, 0:K])
+        ex = nl.ndarray((P, 2), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=ex[0:h, 0:1], src=sk[0:h, 0:1])
+        if own is not None:
+            nisa.tensor_copy(dst=ex[0:h, 1:2], src=m[0:h, 1:2])
+        nisa.activation(dst=ex[0:h, 0:2], op=nl.exp, data=ex[0:h, 0:2], bias=negm[0:h, 0:1])
+        # the denominator from the bf16 probabilities, as the graph's (they are what the values are weighted by)
+        dsum = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_reduce(dsum[0:h, 0:1], op=nl.add, data=prb[0:h, 0:K], axis=1, keepdims=True)
+        nisa.tensor_tensor(dsum[0:h, 0:1], dsum[0:h, 0:1], ex[0:h, 0:1], nl.add)
+        if own is not None:
+            nisa.tensor_tensor(dsum[0:h, 0:1], dsum[0:h, 0:1], ex[0:h, 1:2], nl.add)
+        rden = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.reciprocal(dst=rden[0:h, 0:1], data=dsum[0:h, 0:1])
+        # the probabilities back on the keys' partitions, then the attended latent of both heads [h, latent]
+        # (each transpose into a PSUM tile of its own: at an offset inside one tile the server's compile refused the
+        # matmul, NCC_IINAR001 s3d3_mm_check_dst_tensor, though a lone kernel compiled)
+        pT = nl.ndarray((P, NB * h), dtype=nl.bfloat16, buffer=nl.sbuf)
+        for j in range(NB):
+            pT_ps = nl.ndarray((P, P), dtype=nl.bfloat16, buffer=nl.psum)
+            nisa.nc_transpose(dst=pT_ps[0:P, 0:h], data=prb[0:h, j * P:(j + 1) * P])
+            nisa.tensor_copy(dst=pT[0:P, j * h:(j + 1) * h], src=pT_ps[0:P, 0:h])
+        av = nl.ndarray((P, LAT), dtype=nl.float32, buffer=nl.psum)
+        for j in range(NB):
+            nisa.nc_matmul(dst=av[0:h, 0:LAT], stationary=pT[0:P, j * h:(j + 1) * h], moving=keys[0:P, j, 0:LAT])
+        o_row = nl.ndarray((P, LAT), dtype=nl.float32, buffer=nl.sbuf)
+        if own is not None:
+            # the own MLA row on the heads' partitions, weighted by its bf16 probability
+            sel = nl.ndarray((P, P), dtype=nl.bfloat16, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=sel[0:T, 0:h], data=row_ids[0:T, 0:h], op0=nl.equal, operand0=float(r))
+            own_ps = nl.ndarray((P, LAT), dtype=nl.float32, buffer=nl.psum)
+            nisa.nc_matmul(dst=own_ps[0:h, 0:LAT], stationary=sel[0:T, 0:h], moving=own[0:T, 0:LAT])
+            own_lat = nl.ndarray((P, LAT), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=own_lat[0:h, 0:LAT], src=own_ps[0:h, 0:LAT])
             exb = nl.ndarray((P, 1), dtype=nl.bfloat16, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=exb[0:1, 0:1], src=ex[0:1, 0:1])
-            o_row = nl.ndarray((P, LAT), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.scalar_tensor_tensor(dst=o_row[0:1, 0:LAT], data=own_lat[0:1, 0:LAT], op0=nl.multiply,
-                                      operand0=exb[0:1, 0:1], op1=nl.add, operand1=av[0:1, 0:LAT])
-            o_b = nl.ndarray((P, LAT), dtype=nl.bfloat16, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=o_b[0:1, 0:LAT], data=o_row[0:1, 0:LAT], op0=nl.multiply, operand0=rden[0:1, 0:1])
-            nisa.dma_copy(dst=att.ap(pattern=[[h * LAT, 1], [1, LAT]], offset=r * h * LAT + i * LAT),
-                          src=o_b[0:1, 0:LAT])
+            nisa.tensor_copy(dst=exb[0:h, 0:1], src=ex[0:h, 1:2])
+            nisa.scalar_tensor_tensor(dst=o_row[0:h, 0:LAT], data=own_lat[0:h, 0:LAT], op0=nl.multiply,
+                                      operand0=exb[0:h, 0:1], op1=nl.add, operand1=av[0:h, 0:LAT])
+        else:
+            nisa.tensor_copy(dst=o_row[0:h, 0:LAT], src=av[0:h, 0:LAT])
+        o_b = nl.ndarray((P, LAT), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=o_b[0:h, 0:LAT], data=o_row[0:h, 0:LAT], op0=nl.multiply, operand0=rden[0:h, 0:1])
+        nisa.dma_copy(dst=att.ap(pattern=[[LAT, h], [1, LAT]], offset=r * h * LAT), src=o_b[0:h, 0:LAT])
     if n_prg > 1:
         nisa.core_barrier(data=att, cores=(0, 1))
-
     return att
 
 
@@ -279,35 +298,62 @@ def attn_swa(streams, fn_hi, fn_lo, hc_base, hc_scale, ln_w, q_a, qa_ln, q_b, kv
     qa = common.project(xT, T, q_a, nl.bfloat16)
     qr = common.rms_norm(qa, T, QL, qa_ln, eps)
     qrT = common.transpose(qr, T, QL, nl.bfloat16)
-    qcat, own, s_own, gs, rows_out = _heads(xT, qrT, q_b, kv_a, kv_ln, w_uk, gate_w, cos, sin, pm, T, eps, scale,
-                                            "attn_swa_rows")
+    qcat, own, gs, rows_out = _heads(xT, qrT, q_b, kv_a, kv_ln, w_uk, gate_w, cos, sin, pm, T, eps, "attn_swa_rows")
 
     # ---- per row: the window's attention ----
-    kp0 = nl.ndarray((P, NB), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.iota(kp0[0:P, 0:NB], pattern=[[P, NB]], offset=0, channel_multiplier=1)
-    # every row's window bias, before the loop: [128, T, NB]
     fa = nl.ndarray((P, T), dtype=nl.float32, buffer=nl.sbuf)
     pa = nl.ndarray((P, T), dtype=nl.float32, buffer=nl.sbuf)
     nisa.dma_copy(dst=fa[0:P, 0:T], src=first.reshape((1, T)).ap(pattern=[[0, P], [1, T]], offset=0))
     nisa.dma_copy(dst=pa[0:P, 0:T], src=pos.reshape((1, T)).ap(pattern=[[0, P], [1, T]], offset=0))
-    bias_all = nl.ndarray((P, T * NB), dtype=nl.float32, buffer=nl.sbuf)
-    for r in range(T):
-        kp = nl.ndarray((P, NB), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=kp[0:P, 0:NB], data=kp0[0:P, 0:NB], op0=nl.add, operand0=fa[0:P, r:r + 1])
+    K = NB * P
+    kpos = nl.ndarray((P, K), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.iota(kpos[0:P, 0:K], pattern=[[1, K]], offset=0, channel_multiplier=0)
+
+    def window_bias(r):
+        # the slots after the window's start and before the row's own (its own key comes from its MLA row)
+        hh = sinks.shape[1]
+        kp = nl.ndarray((P, K), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=kp[0:hh, 0:K], data=kpos[0:hh, 0:K], op0=nl.add, operand0=fa[0:hh, r:r + 1])
         lo = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=lo[0:P, 0:1], data=pa[0:P, r:r + 1], op0=nl.subtract, operand0=float(window))
-        m1 = nl.ndarray((P, NB), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=m1[0:P, 0:NB], data=kp[0:P, 0:NB], op0=nl.less, operand0=pa[0:P, r:r + 1])
-        m2 = nl.ndarray((P, NB), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=m2[0:P, 0:NB], data=kp[0:P, 0:NB], op0=nl.greater, operand0=lo[0:P, 0:1])
-        nisa.tensor_tensor(bias_all[0:P, r * NB:(r + 1) * NB], m1[0:P, 0:NB], m2[0:P, 0:NB], nl.multiply)
-    # allowed 1 -> 0, masked 0 -> NEG
-    nisa.tensor_scalar(dst=bias_all[0:P, 0:T * NB], data=bias_all[0:P, 0:T * NB], op0=nl.subtract, operand0=1.0,
-                       op1=nl.multiply, operand1=-NEG)
-    att = _attend(qcat, own, s_own, sinks, keys, vals, bias_all, T, NB, scale, "attn_swa_attended")
+        nisa.tensor_scalar(dst=lo[0:hh, 0:1], data=pa[0:hh, r:r + 1], op0=nl.subtract, operand0=float(window))
+        m1 = nl.ndarray((P, K), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=m1[0:hh, 0:K], data=kp[0:hh, 0:K], op0=nl.less, operand0=pa[0:hh, r:r + 1])
+        m2 = nl.ndarray((P, K), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=m2[0:hh, 0:K], data=kp[0:hh, 0:K], op0=nl.greater, operand0=lo[0:hh, 0:1])
+        b = nl.ndarray((P, K), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(b[0:hh, 0:K], m1[0:hh, 0:K], m2[0:hh, 0:K], nl.multiply)
+        nisa.tensor_scalar(dst=b[0:hh, 0:K], data=b[0:hh, 0:K], op0=nl.subtract, operand0=1.0, op1=nl.multiply,
+                           operand1=-NEG)
+        return b
+
+    att = _attend(qcat, own, sinks, keys, vals, window_bias, T, NB, scale, "attn_swa_attended")
     part = _output(att, gs, w_uvT, o_w, T)
     out = nl.ndarray((T, H), dtype=streams.dtype, buffer=nl.shared_hbm, name="attn_swa_out")
     nisa.dma_copy(dst=out.ap(pattern=[[H, T], [1, HH]], offset=h0), src=part[0:T, 0:HH])
     post_out = common.store_post(post, T, HC, "attn_swa_post")
     return out, post_out, rows_out
 
+
+
+@nki.jit
+def attn_gathered(qcat, keys, vals, bias, sinks, scale=1.0):
+    """A sparse layer's decode attention over each row's gathered keys: [T, h x latent] bf16 of the attended latents.
+
+    qcat [T, h x 576] bf16 (each head's absorbed query then its RoPE part); keys, vals [T, NB x 128, 288] (bf16 or
+    FP8): the K and V halves of each row's chosen groups' MLA rows, the graph's gathers (the step's own row written
+    before them); bias [T, NB x 128] fp32, 0 or NEG for each row's keys; sinks [1, h] fp32. The scores and the softmax
+    with the head's sink as attn_swa's, without a separate own key."""
+    T = qcat.shape[0]
+    NB = keys.shape[1] // P
+    assert keys.shape[1] == NB * P, f"{keys.shape[1]} keys a row: pad them to whole tiles of {P}"
+    q_sb = nl.ndarray((P, qcat.shape[1]), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.dma_copy(dst=q_sb[0:T, 0:qcat.shape[1]], src=qcat)
+    K = NB * P
+    h = sinks.shape[1]
+
+    def row_bias(r):
+        b = nl.ndarray((P, K), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=b[0:h, 0:K], src=bias.ap(pattern=[[0, h], [1, K]], offset=r * K))
+        return b
+
+    return _attend(q_sb, None, sinks, keys, vals, row_bias, T, NB, scale, "attn_gathered_out")

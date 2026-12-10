@@ -57,6 +57,12 @@ KERNEL_TOPK_MIN_ROWS = 4
 # and up to this many groups a row (the kernel's tested range is 151936; a 1M-token rung's table has 262144)
 KERNEL_TOPK_GROUPS = 128 * 1024
 TOPK_EMPTY = 3.0e38
+# a sparse layer's decode attends its rows' gathered keys in kernels/attn_swa.attn_gathered from this many rows up to
+# KERNEL_GATHERED_MAX_ROWS (a tile of partitions), the graph's attention below
+KERNEL_GATHERED_MIN_ROWS = 2
+KERNEL_GATHERED_MAX_ROWS = 128
+# the additive mask of a key the kernel does not attend
+KERNEL_NEG = -1.0e30
 # an FP8 KV pool (--kv-cache-dtype fp8_e4m3): its element type and Trn2's e4m3 range
 KV_FP8 = torch.float8_e4m3fn
 KV_FP8_MAX = 240.0
@@ -462,5 +468,30 @@ class Attention(nn.Module):
             self.indexer.write(x, pos, md["slot_mapping"], table, torch.arange(rows, device=pos.device), block)
             # the IndexPool's index_topk tokens a row, gathered: a decode reads them, not its graph's whole context
             picked, _, allowed = self.indexer.selected_groups(x, q_resid, pos, table, block)
+            if KERNEL_GATHERED_MIN_ROWS <= rows <= KERNEL_GATHERED_MAX_ROWS and can_run_kernel(x):
+                return self._output(self._attend_gathered(q_latent, q_rope, picked, allowed, table, block), gate)
             keys = self._read_kv_groups(picked, table, block)
         return self._output(self._attend(q_latent, q_rope, keys, allowed), gate)
+
+    def _attend_gathered(self, q_latent, q_rope, picked, allowed, table, block):
+        """[R, heads, latent] fp32: a decode's attention over each row's chosen groups ``picked`` [R, n] (``allowed``
+        [R, 4 n]) in kernels/attn_swa.attn_gathered, the groups padded to whole tiles of 128 keys (masked), their K and
+        V halves gathered apart (a cat of the two on the last dim writes half-rows: a DMA descriptor each)."""
+        from sglang_neuron.backend.stack import wrap_nki
+        from sglang_neuron.models.hy_v4_flash.kernels.attn_swa import P, attn_gathered
+        from sglang_neuron.utils.hardware_config import get_logical_nc_config
+
+        rows, heads, latent = q_latent.shape
+        per_tile = P // INDEX_RATIO
+        pad = -picked.shape[1] % per_tile
+        if pad:
+            picked = torch.nn.functional.pad(picked, (0, pad), value=-1)
+            allowed = torch.nn.functional.pad(allowed, (0, pad * INDEX_RATIO), value=False)
+        first = token_slots(table, block, picked.clamp(min=0) * INDEX_RATIO)
+        keys = read_groups(self.k_cache, first, INDEX_RATIO)
+        vals = read_groups(self.v_cache, first, INDEX_RATIO)
+        qcat = torch.cat([q_latent.to(DTYPE), q_rope.to(DTYPE)], dim=-1).reshape(rows, -1)
+        bias = torch.where(allowed, 0.0, KERNEL_NEG).to(torch.float32).contiguous()
+        kernel = wrap_nki(attn_gathered)[get_logical_nc_config()]
+        att = kernel(qcat, keys, vals, bias, self.sinks.view(1, -1), scale=float(self.kind.scaling))
+        return att.view(rows, heads, latent).float()
