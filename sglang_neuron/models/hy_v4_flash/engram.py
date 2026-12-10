@@ -63,6 +63,10 @@ def product_chunks(lookup: torch.Tensor, multipliers: torch.Tensor, pad_id: int)
     return ((prod.unsqueeze(-1) >> shifts) & ((1 << CHUNK_BITS) - 1)).to(torch.int32)
 
 
+# token_slots picks pages by a one-hot compare instead of a gather up to this many compared elements
+ONE_HOT_PAGES_MAX = 1 << 22
+
+
 def token_slots(block_table: torch.Tensor, block_size: int, positions: torch.Tensor) -> torch.Tensor:
     """[R, ...] int64 KV slots of ``positions`` [R, ...] (clamped into the table) through each row's block table
     [R, blocks]."""
@@ -73,7 +77,15 @@ def token_slots(block_table: torch.Tensor, block_size: int, positions: torch.Ten
     blocks = block_table.shape[1]
     col = torch.div(pos, block_size, rounding_mode="floor").clamp(max=blocks - 1)
     flat = col.reshape(col.shape[0], -1)
-    page = torch.gather(block_table.to(torch.int64), 1, flat).reshape(col.shape).clamp(min=0)
+    if flat.numel() * blocks <= ONE_HOT_PAGES_MAX:
+        # a decode's lookups: each column picked by a compare with every one of the row's pages and a sum (exact in
+        # fp32: page ids are below 2^24); the gather is an indirect DMA an element (~225 us for a sparse layer's
+        # 64 x 544 group slots)
+        onehot = flat.unsqueeze(-1) == torch.arange(blocks, device=flat.device)
+        page = (onehot.to(torch.float32) * block_table.to(torch.float32).unsqueeze(1)).sum(dim=-1)
+        page = page.to(torch.int64).reshape(col.shape).clamp(min=0)
+    else:
+        page = torch.gather(block_table.to(torch.int64), 1, flat).reshape(col.shape).clamp(min=0)
     return page * block_size + pos % block_size
 
 
