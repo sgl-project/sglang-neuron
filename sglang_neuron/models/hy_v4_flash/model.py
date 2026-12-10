@@ -179,8 +179,11 @@ def _register_page_state(graph) -> None:
         if not _PAGE_STATE_GRAPH:
             return []
         blocks = int(pool.num_blocks)
-        return [(layer, t.view(blocks, t.shape[0] // blocks, *t.shape[1:]))
-                for layer, t in _PAGE_STATE_GRAPH[0].page_state()]
+        state = _PAGE_STATE_GRAPH[0].page_state()
+        # the full pool's pages only: a hybrid SWA pool's window pool (the sliding layers) has fewer
+        if state[-1][1].shape[0] != blocks * int(pool.page_size):
+            return []
+        return [(layer, t.view(blocks, t.shape[0] // blocks, *t.shape[1:])) for layer, t in state]
 
     provider.__name__ = "hy4_flash_page_state"
     if not any(getattr(p, "__name__", "") == provider.__name__ for p in memory_pool.PAGE_SIDE_BUFFERS):
