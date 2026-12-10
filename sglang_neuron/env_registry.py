@@ -32,8 +32,6 @@ KNOBS: dict = {
     "SGLANG_NEURON_GLM52_POINT": CONFIG,
     "SGLANG_NEURON_GLM52_MTP_SYNTHETIC_AL": BENCHMARK,
     "SGLANG_NEURON_GLM52_ATTN_W8": CONFIG,
-    # Hy4-Flash (models/hy_v4_flash): the context rungs of its graphs (runtime.py)
-    "SGLANG_NEURON_HY4F_CONTEXTS": CONFIG,
     # the Kimi-K3 prompt cache on the PD prefill (--radix-cache-backend kimi-prompt, mem_cache/kimi_prompt_backend):
     # its host tier, keep_previous, the chunk ends and the read-back of each page copy of a hit
     "SGLANG_NEURON_KIMI_PROMPT_HOST_SLOTS": CONFIG,
@@ -58,6 +56,8 @@ KNOBS: dict = {
     "SGLANG_NEURON_PP_PREFILL_INFLIGHT_WAIT_PASSES": CONFIG,
     # one K3STEP log line for each harvested Kimi-K3 verify step (models/kimi_k3/decode/spec_worker.step_log_line)
     "SGLANG_NEURON_KIMI_K3_STEP_LOG": DEBUG,
+    # Hy4-Flash (models/hy_v4_flash): the context rungs of its graphs (runtime.py)
+    "SGLANG_NEURON_HY4F_CONTEXTS": CONFIG,
     # opt-in hybrid SWA memory under the radix cache (mem_cache.hybrid_swa)
     "SGLANG_NEURON_HYBRID_SWA_RADIX": CONFIG,
     # Qwen3.5's packed checkpoint directory (models/qwen35/weights.py), the PD decode role's KV context-parallel
