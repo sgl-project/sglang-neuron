@@ -164,18 +164,23 @@ def block_cumsum(x: torch.Tensor, block: int = 128) -> torch.Tensor:
     table is 2304 groups, 21 MB of weights a call, over a 1M table 262K: no fit); this reads block^2 + (N / block)^2."""
     rows, n = x.shape
     pad = (-n) % block
-    xf = torch.nn.functional.pad(x.to(torch.float32), (0, pad)).view(rows, -1, block)
+    nb = (n + pad) // block
+    xf = torch.nn.functional.pad(x.to(torch.float32), (0, pad)).view(rows, nb, block)
     idx = torch.arange(block, device=x.device)
     tri = (idx.unsqueeze(1) <= idx.unsqueeze(0)).to(torch.float32)
     within = xf @ tri
     totals = within[..., -1]
-    nb = totals.shape[1]
+    within = within.reshape(rows, nb * block)
     if nb > 1:
+        # each block's offset (the totals of the blocks before it) spread over its entries by one matmul: the add of
+        # the offsets broadcast over a block ([R, nb, 1]) lowered to GpSimd, ~2 ms of a prefill chunk's sparse layer
         bidx = torch.arange(nb, device=x.device)
-        offsets = totals @ (bidx.unsqueeze(1) < bidx.unsqueeze(0)).to(torch.float32)
-        within = within + offsets.unsqueeze(-1)
-    out = within.reshape(rows, -1)[:, :n]
-    return out.to(x.dtype) if x.dtype != torch.bool else out.to(torch.int32)
+        spread = (bidx.unsqueeze(1) < bidx.repeat_interleave(block).unsqueeze(0)).to(torch.float32)
+        within = within + totals @ spread
+    out = within[:, :n]
+    if x.dtype.is_floating_point:
+        return out.to(x.dtype)
+    return out.to(torch.int32) if x.dtype == torch.bool else out.to(x.dtype)
 
 
 def top_count_mask(scores: torch.Tensor, valid: torch.Tensor, count: int, iters: int | None = None,
@@ -216,7 +221,8 @@ def top_count_mask(scores: torch.Tensor, valid: torch.Tensor, count: int, iters:
     strict = (s >= hi) & valid & (n_hi < count)
     band = (s >= lo) & valid & ~strict
     room = count - strict.sum(dim=-1, keepdim=True)
-    keep = strict | (band & (block_cumsum(band.to(torch.int32)) <= room))
+    # the band's running count in fp32 (an int32 one cast on every pass)
+    keep = strict | (band & (block_cumsum(band.to(torch.float32)) <= room.to(torch.float32)))
     return torch.where(n_valid <= count, valid, keep)
 
 
