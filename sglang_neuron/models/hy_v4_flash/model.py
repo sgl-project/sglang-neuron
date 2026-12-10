@@ -32,6 +32,7 @@ from sglang_neuron.models.hy_v4_flash.moe import DenseMLP, LatentMoE
 from sglang_neuron.models.transformer import weights as dense_weights
 from sglang_neuron.models.transformer.config import DTYPE
 from sglang_neuron.models.transformer.model import RMSNorm
+from sglang_neuron.parallel import collectives as neuron_collectives
 from sglang_neuron.parallel import groups
 from sglang_neuron.utils.checkpoints import SafetensorsCheckpoint
 from sglang_neuron.utils.neuron_utils import can_run_kernel
@@ -51,6 +52,9 @@ KERNEL_ATTN_MAX_ROWS = 16
 # (an fp32 matmul 8 columns wide, on the vector engine) was about 200 ms of a 2048-token chunk's 550 at TP32; two
 # layers of a chunk on one core: 148.0 ms against 390.9
 HC_KERNEL_TILE = 128
+# a prefill chunk whose rows split evenly over the attention TP runs its layers sequence parallel (forward_sp): the
+# iHC mixes and adds, the norms and the Engram gates on a rank's T / tp rows instead of every rank on all of them
+PREFILL_SP = True
 
 
 class HyperConnection(nn.Module):
@@ -126,6 +130,22 @@ class DecoderLayer(nn.Module):
         post, x = self.ffn_hc(streams)
         return ops.hc_add(streams, post, self.mlp(self.post_attention_layernorm(x), real))
 
+    def forward_sp(self, streams, attend, ngrams, real, group):
+        """forward for a sequence-parallel prefill chunk: ``streams`` are this rank's T / tp rows; the attention and
+        the MLP take the chunk's normed rows all-gathered (``attend`` returns this rank's partial before the
+        all-reduce) and hand back their partials reduce-scattered, so the iHC mixes, the norms and the adds run on a
+        rank's own rows."""
+        if self.engram is not None:
+            streams = self.engram(streams, ngrams, scatter=True)
+        post, x = self.attn_hc(streams)
+        a = neuron_collectives.all_gather(group, self.input_layernorm(x), dim=0)
+        h = neuron_collectives.reduce_scatter(group, attend(a), dim=0)
+        streams = ops.hc_add(streams, post, self.self_attn.post_norm(h))
+        post, x = self.ffn_hc(streams)
+        b = neuron_collectives.all_gather(group, self.post_attention_layernorm(x), dim=0)
+        d = neuron_collectives.reduce_scatter(group, self.mlp.partial(b, real), dim=0)
+        return ops.hc_add(streams, post, self.mlp.finish(d))
+
     def weight_mappings(self, src: str, dst: str) -> dict:
         m = {f"{dst}.input_layernorm.weight": f"{src}.input_layernorm.weight",
              f"{dst}.post_attention_layernorm.weight": f"{src}.post_attention_layernorm.weight"}
@@ -193,6 +213,11 @@ class Hy4FlashGraph(nn.Module):
         prior = full["cached_seq_len"]
         # a prefill chunk's real rows: those up to its sampled (last real) one
         real = None if decode else torch.arange(ids.shape[0], device=ids.device) <= sampling_positions.reshape(())
+        group = self.layers[0].self_attn.attn_tp_group
+        tp = group.world_size
+        if not decode and PREFILL_SP and tp > 1 and ids.shape[0] % tp == 0:
+            return self._prefill_sp(streams, positions, attn_metadata, sampling_positions, ngrams, real, prior,
+                                    group)
         for layer in self.layers:
             attn = layer.self_attn
             md = attn_metadata[attn.name]
@@ -204,8 +229,30 @@ class Hy4FlashGraph(nn.Module):
                 attend = lambda x, a=attn, m=md: a.prefill(x, positions, m, prior)  # noqa: E731
             streams = layer(streams, attend, ngrams, real, half)
         streams = streams.index_select(0, sampling_positions)
+        return self._head(streams)
+
+    def _head(self, streams):
+        cfg = self.config
         hidden = ops.hc_head(streams, self.hc_fn, self.hc_base, self.hc_scale, cfg.hc_eps, cfg.rms_norm_eps)
         return self.lm_head(self.norm(hidden))
+
+    def _prefill_sp(self, streams, positions, attn_metadata, sampling_positions, ngrams, real, prior, group):
+        """The prefill's layers sequence parallel over the attention TP (DecoderLayer.forward_sp): each rank holds
+        T / tp rows of the streams; the sampled row comes back from the rank that holds it."""
+        tp, tokens = group.world_size, streams.shape[0]
+        rows = tokens // tp
+        rank = group.rank_in_group_tensor.reshape(1).to(torch.int64)
+        streams = streams.view(tp, rows, *streams.shape[1:]).index_select(0, rank).view(rows, *streams.shape[1:])
+        for layer in self.layers:
+            attn = layer.self_attn
+            md = attn_metadata[attn.name]
+            attend = lambda x, a=attn, m=md: a.prefill(x, positions, m, prior, reduce=False)  # noqa: E731
+            streams = layer.forward_sp(streams, attend, ngrams, real, group)
+        # the sampled row from its rank (one rank holds it; the others add zeros)
+        local = sampling_positions.to(torch.int64) - rank * rows
+        here = ((local >= 0) & (local < rows)).to(streams.dtype)
+        picked = streams.index_select(0, local.clamp(0, rows - 1)) * here.view(-1, 1, 1)
+        return self._head(neuron_collectives.all_reduce(group, picked))
 
     # -----------------------------------------------------------------------------------------------------------------
 

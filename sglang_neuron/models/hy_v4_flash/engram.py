@@ -204,8 +204,9 @@ class Engram(nn.Module):
             ids.append(acc)
         return torch.cat(ids, dim=-1) + self.offsets.to(torch.int32)
 
-    def lookup(self, ids: torch.Tensor) -> torch.Tensor:
-        """[T, heads, head_dim] bf16 table rows of ids [T, heads], gathered from the ranks' shards."""
+    def lookup(self, ids: torch.Tensor, scatter: bool = False) -> torch.Tensor:
+        """[T, heads, head_dim] bf16 table rows of ids [T, heads], gathered from the ranks' shards; ``scatter``: this
+        rank's T / tp rows of them (a sequence-parallel prefill), the ranks' sum reduce-scattered."""
         start = self.attn_tp_group.rank_in_group_tensor.reshape(()).to(torch.int32) * self.rows_per_rank
         local = ids - start
         here = (local >= 0) & (local < self.rows_per_rank)
@@ -217,11 +218,14 @@ class Engram(nn.Module):
         else:
             rows = self.table.index_select(0, flat)
         rows = rows.view(*ids.shape, self.head_dim) * here.unsqueeze(-1).to(rows.dtype)
+        if scatter:
+            return neuron_collectives.reduce_scatter(self.attn_tp_group, rows, dim=0)
         return neuron_collectives.all_reduce(self.attn_tp_group, rows)
 
-    def forward(self, streams: torch.Tensor, ngrams: torch.Tensor) -> torch.Tensor:
-        """streams [T, hc, H] plus this layer's Engram output (the reference adds it before the attention)."""
-        emb = self.lookup(self.hash_ids(ngrams)).to(streams.dtype)
+    def forward(self, streams: torch.Tensor, ngrams: torch.Tensor, scatter: bool = False) -> torch.Tensor:
+        """streams [T, hc, H] plus this layer's Engram output (the reference adds it before the attention);
+        ``scatter``: streams are this rank's T / tp rows of a sequence-parallel prefill, ngrams all T rows."""
+        emb = self.lookup(self.hash_ids(ngrams), scatter).to(streams.dtype)
         emb = torch.stack([ops.torch_rms_norm(emb[:, h], self.head_norms[h]) for h in range(self.num_heads)], dim=1)
         emb = emb.flatten(1)
         hidden = streams.shape[-1]

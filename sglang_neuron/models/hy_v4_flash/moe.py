@@ -54,10 +54,17 @@ class DenseMLP(nn.Module):
                 f"{dst}.down": f"{src}.mlp.down_proj.weight",
                 f"{dst}.post_norm.weight": f"{src}.mlp.post_fc2_norm.weight"}
 
-    def forward(self, x, real=None):
+    def partial(self, x, real=None):
+        """This rank's share of the MLP's output for x [T, H], before the all-reduce."""
         gate, up = (x @ self.gate_up).chunk(2, dim=-1)
-        out = neuron_collectives.all_reduce(self.attn_tp_group, (ops.swiglu(gate, up, 0.0) @ self.down))
+        return ops.swiglu(gate, up, 0.0) @ self.down
+
+    def finish(self, out):
+        """The MLP's output from the reduced partials."""
         return self.post_norm(out)
+
+    def forward(self, x, real=None):
+        return self.finish(neuron_collectives.all_reduce(self.attn_tp_group, self.partial(x, real)))
 
 
 def _expert_parts(slices, local: range, inter: int):
@@ -261,6 +268,15 @@ class LatentMoE(nn.Module):
     def forward(self, x: torch.Tensor, real: torch.Tensor | None = None) -> torch.Tensor:
         """The block's output for x [T, H]; ``real`` [T] bool marks a prefill chunk's real rows (the prefill
         kernel's mapping leaves the padding out)."""
+        return self.finish(neuron_collectives.all_reduce(self.attn_tp_group, self.partial(x, real)))
+
+    def finish(self, out: torch.Tensor) -> torch.Tensor:
+        """The block's output from the reduced partials: combine_output_norm."""
+        return self.combine_norm(out)
+
+    def partial(self, x: torch.Tensor, real: torch.Tensor | None = None) -> torch.Tensor:
+        """This rank's share of the block's output for x [T, H] (its experts and its shard of the shared expert),
+        before the all-reduce."""
         cfg = self.config
         affinities, chosen = ops.route(x, self.router_w, self.bias, cfg.top_k, cfg.norm_topk_prob,
                                        cfg.routed_scaling_factor)
@@ -280,5 +296,4 @@ class LatentMoE(nn.Module):
             routed = self._experts_torch(latent, affinities)
         out = routed.to(DTYPE) @ self.post
         gate, up = (x @ self.shared_gate_up).chunk(2, dim=-1)
-        out = out + ops.swiglu(gate, up, 0.0) @ self.shared_down
-        return self.combine_norm(neuron_collectives.all_reduce(self.attn_tp_group, out))
+        return out + ops.swiglu(gate, up, 0.0) @ self.shared_down

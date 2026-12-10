@@ -312,10 +312,14 @@ class Attention(nn.Module):
         gate = torch.sigmoid((x @ self.gate).view(rows, self.heads, kind.v_head_dim).float())
         return q_latent, q_rope, q_resid, compact, gate
 
-    def _output(self, attended: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    def _output(self, attended: torch.Tensor, gate: torch.Tensor, reduce: bool = True) -> torch.Tensor:
+        """The attention's output: w_uv, the gate and o_proj, then the all-reduce and post_proj_norm; without
+        ``reduce`` this rank's partial before them (a sequence-parallel prefill reduce-scatters it)."""
         values = torch.einsum("rhl,hdl->rhd", attended.to(DTYPE), self.w_uv)
         values = (values.float() * gate).to(DTYPE)
         out = values.reshape(values.shape[0], -1) @ self.o
+        if not reduce:
+            return out
         return self.post_norm(neuron_collectives.all_reduce(self.attn_tp_group, out))
 
     def prepare_decode_kernel(self, hc) -> None:
@@ -397,7 +401,8 @@ class Attention(nn.Module):
 
     # -----------------------------------------------------------------------------------------------------------------
 
-    def prefill(self, x: torch.Tensor, positions: torch.Tensor, md: dict, prior: torch.Tensor) -> torch.Tensor:
+    def prefill(self, x: torch.Tensor, positions: torch.Tensor, md: dict, prior: torch.Tensor,
+                reduce: bool = True) -> torch.Tensor:
         """A prefill chunk's attention output: x [T, H] the normed rows of one request, positions [T] (padding rows
         repeat the last real one), md its metadata (block table [1, blocks], slot mapping), prior [1, 1] its cached
         length."""
@@ -416,11 +421,13 @@ class Attention(nn.Module):
             context = table.shape[1] * block
             self.indexer.write(x, pos, md["slot_mapping"], table, None, block)
             if context > MASKED_PREFILL_CONTEXT:
-                return self._output(self._prefill_gathered(x, q_latent, q_rope, q_resid, pos, table, block), gate)
+                attended = self._prefill_gathered(x, q_latent, q_rope, q_resid, pos, table, block)
+                return self._output(attended, gate, reduce)
             allowed = self.indexer.selection(x, q_resid, pos, table, block)
-            return self._output(self._attend(q_latent, q_rope, self._read_kv_pages(table, block)[0], allowed), gate)
+            attended = self._attend(q_latent, q_rope, self._read_kv_pages(table, block)[0], allowed)
+            return self._output(attended, gate, reduce)
         keys = self._read_kv(token_slots(table, block, key_pos.clamp(min=0).unsqueeze(0))[0])
-        return self._output(self._attend(q_latent, q_rope, keys, allowed), gate)
+        return self._output(self._attend(q_latent, q_rope, keys, allowed), gate, reduce)
 
     def _prefill_gathered(self, x, q_latent, q_rope, q_resid, pos, table, block):
         """A sparse layer's prefill over a long table: in blocks of PREFILL_QUERY_BLOCK queries, each query's
