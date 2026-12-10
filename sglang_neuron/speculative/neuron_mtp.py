@@ -508,13 +508,15 @@ def worker_class():
             from sglang.srt.managers.utils import GenerationBatchResult
 
             mode = batch.forward_mode
-            if mode.is_extend() or batch.is_extend_in_batch:
-                if not self.aggregated:
-                    raise RuntimeError(f"{ALGORITHM} serves a PD decode, which runs no extend batch ({mode})")
+            if self.aggregated and (mode.is_extend() or batch.is_extend_in_batch):
+                # a one-chunk extend rides the decode step (_extend_one); any other first settles the deferred ones
                 if self._extend_one(batch):
                     return self._extend_as_step(batch, on_publish)
                 self._flush_deferred()
                 self._running_rows = 0
+            if mode.is_extend() or batch.is_extend_in_batch:
+                if not self.aggregated:
+                    raise RuntimeError(f"{ALGORITHM} serves a PD decode, which runs no extend batch ({mode})")
                 # an aggregated server's prefill: the target's prefill graph writes the MTP layer's KV too, and the
                 # request's first decode step takes its token from the host (fresh). Spec v2: the extend's lengths
                 # are the batch's, before this iteration's tokens.
