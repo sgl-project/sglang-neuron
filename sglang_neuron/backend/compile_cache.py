@@ -7,14 +7,17 @@ cache root records the digest of the kernel sources that built it (``KERNEL_STAM
 empty cache). A launch with other sources is refused, as is a non-empty cache with no stamp. The roots are
 torch-neuronx's ``TORCH_NEURONX_NEFF_CACHE_DIR`` and ``TORCH_NEURONX_HLO_CACHE_DIR``.
 
-The kernel sources (``kernel_sources``) are each plugin file that mentions nki or a kernel library (nkilib); each
-plugin module a kernel's code imports, directly or through other plugin modules (its code runs inside the trace; the
-imports of a file that only calls kernels are host code and are not followed); and every file of a vendored kernel
-tree (a model's ``kernels/`` package, ``VENDORED_KERNELS``) but the repository's records beside it
+The kernel sources (``kernel_sources``) are each plugin file whose code (``code_bytes``: its comments and string
+literals, docstrings among them, left out) names nki or a kernel library (nkilib); each plugin module a kernel's code
+imports (its code runs inside the trace), and the imports of those that hold kernel code themselves, but not the imports
+of a host module a kernel imports (a kernel file that also imports a host helper, say a process group, would otherwise
+take in the whole host runtime: the scheduler, the PD transfer, every SGLang patch, none of which a kernel's trace runs;
+a host module only calls kernels, and its arguments are the graph's, which the NEFF key covers); and every file of a
+vendored kernel tree (a model's ``kernels/`` package, ``VENDORED_KERNELS``) but the repository's records beside it
 (``is_kernel_record``: its Markdown and file manifests, which the wheel does not ship, so a checkout and an install of
-the same commit stamp alike). The import walk stops at the host-side packages (``HOST_BOUNDARY``). The match errs wide on purpose: a file
-that names a kernel library may set what the library reads when it traces a kernel (a model's kernel build settings),
-which no key covers.
+the same commit stamp alike). The import walk also stops at the host-side packages (``HOST_BOUNDARY``). The match errs
+wide on purpose: a file that names a kernel library may set what the library reads when it traces a kernel (a model's
+kernel build settings), which no key covers.
 
 The compiler needs no stamp: torch-neuronx's key holds neuronx-cc's version, and the release compiles with the pinned
 neuronx-cc only (release/neuron_sdk.toml). The key is true only while the compiler on PATH runs the package whose
@@ -125,6 +128,21 @@ def is_kernel_record(path: Path) -> bool:
     return path.suffix.lower() == ".md" or path.name in KERNEL_RECORDS
 
 
+def code_bytes(data: bytes) -> bytes:
+    """A Python source's code without its comments and string literals (the kernel-source matches read the code, not
+    what its prose names); the source itself where it does not tokenize."""
+    import io
+    import tokenize
+
+    try:
+        tokens = [tok for tok in tokenize.tokenize(io.BytesIO(data).readline)
+                  if tok.type not in (tokenize.COMMENT, tokenize.STRING, tokenize.ENCODING)
+                  and tok.type != getattr(tokenize, "FSTRING_MIDDLE", -1)]
+        return tokenize.untokenize(tokens).encode() if tokens else b""
+    except (tokenize.TokenError, SyntaxError, IndentationError, ValueError):
+        return data
+
+
 def kernel_sources(root: Path = PLUGIN_ROOT) -> List[Path]:
     """The NKI kernel sources under ``root``/sglang_neuron (the module docstring's three kinds), sorted."""
     root = Path(root)
@@ -144,20 +162,20 @@ def kernel_sources(root: Path = PLUGIN_ROOT) -> List[Path]:
                 if path.suffix == ".py" and _imports_past_vendored(tree, path, path.read_bytes()):
                     kernels.append(path)
         elif path.suffix == ".py":
-            data = path.read_bytes()
+            data = code_bytes(path.read_bytes())
             if NKI_SOURCE.search(data):
                 sources.add(path)
                 if NKI_KERNEL.search(data):
                     kernels.append(path)
-    # every plugin module a kernel's code reaches through its imports (a vendored one already counts, and is parsed
-    # above when it may import past its tree)
+    # every plugin module a kernel's code imports, and on through those that hold kernel code (a vendored one already
+    # counts, and is parsed above when it may import past its tree); a host module's own imports are not followed
     reached = set(kernels)
     while kernels:
         for module in _plugin_imports(root, kernels.pop()):
             if module in reached or module.relative_to(root) == THIS_MODULE or _host_boundary(root, module):
                 continue
             reached.add(module)
-            if vendored(module) is None:
+            if vendored(module) is None and module in sources:
                 kernels.append(module)
     return sorted(sources | reached)
 
