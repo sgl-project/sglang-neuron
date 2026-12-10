@@ -724,13 +724,17 @@ when the pool size is stable, which `--max-total-tokens` gives ([Pool size](#poo
 also depend on the path of the plugin's checkout, so a server reuses them only from the same checkout path. A server
 answers `/health` only after its warm-up, so with a cold cache the first launch of a model is the long one.
 
-A NEFF's cache key covers neither the NKI kernel sources its graph calls nor the kernel library's version, so a cache
-built before a kernel changed would serve the old kernel. The first launch on an empty cache root therefore writes a
-`KERNEL_SOURCES` stamp, the digest of the kernel sources (the plugin files that define or call NKI kernels, the plugin
-modules a kernel's code imports, whose code runs inside its trace, and the vendored kernel copies but their Markdown),
-and a launch whose kernel sources or kernel library differ is refused before its first compile, as is a non-empty root
-without a stamp (`sglang_neuron/backend/compile_cache.py`). `python -m sglang_neuron.backend.compile_cache stamp <root>`
-stamps a cache its operator knows this checkout's sources built.
+A NEFF's cache key hashes its graph's StableHLO, in which an NKI kernel's custom call names the kernel by nki's
+debug-free hash of its compiled IR, so a changed kernel body changes the key. The first launch on an empty cache root
+also writes a `KERNEL_SOURCES` stamp, a guard that does not rest on how nki names a kernel: the digest of the served
+model's kernel sources (the plugin files whose code defines or calls NKI kernels, the plugin modules a kernel's code
+imports, whose code runs inside its trace, and the vendored kernel copies but their Markdown; each read as code, so a
+comment or a docstring changes nothing), and a launch whose kernel sources or kernel library differ is refused before
+its first compile, as is a non-empty root without a stamp (`sglang_neuron/backend/compile_cache.py`). A cache root
+holds one model's programs: the stamp names the model, and another model's launch is refused.
+`python -m sglang_neuron.backend.compile_cache stamp [--model <package>] <root>` stamps a cache its operator knows this
+checkout's sources built, and `python -m sglang_neuron.backend.source_digest [--model <package>]` lists what the stamp
+and the precompile cache's fingerprint read (`sglang_neuron/backend/source_digest.py`).
 
 The compiler needs no stamp: torch-neuronx keys a NEFF on the version of the neuronxcc package the process imports,
 and the release compiles with the pinned neuronx-cc only (`release/neuron_sdk.toml`). That key describes the

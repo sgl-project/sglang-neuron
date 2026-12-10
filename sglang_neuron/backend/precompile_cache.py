@@ -16,10 +16,11 @@ Here:
 * ``configure`` points ``TORCHINDUCTOR_CACHE_DIR`` at ``<root>/<fingerprint>`` before a runtime builds its compiled
   graph (graph_runner.build_compiled). The root is ``precompile`` beside torch-neuronx's NEFF cache root. The
   fingerprint covers what a restored package does not check itself, so a launch that differs in any of it traces into
-  a new directory: the plugin's Python sources and the kernel-source digest (backend/compile_cache: the NKI kernels and
-  kernel library version a graph's custom calls were traced from, which dynamo's source checks do not see), the
-  server arguments that can shape a graph, every ``SGLANG_NEURON_*`` variable but the internal ones, and the torch,
-  torch-neuronx, NKI and neuronx-cc versions.
+  a new directory: the plugin's Python sources (``plugin_sources``) and the kernel-source digest (backend/compile_cache:
+  the NKI kernels and kernel library version a graph's custom calls were traced from, which dynamo's source checks do
+  not see; a restored package names the kernels its trace compiled), both read as code and only the served model's
+  (backend/source_digest), the server arguments that can shape a graph, every ``SGLANG_NEURON_*`` variable but the
+  internal ones, and the torch, torch-neuronx, NKI and neuronx-cc versions.
 * ``save`` writes the packages after each runtime's warm-up (graph_runner._warmup_all) and logs dynamo's precompile
   hit and miss counts, so a launch shows whether it restored its graphs. Saving is cumulative: the last save of a
   process holds every family it compiled.
@@ -35,7 +36,7 @@ import logging
 import os
 from importlib import metadata
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -62,12 +63,6 @@ _IGNORED_SERVER_ARGS = frozenset({
     "disaggregation_transfer_backend", "disaggregation_decode_enable_radix_cache",
     "disaggregation_decode_polling_interval",
 })
-# plugin sources that run on the host around the scheduler and never in or around a traced graph: the PD KV transfer
-# (its managers, wire formats and pairings) and the scheduler-only patches. An edit there leaves every graph as it was;
-# a traced frame's own source stays guarded by dynamo either way.
-_HOST_ONLY_SOURCES = ("disaggregation/", "speculative/neuron_mtp.py")
-_HOST_ONLY_PATCHES = ("nixl_", "dcp_page_transfer", "kv_cp_scatter", "pp_decode_stage_transfer", "prefill_yield",
-                      "decode_radix_mtp", "hicache_dcp_mha", "scheduler_metrics_rank0")
 # environment switches of the same kind: the scheduler's choices and what a launch records (SGLANG_NEURON_PROFILE_*)
 _IGNORED_ENV_PREFIXES = ("SGLANG_NEURON_PROFILE_", "SGLANG_NEURON_PREFILL_YIELD", "SGLANG_NEURON_HOST_TRACE",
                          "SGLANG_NEURON_MTP_EXTEND1_DECODE")
@@ -169,21 +164,27 @@ def _version(dist: str) -> str:
         return "-"
 
 
-def _plugin_sources_digest() -> str:
-    """The plugin's Python sources, every file but the host-only ones (``_HOST_ONLY_SOURCES``, ``_HOST_ONLY_PATCHES``): a
-    traced function's source is checked by dynamo only for the frames it inlined, and the code around a graph (its
-    inputs' layout, its wrappers) shapes it too."""
-    from sglang_neuron.backend.compile_cache import PLUGIN_ROOT
+def plugin_sources(root: Optional[Path] = None, served: Optional[str] = None) -> List[Path]:
+    """The plugin's Python sources the fingerprint reads, sorted: every file in ``served``'s scope
+    (source_digest.model_scope) but the host-only ones (source_digest.HOST_SOURCES' ``GRAPH`` tier). A traced
+    function's source is checked by dynamo only for the frames it inlined, and the code around a graph (its inputs'
+    layout, its wrappers) shapes it too; an edit to a host-only file leaves every graph as it was."""
+    from sglang_neuron.backend import source_digest
 
+    root = Path(root or source_digest.PLUGIN_ROOT).resolve()
+    in_scope = source_digest.model_scope(served, root)
+    return [path for path in sorted((root / source_digest.PACKAGE).rglob("*.py"))
+            if in_scope(path) and source_digest.host_tier(source_digest.relative(root, path)) != source_digest.GRAPH]
+
+
+def _plugin_sources_digest(served: Optional[str]) -> str:
+    from sglang_neuron.backend import source_digest
+
+    root = source_digest.PLUGIN_ROOT.resolve()
     digest = hashlib.sha256()
-    package = PLUGIN_ROOT / "sglang_neuron"
-    for path in sorted(package.rglob("*.py")):
-        rel = path.relative_to(package).as_posix()
-        if rel.startswith(_HOST_ONLY_SOURCES) or (rel.startswith("sglang_patches/")
-                                                   and path.name.startswith(_HOST_ONLY_PATCHES)):
-            continue
-        digest.update(rel.encode())
-        digest.update(path.read_bytes())
+    for path in plugin_sources(root, served):
+        digest.update(source_digest.relative(root, path).encode() + b"\0")
+        digest.update(hashlib.sha256(source_digest.code_fingerprint(path)).digest())
     return digest.hexdigest()
 
 
@@ -192,11 +193,13 @@ def fingerprint_inputs(environ: Mapping[str, str] = os.environ) -> Dict[str, Any
     import torch
 
     from sglang_neuron import env_registry
-    from sglang_neuron.backend import compile_cache
+    from sglang_neuron.backend import compile_cache, source_digest
 
+    served = source_digest.served_package(environ)
     return {
-        "plugin_sources": _plugin_sources_digest(),
-        "kernel_sources": compile_cache.kernel_sources_digest(),
+        "model": served,
+        "plugin_sources": _plugin_sources_digest(served),
+        "kernel_sources": compile_cache.kernel_sources_digest(served=served),
         "server_args": _server_args(),
         # the internal ones name this launch's ports and rendezvous, not its graphs
         "env": {k: v for k, v in sorted(environ.items())
