@@ -92,8 +92,14 @@ model (the cross-engine row above), a restart, or a working set beyond the host 
 - `clear()` does nothing: the pool is shared, so one rank's clear would drop pages other servers still serve. Remove a
   model's pages with the Mooncake master's tools.
 - Pages are shared only between servers of the same model and the same TP / PP / DP layout (the key carries the rank).
-- The tier sits under the L2 host pool, whose batched device-host copies have failed under long-context agentic load:
+- The tier sits under the L2 host pool, whose batched device-host copies failed under long-context agentic load:
   InferenceX AgentX at 256K context, Qwen3-30B-A3B-Instruct-2507 TP8 EP8 at concurrency 8 and 16 with
   `--hicache-ratio 2`, and Qwen3-235B-A22B-Instruct-2507 TP64 EP32 at concurrency 8 (`ncdev_mem_buf_zerocopy64_batch:
-  batch zero-copy DMA failed ... -5`, `NDL batch copy (copyout) failed: -12`), each taking the server down. At TP64 the
-  four KV heads replicate on every rank, so `--hicache-ratio 2` also asks for about 1.6 TB of host memory.
+  batch zero-copy DMA failed ... -5`, `NDL batch copy (copyout) failed: -12`), each taking the server down. The driver
+  issues a batch call's DMA descriptors onto one 4096-descriptor H2T ring, one a 4 KiB host page, and fails the call
+  when the ring is full; `mem_cache/host_pool.py` now bounds each call to 512 ops and 4 MiB
+  (`SGLANG_NEURON_HICACHE_BATCH_OPS`, `SGLANG_NEURON_HICACHE_BATCH_MB`, `tools/hicache/check_batch_calls.py`). With
+  the bound, a MiMo-V2.6-Flash-RL 1P1D prefill with a 16 GB a rank L2 ran two 1-hour AgentX 1M runs at concurrency 16
+  (1963 and 2093 requests; an earlier form that let a call reach about twice the bytes) with no DMA failure, and in
+  this form loaded 1.39M tokens back from the host in a flood test; the Qwen3 runs above are not yet repeated with it. At TP64 the four KV heads replicate on every rank, so
+  `--hicache-ratio 2` also asks for about 1.6 TB of host memory.
