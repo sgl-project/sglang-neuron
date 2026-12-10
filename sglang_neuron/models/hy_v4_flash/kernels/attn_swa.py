@@ -23,9 +23,9 @@ Inputs (this rank's shapes at TP32: H 3072, hc 4, q_lora 1024, h 2, nope 192, ro
   q_a [H, q_lora]; qa_ln [1, q_lora]; q_b [q_lora, h x (nope + rope)]; kv_a [H, latent + rope]; kv_ln [1, latent]
   w_uk [h, nope, latent]; w_uvT [h, latent, v]; gate_w [H, h x v]; o_w [h x v, H] (bf16); sinks [1, h] fp32
   cos / sin [T, rope] fp32, each frequency on both channels of its pair; pm [rope, rope] bf16
-  keys [T, blocks x 128, latent + rope] (bf16 or FP8): each row's window pages of the pool gathered (the K half then
-  the V half of each slot's MLA row), the graph's page gather; first [T, 1] fp32, the position of each one's first
-  slot;
+  keys, vals [T, blocks x 128, (latent + rope) / 2] (bf16 or FP8): each row's window pages of the pool gathered (the K
+  half and the V half of each slot's MLA row), the graph's page gathers; first [T, 1] fp32, the position of each
+  one's first slot;
   pos [T, 1] fp32, each row's position"""
 
 import nki
@@ -122,13 +122,16 @@ def _heads(xT, qrT, q_b, kv_a, kv_ln, w_uk, gate_w, cos, sin, pm, T: int, eps: f
     return qcat, own, s_own, gs, rows_out
 
 
-def _attend(qcat, own, s_own, sinks, keys_hbm, bias_all, T: int, NB: int, scale: float, name: str, rope: int = 64):
+def _attend(qcat, own, s_own, sinks, keys_hbm, vals_hbm, bias_all, T: int, NB: int, scale: float, name: str,
+            rope: int = 64):
     """[T, h x latent] bf16 in shared HBM (``name``) of each row's attention over its keys ``keys_hbm`` [T, NB x 128,
     576] (gathered before the kernel, loaded by a plain DMA a row), tile j of row r with the additive mask
     ``bias_all`` (0 or NEG) column r x NB + j; the row's own key from ``own`` and the head's sink in the softmax. The
     two programs split the rows."""
     h = sinks.shape[1]
     KD = own.shape[1]
+    HALF = keys_hbm.shape[-1]
+    assert 2 * HALF == KD and vals_hbm.shape[-1] == HALF, f"K and V halves of {KD}: {keys_hbm.shape}, {vals_hbm.shape}"
     LAT = KD - rope
     n_prg = nl.num_programs(axes=0)
     pid = nl.program_id(axis=0)
@@ -149,9 +152,12 @@ def _attend(qcat, own, s_own, sinks, keys_hbm, bias_all, T: int, NB: int, scale:
         sel = nl.ndarray((P, P), dtype=nl.bfloat16, buffer=nl.sbuf)
         nisa.tensor_copy(dst=sel[0:T, 0:P], src=sel32[0:T, 0:P])
         kraw = nl.ndarray((P, NB, KD), dtype=keys_hbm.dtype, buffer=nl.sbuf)
-        nisa.dma_copy(dst=kraw[0:P, 0:NB, 0:KD],
-                      src=keys_hbm.ap(pattern=[[KD, P], [P * KD, NB], [1, KD]], offset=r * NB * P * KD),
-                      dge_mode=nisa.dge_mode.hwdge)
+        # the K and V halves of the MLA rows come as two gathers of whole pages: one gather of the two side by side
+        # (a torch.cat on the last dim) wrote half-rows, a DMA descriptor each, and stalled a 64-row step ~19 ms a layer
+        for src, c0 in ((keys_hbm, 0), (vals_hbm, HALF)):
+            nisa.dma_copy(dst=kraw[0:P, 0:NB, c0:c0 + HALF],
+                          src=src.ap(pattern=[[HALF, P], [P * HALF, NB], [1, HALF]], offset=r * NB * P * HALF),
+                          dge_mode=nisa.dge_mode.hwdge)
         keys = nl.ndarray((P, NB, KD), dtype=nl.bfloat16, buffer=nl.sbuf)
         nisa.tensor_copy(dst=keys[0:P, 0:NB, 0:KD], src=kraw[0:P, 0:NB, 0:KD])
         # row r's own scores and MLA row onto partition 0
@@ -257,7 +263,7 @@ def _output(att, gs, w_uvT, o_w, T: int):
 
 @nki.jit
 def attn_swa(streams, fn_hi, fn_lo, hc_base, hc_scale, ln_w, q_a, qa_ln, q_b, kv_a, kv_ln, w_uk, w_uvT, gate_w, o_w,
-             sinks, cos, sin, pm, keys, first, pos, eps=1e-5, hc_eps=1e-6, hc_mag=2.0, scale=1.0, window=512):
+             sinks, cos, sin, pm, keys, vals, first, pos, eps=1e-5, hc_eps=1e-6, hc_mag=2.0, scale=1.0, window=512):
     T, HC, H = streams.shape
     QL = q_a.shape[1]
     NB = keys.shape[1] // P
@@ -298,7 +304,7 @@ def attn_swa(streams, fn_hi, fn_lo, hc_base, hc_scale, ln_w, q_a, qa_ln, q_b, kv
     # allowed 1 -> 0, masked 0 -> NEG
     nisa.tensor_scalar(dst=bias_all[0:P, 0:T * NB], data=bias_all[0:P, 0:T * NB], op0=nl.subtract, operand0=1.0,
                        op1=nl.multiply, operand1=-NEG)
-    att = _attend(qcat, own, s_own, sinks, keys, bias_all, T, NB, scale, "attn_swa_attended")
+    att = _attend(qcat, own, s_own, sinks, keys, vals, bias_all, T, NB, scale, "attn_swa_attended")
     part = _output(att, gs, w_uvT, o_w, T)
     out = nl.ndarray((T, H), dtype=streams.dtype, buffer=nl.shared_hbm, name="attn_swa_out")
     nisa.dma_copy(dst=out.ap(pattern=[[H, T], [1, HH]], offset=h0), src=part[0:T, 0:HH])

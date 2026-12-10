@@ -113,11 +113,14 @@ def reference(w, sinks=None):
 
 
 def window_keys(w):
-    """[T, NB x 128, 576] each row's window pages of the pool before the rows' own writes (the graph's gather)."""
+    """([T, NB x 128, 288], the same): the K and V halves of each row's window pages of the pool before the rows' own
+    writes (the graph's gathers)."""
     import torch
 
     slots = (w["table"].long().unsqueeze(-1) * PAGE + torch.arange(PAGE)).flatten(1)
-    return w["cache"][slots].contiguous()
+    rows = w["cache"][slots]
+    half = rows.shape[-1] // 2
+    return rows[..., :half].contiguous(), rows[..., half:].contiguous()
 
 
 def kernel_args(w):
@@ -131,7 +134,7 @@ def kernel_args(w):
     return [w["streams"], hi, lo, w["base"].view(1, -1), w["scale"].view(1, -1), w["ln_w"].view(1, -1), w["q_a"],
             w["qa_ln"].view(1, -1), w["q_b"], w["kv_a"], w["kv_ln"].view(1, -1), w["w_uk"],
             w["w_uv"].transpose(1, 2).contiguous(), w["gate"], w["o"], w["sinks"].view(1, -1), cosf.contiguous(),
-            sinf.contiguous(), pm_matrix(), window_keys(w), w["first"].float().view(-1, 1),
+            sinf.contiguous(), pm_matrix(), *window_keys(w), w["first"].float().view(-1, 1),
             w["pos"].float().view(-1, 1)]
 
 

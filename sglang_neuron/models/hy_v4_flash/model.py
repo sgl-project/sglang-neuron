@@ -44,10 +44,9 @@ from sglang_neuron.utils.weight_loader import SafetensorsWeightLoader, set_weigh
 KERNEL_MOE_MIN_ROWS = 2
 # the decode kernels take at most this many rows (a tile of partitions)
 KERNEL_MAX_ROWS = 128
-# a sliding layer's attention kernel (kernels/attn_swa.attn_swa) runs up to this many rows: in the TP32 server's
-# 64-row decode it took about 20 ms a layer (the step 750 ms against 146 ms with the graph's attention), though one
-# core runs it in 1.14 ms; c=1 keeps it (TPOT 26 against 42 ms)
-KERNEL_ATTN_MAX_ROWS = 16
+# a sliding layer's attention kernel (kernels/attn_swa.attn_swa) runs up to this many rows: in the TP32 PD decode's
+# 64-row step 133 ms against 157 ms with the graph's attention (1.17 ms a layer on one core); c=1 TPOT 26 against 42
+KERNEL_ATTN_MAX_ROWS = 64
 # a prefill chunk's iHC mixes run in kernels/hc_prefill.py when its rows are whole tiles of this many: the graph's mix
 # (an fp32 matmul 8 columns wide, on the vector engine) was about 200 ms of a 2048-token chunk's 550 at TP32; two
 # layers of a chunk on one core: 148.0 ms against 390.9
