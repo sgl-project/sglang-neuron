@@ -74,7 +74,9 @@ import importlib.util, os, re
 path = os.path.join(importlib.util.find_spec('torch').submodule_search_locations[0], 'version.py')
 m = re.search(r'^cuda\b.*=\s*[\'\"](\d+)\.', open(path).read(), re.M)
 print(m.group(1) if m else '')") || die "cannot read the CUDA version of the container's torch"
-[ -n "$CUDA_MAJOR" ] || die "the container's torch is not a CUDA build, so NIXL's meta package loads no variant"
+# a torch without CUDA (the Neuron SDK 2.34 container's CPU build): the meta package then loads the first installed of
+# nixl_cu13 and nixl_cu12 (nixl/__init__.py _load_cuda_backend), so the wheel is the cu13 one, as before
+[ -n "$CUDA_MAJOR" ] || CUDA_MAJOR=13
 VARIANT=cu$CUDA_MAJOR
 
 shopt -s nullglob

@@ -9,6 +9,8 @@ resolves nothing. Run by docker/lock_requirements.sh inside the Dockerfile's bas
 - wheel-build-lock.txt: the tools the two wheels are built with (docker/wheel-build-requirements.txt), resolved in an
   empty venv, as the Dockerfile's sglang-wheel stage installs them.
 
+requirements-lock.txt also takes the image's own packages (docker/extra-requirements.txt: triton, Mooncake).
+
 A lock is regenerated, not edited: every package keeps the version its current lock names, so a rerun resolves only
 what changed (a requirement added, or SGLang's own exact pin moved with its commit). --upgrade-package <name> lets that
 package move to its newest release the other locked versions allow (name each dependency that must move with it too),
@@ -37,6 +39,8 @@ PIP = [sys.executable, "-m", "pip"]
 BASE_CHANGES = {
     "tokenizers": "SGLang pins its own tokenizers",
     "huggingface-hub": "the tokenizers SGLang pins needs a newer huggingface-hub than the container's",
+    "python-dateutil": "botocore (SGLang's boto3) requires python-dateutil<3; the Neuron SDK 2.34.0 container ships 4.0.0, "
+                       "which only its pandas uses (pandas takes >=2.8.2)",
 }
 
 
@@ -211,6 +215,7 @@ def main() -> None:
         runtime = subprocess.run(
             [sys.executable, str(args.repo / "tools/sglang_runtime_requirements.py"), str(sglang / "python")],
             check=True, capture_output=True, text=True).stdout.splitlines()
+        runtime += requirement_lines(docker / "extra-requirements.txt")
         runtime += requirement_lines(docker / "diffusion-requirements.txt")
         added = resolve(runtime, docker / "requirements-lock.txt", args.upgrade, upgrade_packages)
         problems = base_changes(added, base)

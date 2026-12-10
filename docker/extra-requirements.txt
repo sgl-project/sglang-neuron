@@ -1,0 +1,14 @@
+# Packages the image adds to SGLang's runtime set besides SGLang Diffusion's (docker/diffusion-requirements.txt).
+# docker/lock_requirements.sh locks them with the rest for the image.
+#
+# triton: SGLang imports it at start (sglang/srt/utils/common.py). The Neuron SDK 2.33 container's CUDA torch build
+# brought it; the SDK 2.34 container's torch is a CPU build, which does not. The version the 2.33 image ran.
+triton==3.8.0
+# Mooncake's transfer engine, for the PD KV transfer over EFA (--disaggregation-transfer-backend mooncake), the non-CUDA
+# build: 0.3.14, a release whose EFA transport registers Neuron device memory in large pages and selects the
+# device's local NICs (MC_EFA_NIC_SELECTION=local).
+mooncake-transfer-engine-non-cuda==0.3.14
+# python-dateutil: botocore, which the QA image's boto3 brings and which may not change the public set, requires
+# python-dateutil<3. The SDK 2.34 container ships 4.0.0, which only its pandas uses (pandas takes >=2.8.2): the version
+# the SDK 2.33 container shipped (docker/lock_requirements.py BASE_CHANGES).
+python-dateutil==2.9.0.post0
