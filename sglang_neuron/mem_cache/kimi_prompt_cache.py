@@ -141,6 +141,36 @@ class HostOp:
     host_slot: int
 
 
+@dataclasses.dataclass(frozen=True)
+class RemoteOp:
+    """One copy between the host tier and the remote tier. ``kind`` is ``"mla"`` (page slots) or ``"state"`` (state
+    slots). ``spill`` copies the host slot to the remote slot (a host entry that the host tier evicts); else (a
+    promote) the remote slot to the host slot, before the host-to-device restore of the same entry."""
+
+    spill: bool
+    kind: str
+    host_slot: int
+    remote_slot: int
+
+
+@dataclasses.dataclass(frozen=True)
+class _SlotEntry:
+    """A host (or remote) entry seen as the entry that a lower tier stores: its slots as the ``pages`` it copies."""
+
+    key: bytes
+    num_tokens: int
+    boundary: bytes
+    cids: Tuple[Optional[bytes], ...]
+    pages: Tuple[int, ...]
+    slot: Optional[int]
+    request_id: str = ""
+
+    @classmethod
+    def of(cls, entry: "HostEntry") -> "_SlotEntry":
+        return cls(entry.key, entry.num_tokens, entry.boundary, entry.cids, entry.slots,
+                   entry.state[0] if entry.state else None, entry.request_id)
+
+
 @dataclasses.dataclass
 class HostEntry:
     """An END entry that the host tier keeps: the host page slot of each page, and the host state slot of its KDA state
@@ -163,6 +193,9 @@ class HostTier:
       gets a free state slot and a spill op. The least recent host entries go first when the slots are short; an entry
       that does not fit in the whole tier is not stored.
     * A host entry whose tokens the device holds again (a restore) goes to the front of the host eviction order.
+    * With ``remote`` (a ``HostTier`` whose slots are remote DRAM slots): a host entry that the host tier evicts goes
+      down to the remote tier (``RemoteOp`` spills) instead of being dropped, and a remote entry comes back up
+      (``promote``) before its restore. The remote tier decides with the same host state, so every rank agrees.
 
     The counts are the same on every rank, so every PP stage keeps the same host entries: a page slot holds this rank's
     rows of one KV page, a state slot this rank's KDA state of one request.
@@ -177,8 +210,10 @@ class HostTier:
         (8, 2)
     """
 
-    def __init__(self, num_slots: int, num_state_slots: int = 0) -> None:
+    def __init__(self, num_slots: int, num_state_slots: int = 0, remote: Optional["HostTier"] = None) -> None:
         self.num_slots, self.num_state_slots = int(num_slots), int(num_state_slots)
+        self.remote = remote
+        self.num_demoted = self.num_promoted = 0
         self._free = list(range(self.num_slots))
         self._free_state = list(range(self.num_state_slots))
         self._entries: "OrderedDict[bytes, HostEntry]" = OrderedDict()
@@ -227,12 +262,39 @@ class HostTier:
         pages, states = self._need(entry)
         return pages <= len(self._free) and states <= len(self._free_state)
 
-    def _evict_one(self, keep: Optional[bytes]) -> bool:
+    def _evict_one(self, keep: Optional[bytes], ops: Optional[list] = None) -> bool:
         for key, old in self._entries.items():
             if key != keep and key not in self.pinned:
+                if self.remote is not None and ops is not None:
+                    self._demote(old, ops)
                 self._drop(old)
                 return True
         return False
+
+    def _demote(self, entry: "HostEntry", ops: list) -> None:
+        """Hand an evicted host entry down to the remote tier: its copies run before the host slots are reused."""
+        down: List[HostOp] = []
+        if self.remote.store(_SlotEntry.of(entry), down):
+            ops.extend(RemoteOp(True, op.kind, op.device, op.host_slot) for op in down)
+            self.num_demoted += 1
+
+    def promote(self, key: bytes, ops: list) -> Optional["HostEntry"]:
+        """Bring the remote entry of ``key`` back into the host tier (``RemoteOp`` reads, then host evictions' spills
+        in order in ``ops``). None when it is not in the remote tier or does not fit the host tier."""
+        found = self.remote.get(key) if self.remote is not None else None
+        if found is None:
+            return None
+        self.remote.pinned.add(key)
+        try:
+            up: List[HostOp] = []
+            if not self.store(_SlotEntry.of(found), up, ops):
+                return None
+        finally:
+            self.remote.pinned.discard(key)
+        ops.extend(RemoteOp(False, op.kind, op.host_slot, op.device) for op in up)
+        self.remote.restored(key)
+        self.num_promoted += 1
+        return self.get(key)
 
     def _drop(self, entry: HostEntry) -> None:
         del self._entries[entry.key]
@@ -254,14 +316,16 @@ class HostTier:
         self._free_state.extend(entry.state)
         self.num_evicted += 1
 
-    def store(self, entry: Entry, ops: List[HostOp]) -> bool:
-        """Keep a dropped device END entry; append its spill ops to ``ops``. False when it does not fit."""
+    def store(self, entry: Entry, ops: List[HostOp], evict_ops: Optional[list] = None) -> bool:
+        """Keep a dropped device END entry; append its spill ops to ``ops``. False when it does not fit. The remote
+        spills of the host entries it evicts go to ``evict_ops`` (default ``ops``), ahead of its own spills."""
+        evict_ops = ops if evict_ops is None else evict_ops
         if entry.key in self._entries:
             self._entries.move_to_end(entry.key)
             return True
         if not entry.cids or len(entry.cids) != len(entry.pages):
             return False
-        while not self._fits(entry) and self._evict_one(None):
+        while not self._fits(entry) and self._evict_one(None, evict_ops):
             pass
         if not self._fits(entry):
             self.num_skipped += 1
@@ -347,6 +411,8 @@ class KimiPromptCache:
         self.host = host
         self._host_ops: List[HostOp] = []
         self._device_cids: Dict[bytes, int] = {}
+        # {request id: the tokens of its longest chunk-end entry}, until that entry is dropped (_newest_chunk_end)
+        self._longest_chunk_end: Dict[str, int] = {}
         self.num_host_hits = self.num_host_hit_tokens = 0
         self.num_hits = self.num_misses = self.num_hit_tokens = self.num_evictions = 0
         self.num_previous_kept = self.num_previous_hits = 0
@@ -564,7 +630,8 @@ class KimiPromptCache:
         """The longest host entry that is a prefix of ``tokens``, leaves one token or more to compute (at most
         ``max_tokens`` tokens, when set), and is longer than ``longer_than`` (the device hit), or None. A host entry
         that the device holds is skipped."""
-        if self.host is None or salt is None or not self.host.num_entries:
+        remote = self.host.remote if self.host is not None else None
+        if self.host is None or salt is None or not (self.host.num_entries or (remote and remote.num_entries)):
             return None
         max_tokens = len(tokens) - 1 if max_tokens is None else min(int(max_tokens), len(tokens) - 1)
         if max_tokens <= longer_than:
@@ -572,15 +639,32 @@ class KimiPromptCache:
         unit = self.hash_unit
         digests = self._chain(request_id, tokens, salt, max_tokens)
         for full in range(max_tokens // unit, longer_than // unit - 1, -1):
-            lengths = self.host.lengths(digests[full - 1] if full else salt)
+            boundary = digests[full - 1] if full else salt
+            lengths = set(self.host.lengths(boundary)) | (set(remote.lengths(boundary)) if remote else set())
             for length in sorted(lengths, reverse=True):
                 if not longer_than < length <= max_tokens:
                     continue
                 key = self.key(request_id, tokens, salt, length)
-                found = self.host.get(key)
+                found = self.host.get(key) or (remote.get(key) if remote else None)
                 if found is not None and key not in self._entries and (accept is None or accept(length)):
                     return found
         return None
+
+    def promote_remote(self, key: bytes) -> Tuple[Optional[HostEntry], List[object]]:
+        """Bring the remote entry of ``key`` into the host tier now, before a hit commits it: the host entry (None
+        when it is not remote or does not fit) and the copies to run first (host evictions' remote spills, then its
+        remote reads). The caller checks the reads on every rank and calls ``rollback_promote`` when any failed."""
+        ops: List[object] = []
+        entry = self.host.promote(key, ops) if self.host is not None and self.host.get(key) is None else None
+        return entry, ops
+
+    def rollback_promote(self, key: bytes) -> None:
+        """Forget a promote whose reads failed on some rank: the host entry (its slots hold no good copy) and the
+        remote entry (so no rank tries it again). Every rank calls it for the same key, so they stay the same."""
+        for tier in (self.host, self.host.remote if self.host is not None else None):
+            found = tier.get(key) if tier is not None else None
+            if found is not None:
+                tier._drop(found)
 
     def restore_pages(self, host_entry: HostEntry) -> int:
         """The new device pages that a restore of ``host_entry`` needs (its pages that no device entry holds). An
@@ -604,6 +688,13 @@ class KimiPromptCache:
         if len(new_pages) != self.restore_pages(host_entry):
             raise ValueError(f"{_LOG} A restore of {host_entry.num_tokens} tokens needs "
                              f"{self.restore_pages(host_entry)} new pages, not {len(new_pages)}.")
+        if self.host.get(host_entry.key) is None:
+            # a remote entry: bring it into the host tier first (its reads, in order, ahead of the restore's copies)
+            promoted = self.host.promote(host_entry.key, self._host_ops)
+            if promoted is None:
+                raise ValueError(f"{_LOG} The remote entry of {host_entry.num_tokens} tokens does not fit the host "
+                                 "tier. Look it up again.")
+            host_entry = promoted
         if host_entry.state and slot is None:
             raise ValueError(f"{_LOG} The host entry of {host_entry.num_tokens} tokens holds a KDA state. Give the "
                              "restore a free state slot.")
@@ -637,7 +728,8 @@ class KimiPromptCache:
 
     def take_host_ops(self) -> List[HostOp]:
         """The host copies since the last call, in order: run them before the next forward (a spill reads a page that
-        an allocation of this step can take; a restore fills the pages that the forward reads)."""
+        an allocation of this step can take; a restore fills the pages that the forward reads). With a remote tier the
+        list mixes ``RemoteOp`` and ``HostOp``: run them in this order."""
         ops, self._host_ops = self._host_ops, []
         return ops
 
@@ -688,6 +780,8 @@ class KimiPromptCache:
                                    "slot of each request (StateSlots.transfer), or keep the entry without state.")
             entry.slot_owner = owner
         entry.kind = kind
+        if kind == "chunk_end":
+            self._longest_chunk_end[request_id] = max(self._longest_chunk_end.get(request_id, 0), entry.num_tokens)
         if self.host is not None:
             entry.cids = self._page_cids(request_id, tokens, salt, entry.num_tokens)
         self._hold(entry)
@@ -756,7 +850,7 @@ class KimiPromptCache:
 
     def _drop(self, entry: Entry, spill: bool = True) -> List[int]:
         host_note = ""
-        if spill and self.host is not None and entry.kind == "end":
+        if spill and self.host is not None and (entry.kind == "end" or self._newest_chunk_end(entry)):
             host_note = self._host_note(self.host.store(entry, self._host_ops))
         del self._entries[entry.key]
         lengths = self._lengths_by_boundary[entry.boundary]
@@ -787,6 +881,19 @@ class KimiPromptCache:
                     entry.num_tokens, entry.hits, len(freed), len(self._entries), host_note)
         return freed
 
+    def _newest_chunk_end(self, entry: Entry) -> bool:
+        """Whether ``entry`` is a chunk-end entry and the longest one its request kept: the one that goes to the host
+        tier (a sibling prompt hits only chunk-end entries; spilling every chunk end of a long prompt filled the host
+        state slots, about 18 entries a 70K-token prompt). Chunk-end entries go first in the eviction order, so the
+        newest is often evicted before the older ones: the longest length is remembered, not looked up."""
+        if entry.kind != "chunk_end":
+            return False
+        newest = entry.num_tokens >= self._longest_chunk_end.get(entry.request_id, 0)
+        if not any(other is not entry and other.kind == "chunk_end" and other.request_id == entry.request_id
+                   for other in self._entries.values()):
+            self._longest_chunk_end.pop(entry.request_id, None)  # its last chunk-end entry goes
+        return newest
+
     def _host_note(self, stored: bool) -> str:
         """The sentence of an eviction log line about the host tier: it keeps the entry, or it cannot."""
         host = self.host
@@ -795,7 +902,9 @@ class KimiPromptCache:
         if stored:
             return (f" The host tier keeps it: {used} of {host.num_slots} host page slots and {states} of "
                     f"{host.num_state_slots} host state slots used, {host.num_entries} host entries, "
-                    f"{host.num_evicted} host evictions.")
+                    f"{host.num_evicted} host evictions"
+                    + (f", {host.num_demoted} to the remote tier ({host.remote.num_entries} remote entries, "
+                       f"{host.num_promoted} promoted back)." if host.remote is not None else "."))
         return (f" The host tier cannot keep it ({used} of {host.num_slots} host page slots and {states} of "
                 f"{host.num_state_slots} host state slots used, {host.num_skipped} skipped entries). Give the host "
                 f"tier more slots ({_HOST_SLOTS_KNOB}, {_HOST_STATE_SLOTS_KNOB}).")
