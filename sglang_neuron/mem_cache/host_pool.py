@@ -41,6 +41,15 @@ logger = logging.getLogger(__name__)
 
 _STATS = os.environ.get("SGLANG_NEURON_HICACHE_STATS", "0") == "1"
 _VERIFY = os.environ.get("SGLANG_NEURON_HICACHE_VERIFY", "0") == "1"
+# One nrt_tensor_{read,write}_batch call's bounds. The driver pins each op's host pages and issues their DMA
+# descriptors onto one 4096-descriptor H2T ring (aws-neuronx DMA_H2T_DESC_COUNT) in rounds of up to 256 transfers
+# of 64 pages, failing the call when the ring has no room ("not enough room in TX queue", NDL batch copy -5 or -12)
+# instead of waiting. A pinned 4 KiB-page host buffer costs one descriptor a host page (plus one an op), so a call is
+# bounded in bytes as well as in ops: MiMo-V2's 84 regions of 1024-token pages put tens of MiB in one call, which
+# failed 6 minutes into an AgentX run; Hy3's 242 regions failed at 16384 ops. 4 MiB and 512 ops are at most 1536
+# descriptors, so the store and load threads of a rank fit in the ring together.
+MAX_BATCH_OPS = int(os.environ.get("SGLANG_NEURON_HICACHE_BATCH_OPS", "512"))
+MAX_BATCH_BYTES = int(float(os.environ.get("SGLANG_NEURON_HICACHE_BATCH_MB", "4")) * (1 << 20))
 
 
 # ---- runtime library --------------------------------------------------------------------------------------------
@@ -101,7 +110,7 @@ def _nrt_handle(tensor) -> int:
 def nrt_batch_copy(handles: list, op_cols: tuple, runs: list, to_host: bool) -> int:
     """One ``nrt_tensor_read_batch`` (``to_host``) or ``nrt_tensor_write_batch`` over ``runs`` (device page, host page,
     count) of every tensor ``handles`` names (op_cols: batch_ops' per-tensor columns); returns the number of ops."""
-    run_nrt_batch(handles, batch_ops(runs, *op_cols), to_host)  # the ops array lives until the call returns
+    run_nrt_batches(handles, batch_ops(split_runs(runs, op_cols[2]), *op_cols), to_host)
     return len(handles) * len(runs)
 
 
@@ -218,6 +227,66 @@ def run_nrt_batch(handles: list, ops: np.ndarray, to_host: bool) -> None:
         raise RuntimeError(f"nrt_tensor_{'read' if to_host else 'write'}_batch: NRT status {rc}")
 
 
+def split_runs(runs: list, page_bytes, max_bytes: int = None) -> list:
+    """``runs`` (device page, host page, count) with none longer than one batch call's bytes in its largest tensor."""
+    limit = MAX_BATCH_BYTES if max_bytes is None else max_bytes
+    pages = max(1, limit // max(1, int(np.max(page_bytes))))
+    out = []
+    for d, h, n in runs:
+        for k in range(0, n, pages):
+            out.append((d + k, h + k, min(pages, n - k)))
+    return out
+
+
+def batch_calls(ops: np.ndarray, max_ops: int = None, max_bytes: int = None) -> list:
+    """The batch calls of the [tensors, runs] records ``ops``: lists of (row, first op, op count) in the records' order,
+    each call at most ``max_ops`` ops (MAX_BATCH_OPS) and ``max_bytes`` bytes (MAX_BATCH_BYTES), but for an op larger
+    than ``max_bytes`` on its own (split_runs leaves none)."""
+    max_ops = MAX_BATCH_OPS if max_ops is None else max_ops
+    max_bytes = MAX_BATCH_BYTES if max_bytes is None else max_bytes
+    calls, cur, n_ops, n_bytes = [], [], 0, 0
+    for r in range(ops.shape[0]):
+        cum = np.concatenate(([0], np.cumsum(ops["size"][r].astype(np.int64))))
+        n, a = len(cum) - 1, 0
+        while a < n:
+            # the furthest b with ops [a, b) inside what the call has left
+            b = int(np.searchsorted(cum, cum[a] + (max_bytes - n_bytes), side="right")) - 1
+            b = min(b, a + (max_ops - n_ops), n)
+            if b <= a:
+                if cur:
+                    calls.append(cur)
+                    cur, n_ops, n_bytes = [], 0, 0
+                    continue
+                b = a + 1  # one op past max_bytes goes alone
+            cur.append((r, a, b - a))
+            n_ops += b - a
+            n_bytes += int(cum[b] - cum[a])
+            a = b
+    if cur:
+        calls.append(cur)
+    return calls
+
+
+def run_nrt_batches(handles: list, ops: np.ndarray, to_host: bool) -> int:
+    """``ops`` (batch_ops' [tensors, runs] records against ``handles``) in as many runtime batch calls as batch_calls
+    bounds them to; returns the number of calls."""
+    lib, _ = _libnrt()
+    f = lib.nrt_tensor_read_batch if to_host else lib.nrt_tensor_write_batch
+    ops = np.ascontiguousarray(ops)  # alive until the last call returns
+    row, stride, item = ops.ctypes.data, ops.strides[0], ops.itemsize
+    calls = batch_calls(ops)
+    for call in calls:
+        batches = (_Batch * len(call))()
+        for i, (r, first, count) in enumerate(call):
+            batches[i].tensor = handles[r]
+            batches[i].ops = ctypes.cast(row + r * stride + first * item, _BATCH_OP_PTR)
+            batches[i].num_ops = count
+        rc = f(batches, len(call))
+        if rc != 0:
+            raise RuntimeError(f"nrt_tensor_{'read' if to_host else 'write'}_batch: NRT status {rc}")
+    return len(calls)
+
+
 def run_host_batch(bases: list, ops: np.ndarray, to_host: bool) -> None:
     """``run_nrt_batch`` for tensors in host memory (CPU mode, tests): row r's offsets are into the storage at address
     ``bases[r]``; each op is one memmove. It runs the same op records the runtime call would get, so the host path
@@ -293,7 +362,7 @@ class TransferEngine:
         return self.tnx.default_stream(self.index).record_event() if self.tnx is not None else None
 
     def _execute(self, to_host: bool, ops: np.ndarray) -> None:
-        run_nrt_batch(self.handles, ops, to_host)
+        run_nrt_batches(self.handles, ops, to_host)
 
     # -- submission (scheduler thread) --
     def submit(self, to_host: bool, device_pages: List[int], host_pages: List[int]) -> int:
@@ -350,8 +419,7 @@ class TransferEngine:
         if self.handles is None:  # CPU mode: host tensors stand in for the device
             job.ops = torch_page_copy(self.devt, self.host, job.runs, job.to_host)
             return
-        ops = batch_ops(job.runs, *self._op_cols)  # kept alive by this frame until the call returns
-        self._execute(job.to_host, ops)
+        self._execute(job.to_host, batch_ops(split_runs(job.runs, self._op_cols[2]), *self._op_cols))
         job.ops = len(self.devt) * len(job.runs)
 
     # -- completion (any thread) --
@@ -726,14 +794,16 @@ class NeuronPagedHostPool(HostKVCache):
 
 class NeuronHostKVPool(NeuronPagedHostPool):
     """The host copy of a Neuron MHA pool (NeuronMHATokenToKVPoolKind), for HiCache L2: every layer's K, then every
-    layer's V."""
+    layer's V, then the page side buffers a model keeps next to those K caches (memory_pool.PAGE_SIDE_BUFFERS: Hy3's
+    sparse page summaries), so a page loaded back carries its own side rows rather than whatever its device slot held
+    last."""
 
     remote_dram_tier = True
 
     def __init__(self, buffer_info, host_to_device_ratio, host_size, page_size, layout, pin_memory=True,
                  device="cpu", allocator_type="default", *, device_capacity_tokens, start_layer, end_layer,
                  draft_buffer_infos=(), write_back_staging=None, pool_label: str = "kv", head_group_num: int = 1,
-                 unit_tokens=None):
+                 unit_tokens=None, dcp_size=None, dcp_rank=None):
         if draft_buffer_infos or write_back_staging is not None:
             raise ValueError("Neuron HiCache keeps no draft KV and no write-back staging")
         self.check_allocator(allocator_type, pool_label)
@@ -748,11 +818,43 @@ class NeuronHostKVPool(NeuronPagedHostPool):
             unit = int(unit_tokens)
         else:
             unit = k[0][0].numel() // max(1, int(self.head_num) * int(self.head_dim)) if len(k) else page_size
-        super().__init__(k + v, dtype=buffer_info.dtype, page_size=page_size, layer_num=len(k),
+        # DCP (Hy3's prefill under --dcp-size): an allocator page is a virtual page of one block on every DCP rank,
+        # this rank's block of page i in row i (memory_pool.py), as on the MLA pool: the unit is the virtual page,
+        # whose row holds unit / dcp of this rank's tokens (hybrid_host_pool.NeuronHostMLAPool)
+        # the assembler passes them under DCP (hybrid_host_pool._mha_dcp_builder); else this rank's, if any
+        dcp, dcp_rank = (int(dcp_size), int(dcp_rank or 0)) if dcp_size else _dcp_of_pool(buffer_info)
+        if dcp > 1:
+            unit *= dcp
+            if page_size % unit:
+                raise ValueError(f"HiCache over a DCP{dcp} MHA pool: the host page of {page_size} tokens is not whole "
+                                 f"virtual pages of {unit} tokens (a {unit // dcp}-token block on each DCP rank)")
+        super().__init__(k + v + _side_buffers(k), dtype=buffer_info.dtype, page_size=page_size, layer_num=len(k),
                          device_capacity_tokens=device_capacity_tokens, start_layer=start_layer, end_layer=end_layer,
                          host_to_device_ratio=host_to_device_ratio, host_size=host_size, layout=layout,
-                         allocator_type=allocator_type, pool_label=pool_label,
+                         allocator_type=allocator_type, pool_label=pool_label, dcp_size=dcp, dcp_rank=dcp_rank,
                          unit=unit if unit and page_size % unit == 0 and unit < page_size else None)
+
+
+def _dcp_of_pool(buffer_info) -> tuple:
+    """(DCP size, DCP rank) of a DCP-sharded MHA pool's host copy, (1, 0) otherwise (and under token CP, whose rows
+    NeuronCpHostKVPool handles)."""
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    if not getattr(parallel, "dcp_enabled", False) or 0 < _row_tokens(buffer_info) < buffer_info.page_size:
+        return 1, 0
+    return int(parallel.attn_dcp_size), int(parallel.attn_dcp_rank)
+
+
+def _side_buffers(k_buffers: list) -> list:
+    """The page side buffers (memory_pool.PAGE_SIDE_BUFFERS) of the K caches ``k_buffers``, in their providers' order:
+    each a page-first tensor of the pool's page count, which the host pool keeps as one more region."""
+    import types
+
+    from sglang_neuron.mem_cache import memory_pool
+
+    return [side for provider in memory_pool.PAGE_SIDE_BUFFERS for _, side in provider(types.SimpleNamespace(
+        k_buffer=k_buffers))]
 
 
 def _row_tokens(buffer_info) -> int:
