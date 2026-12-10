@@ -917,7 +917,7 @@ def prefill_mtp_project(ids, at, token, prev, emb_w, enorm_w, hnorm_w, eh_wT, ra
 
 
 @nki.jit
-def prefill_pack(k_cache, v_cache, table, cached, n_cols=1, window=0):
+def prefill_pack(k_cache, v_cache, table, cached, n_cols=1, window=0, tokens=0):
     """The pages a prefill chunk's segmented attention reads from token-major FP8 caches, in the layout it takes FP8 K
     in, in one kernel (attention.pack_prior for one row):
 
@@ -931,7 +931,12 @@ def prefill_pack(k_cache, v_cache, table, cached, n_cols=1, window=0):
 
     k_cache / v_cache [blocks, 1, page, d] FP8; table [1, width] int32; cached [1, 1] int32 the chunk's prior length
     (page a power of two). Returns (K [n_cols, 1, page / 2, d, 2], V [n_cols, 1, page, d], table' [1, width] int32). The
-    pages sit on the partitions, 128 a group, each program of LNC2 gathering one half of each group."""
+    pages sit on the partitions, 128 a group, each program of LNC2 gathering one half of each group.
+
+    ``tokens`` (a full layer's chunk length, 0 for all): gather only the whole groups up to the chunk's last page,
+    ceil((cached + tokens + page) / (128 page)) of them, in a loop the cached length bounds at run time (the columns
+    after hold nothing: the segmented attention reads no column at or past (cached + tokens) / page), and the ragged
+    last group always. Without it a full layer copies the whole table's pages, its cache's 1M tokens at any prefix."""
     blocks, kv_heads, page, d = k_cache.shape
     width = table.shape[1]
     half = page // 2
@@ -954,7 +959,52 @@ def prefill_pack(k_cache, v_cache, table, cached, n_cols=1, window=0):
         nisa.tensor_copy(dst=fc[0:P, 0:1], src=fc_i[0:P, 0:1])
     else:
         nisa.memset(dst=fc[0:P, 0:1], value=0.0)
-    for g0 in range(0, n_cols, P):
+    g_start = 0
+    if tokens and not window and n_cols >= P:
+        g_start = (n_cols // P) * P
+        shift = (P * page).bit_length() - 1
+        need = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=need[0:1, 0:1], src=cached.reshape((1, 1)))
+        nisa.tensor_scalar(dst=need[0:1, 0:1], data=need[0:1, 0:1], op0=nl.add, operand0=tokens + page + P * page - 1)
+        nisa.tensor_scalar(dst=need[0:1, 0:1], data=need[0:1, 0:1], op0=nl.right_shift, operand0=shift)
+        nisa.tensor_scalar(dst=need[0:1, 0:1], data=need[0:1, 0:1], op0=nl.minimum, operand0=n_cols // P)
+        need_reg = nisa.register_alloc()
+        nisa.register_load(need_reg, need)
+        lo = 0 if (n_prg == 1 or pid == 0) else P // 2
+        hi = P if (n_prg == 1 or pid == 1) else P // 2
+        m = hi - lo
+        base = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.iota(base[0:m, 0:1], pattern=[[0, 1]], offset=lo, channel_multiplier=1)
+        k_flat = k_out.reshape((n_cols, page * d))
+        v_flat = v_out.reshape((n_cols, page * d))
+
+        def _group(_):
+            col_i = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=col_i[0:m, 0:1], src=base[0:m, 0:1])
+            pg_i = nl.ndarray((P, 1), dtype=table.dtype, buffer=nl.sbuf)
+            nisa.dma_copy(dst=pg_i[0:m, 0:1], src=table.reshape((width, 1)).ap(
+                pattern=[[1, m], [1, 1]], offset=0, vector_offset=col_i[0:m, 0:1], indirect_dim=0))
+            nisa.tensor_scalar(dst=pg_i[0:m, 0:1], data=pg_i[0:m, 0:1], op0=nl.maximum, operand0=0)
+            vt = nl.ndarray((P, page, d), dtype=v_cache.dtype, buffer=nl.sbuf)
+            nisa.dma_copy(dst=vt[0:m, 0:page, 0:d], src=v_rows.ap(pattern=[[page * d, m], [d, page], [1, d]], offset=0,
+                                                                  vector_offset=pg_i[0:m, 0:1], indirect_dim=0))
+            kp = nl.ndarray((P, half, d, 2), dtype=k_cache.dtype, buffer=nl.sbuf)
+            for e in range(2):
+                ke = nl.ndarray((P, half, d), dtype=k_cache.dtype, buffer=nl.sbuf)
+                nisa.dma_copy(dst=ke[0:m, 0:half, 0:d], src=k_rows.ap(
+                    pattern=[[page * d, m], [2 * d, half], [1, d]], offset=e * d, vector_offset=pg_i[0:m, 0:1],
+                    indirect_dim=0))
+                nisa.tensor_copy(dst=kp[0:m, 0:half, 0:d, e], src=ke[0:m, 0:half, 0:d])
+            nisa.dma_copy(dst=v_flat.ap(pattern=[[page * d, m], [1, page * d]], offset=0,
+                                        vector_offset=col_i[0:m, 0:1], indirect_dim=0),
+                          src=vt[0:m, 0:page, 0:d])
+            nisa.dma_copy(dst=k_flat.ap(pattern=[[page * d, m], [1, page * d]], offset=0,
+                                        vector_offset=col_i[0:m, 0:1], indirect_dim=0),
+                          src=kp[0:m, 0:half, 0:d, 0:2])
+            nisa.tensor_scalar(dst=base[0:m, 0:1], data=base[0:m, 0:1], op0=nl.add, operand0=float(P))
+
+        nl.fori_loop(0, need_reg, _group)
+    for g0 in range(g_start, n_cols, P):
         gn = min(P, n_cols - g0)
         # this program's pages of the group: the first or second half (both the whole of a group of one)
         lo = 0 if (n_prg == 1 or gn < 2 or pid == 0) else gn // 2
