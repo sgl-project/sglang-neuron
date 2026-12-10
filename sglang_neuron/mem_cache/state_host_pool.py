@@ -117,7 +117,7 @@ def copy_slots_now(regions: SlotRegions, host_tensors: Sequence[torch.Tensor], d
     for t in regions.tensors:
         if id(t) not in found:
             found[id(t)] = host_pool._nrt_handle(t)
-    host_pool.run_nrt_batch([found[id(t)] for t in regions.tensors], ops, to_host)
+    host_pool.run_nrt_batches([found[id(t)] for t in regions.tensors], ops, to_host)
 
 
 def host_tensors_like(regions: SlotRegions, slots: int, *, pin: bool) -> List[torch.Tensor]:
