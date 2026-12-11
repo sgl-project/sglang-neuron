@@ -18,7 +18,8 @@ at a time over a sink + rolling K/V history (Editing: 1 latent frame per chunk; 
 through the refiner, a single-step 2x latent upscaler, and the LightVAE decoder. T5Gemma-9B encodes the prompt, the
 Wan2.2 VAE encoder the source video and the references; Avatar adds wav2vec2 and the DAC audio VAE.
 
-On Neuron every rank is a TP rank (`--num-gpus N --tp-size N`, N in 1, 2, 4, 8):
+On Neuron the ranks form TP groups of `--tp-size T` (T in 1, 2, 4, 8), and `--num-gpus N` with `--ulysses-degree
+N / T` runs SGLang's Ulysses sequence parallelism across them (`32 / T` heads must divide by the Ulysses degree):
 
 - **Backbone and refiner** load in BF16: the checkpoint's INT8 projections are dequantized on the host at load (SGLang's
   INT8 GEMM is a CUDA kernel; `--component-precisions` bf16 does the same on GPU). The gated MLPs are split over TP as in
@@ -31,7 +32,8 @@ On Neuron every rank is a TP rank (`--num-gpus N --tp-size N`, N in 1, 2, 4, 8):
 - **The refiner's per-frame noise** is drawn on the host from the same seeded generator, and the Avatar audio encoders run
   on the host.
 
-Sequence parallelism is not supported: the refiner's Ulysses exchange requires NCCL.
+- **Sequence parallelism** is SGLang's own (`all_to_all_single` over the Ulysses group); the plugin only drops the
+  refiner's NCCL-only check. TP2 x Ulysses2 on the host matches the one-rank run at 27.4 dB, the BF16 floor below.
 
 ## Setup
 
