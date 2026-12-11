@@ -15,7 +15,6 @@ and a world spread over several hosts keep upstream's path.
 from __future__ import annotations
 
 import itertools
-import json
 import os
 import socket
 
