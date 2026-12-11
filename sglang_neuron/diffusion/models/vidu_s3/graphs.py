@@ -2,13 +2,15 @@
 """Fixed-shape Neuron graphs for the Vidu S3 refiner, in place of eager ops.
 
 Eager torch-neuronx runs one NEFF per op; a refiner call is thousands of them. ``install`` makes the refiner's 24 blocks
-and final layer (``forward_with_positions``) and its latent upscaler each one ``torch.compile`` graph, and each backbone
+and final layer (``forward_with_positions``) one ``torch.compile`` graph, and each backbone
 block's step (``forward_editing`` / ``forward_avatar``) and Avatar condition attention (``prepare_conditions``) one graph
 shared by the 24 blocks. Each compiles at the first call of its shapes (a chunk's shapes repeat once the window is full)
 and is cached as NEFFs.
 
-``bilinear_resize`` replaces the upscaler's ``F.interpolate(mode="bilinear", align_corners=False)``, which neuronx-cc
-fails to compile at the refiner's odd latent sizes, with the same interpolation as two matmuls.
+The refiner's latent upscaler, a convolution network like the video VAE, stays eager: as a graph neuronx-cc runs it
+slower (25.7 vs 14.6 ms an Editing window), as it does the VAE (107 vs 57 ms for a one-frame encode). ``bilinear_resize``
+replaces its ``F.interpolate(mode="bilinear", align_corners=False)``, which neuronx-cc fails to compile at the refiner's
+odd latent sizes, with the same interpolation as two matmuls.
 """
 
 from __future__ import annotations
@@ -27,8 +29,6 @@ _installed = False
 
 TRANSFORMER_COMPILER_ARGS = ("--model-type=transformer", "--auto-cast=none", "-O1",
                              "--hbm-scratchpad-page-size=2048")
-UPSCALER_COMPILER_ARGS = ("--model-type=unet-inference", "--auto-cast=none", "-O1",
-                          "--hbm-scratchpad-page-size=2048")
 
 
 @functools.lru_cache(maxsize=None)
@@ -100,9 +100,6 @@ def install() -> None:
         return _compiled(self, "_neuron_forward_graph", forward_with_positions, TRANSFORMER_COMPILER_ARGS)(
             state, audio_ref, positions)
 
-    def graph_upscaler_forward(self, x):
-        return _compiled(self, "_neuron_forward_graph", upscaler_forward, UPSCALER_COMPILER_ARGS)(x)
-
     from sglang.multimodal_gen.runtime.models.dits.vidu_s3 import mini
 
     import torch._dynamo
@@ -114,5 +111,5 @@ def install() -> None:
     # Avatar: each chunk's caption / audio / reference attention per block, once per chunk.
     mini.DenseBlock.prepare_conditions = _shared_block_graph(mini.DenseBlock.prepare_conditions)
     refiner.ViduS3DenseRefiner.forward_with_positions = graph_forward_with_positions
-    refiner.LatentUpscaler.forward = graph_upscaler_forward
+    refiner.LatentUpscaler.forward = upscaler_forward
     _installed = True
