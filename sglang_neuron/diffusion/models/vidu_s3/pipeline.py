@@ -3,15 +3,17 @@
 
 SGLang's ``ViduS3Pipeline`` (#55987) runs text, audio, media and visual encoding, the backbone's
 chunked prefill / decode over its sink + rolling K/V, and the refiner with the LightVAE decode.
-This pipeline starts as that pipeline under the Neuron platform, with the stages replaced one by one
-by Neuron models; it needs an SGLang with #55987 (fba287ba or later), so its environment registers
-it alone (``SGLANG_NEURON_DIFFUSION_PIPELINES=vidu_s3``).
+This pipeline keeps those stages and their modules, made to run on Neuron (``patches``); it needs an
+SGLang with #55987 (fba287ba or later), so its environment registers it alone
+(``SGLANG_NEURON_DIFFUSION_PIPELINES=vidu_s3``).
 """
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 
+from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import ViduS3PipelineConfig
 from sglang.multimodal_gen.runtime.pipelines.vidu_s3 import ViduS3Pipeline
 
 from sglang_neuron.diffusion.models.vidu_s3 import VIDU_S3_HF_ID, patches
@@ -21,9 +23,33 @@ logger = logging.getLogger(__name__)
 patches.install()
 
 
+@dataclass
+class NeuronViduS3PipelineConfig(ViduS3PipelineConfig):
+    """SGLang's Vidu S3 config with the Neuron layout: the plugin places every component itself."""
+
+    def validate_server_args(self, server_args):
+        # SGLang's check limits Mini to 1, 2 or 4 GPUs; here the TP group shards the DiTs' MLPs, and
+        # the rest of the world is SGLang's sequence-parallel (Ulysses) group, as upstream.
+        num_gpus = server_args.num_gpus
+        tp = server_args.tp_size or 1
+        saved = server_args.num_gpus
+        server_args.num_gpus = 4 if num_gpus not in (1, 2, 4) else num_gpus
+        try:
+            super().validate_server_args(server_args)
+        finally:
+            server_args.num_gpus = saved
+        if num_gpus % tp:
+            raise ValueError(f"Vidu S3 on Neuron: --num-gpus {num_gpus} is not a multiple of --tp-size {tp}")
+
+    def extra_dit_components(self, server_args):
+        # Both DiTs stay on the device; SGLang's memory policy (sized for one GPU) does not apply.
+        return ()
+
+
 class NeuronViduS3Pipeline(ViduS3Pipeline):
     """``ViduS3Pipeline`` on Neuron."""
 
+    pipeline_config_cls = NeuronViduS3PipelineConfig
     hf_model_paths = (VIDU_S3_HF_ID,)
 
 
