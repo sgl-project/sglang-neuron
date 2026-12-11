@@ -152,6 +152,10 @@ def _install_bf16_tp_attention() -> None:
             tp = get_tp_group()
             if tp.world_size > 1:
                 tp_attention.shard(model, tp)
+            from sglang_neuron.diffusion.models.vidu_s3 import flash_attention, graphs
+
+            if graphs.installed():
+                flash_attention.use(model)
         return model
 
     cls.load_customized = neuron_load_customized

@@ -78,6 +78,11 @@ def _shared_block_graph(method):
     return call
 
 
+def installed() -> bool:
+    """Whether the DiTs run as these graphs (and so take the NKI flash attention, ``flash_attention``)."""
+    return _installed
+
+
 def install() -> None:
     global _installed
     if _installed:
