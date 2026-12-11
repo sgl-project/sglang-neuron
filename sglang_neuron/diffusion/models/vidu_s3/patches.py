@@ -13,6 +13,7 @@
 - the Mini DiTs loaded in BF16 with their attention sharded over the TP group (``tp_attention``);
 - the decoded video kept for SGLang to save, not streamed to the CUDA-only MP4 encoder (which fails off CUDA and
   makes every rank decode the video twice);
+- a request's Avatar audio features uploaded to the device once, not per chunk;
 - the Ulysses exchange as equal-split all_to_alls (``sequence_exchange``), which torch-neuronx lowers in a graph.
 
 ``install`` is idempotent and runs before the pipeline loads its components, in every worker: the Neuron
@@ -85,6 +86,7 @@ def install() -> None:
     _install_refiner_host_noise()
     _install_audio_encoders_on_host()
     _install_decode_without_cuda_encoder()
+    _install_audio_upload_once()
     from sglang_neuron.diffusion.models.vidu_s3 import sequence_exchange
 
     sequence_exchange.install()
@@ -184,6 +186,52 @@ def _install_decode_without_cuda_encoder() -> None:
                        __name__)
     cls.forward = source_guard.with_substitutions(
         forward, [(_VIDEO_PATH, "path = output_rank_video_path(batch, server_args, 1, device=windows[0].device)")])
+
+
+_MINI_MODULE = "sglang.multimodal_gen.runtime.models.dits.vidu_s3.mini"
+#: ViduS3DenseBackbone.prepare_audio at fba287ba.
+_PREPARE_AUDIO_MD5 = "c53442a43ee76d7f4008ed226f652197"
+
+
+def _install_audio_upload_once() -> None:
+    """Upload a request's Avatar audio features once, not each chunk's slice of them.
+
+    The audio encoders run on the host (``_install_audio_encoders_on_host``), and ``prepare_audio`` copies each chunk's
+    DAC and Wav2Vec slices to the device: two uploads a chunk, each of which drains the device queue (183 ms a chunk
+    at TP8 x Ulysses4, the bulk of the backbone's eager time). This uploads the whole ``[T, C]`` features once per
+    request, cast to the backbone dtype on the host as the slices were, and slices them on the device.
+    """
+    import torch
+
+    cls = importlib.import_module(_MINI_MODULE).ViduS3DenseBackbone
+    original = cls.prepare_audio
+    source_guard.check(original, _PREPARE_AUDIO_MD5, f"{_MINI_MODULE}.ViduS3DenseBackbone.prepare_audio", __name__)
+    mini = sys.modules[_MINI_MODULE]
+
+    def prepare_audio(self, request, chunk):
+        dac_ref, speech_ref = request.audio_ref, request.speech_cond
+        held = self.__dict__.get("_neuron_audio")
+        if held is None or held[0] is not dac_ref or held[1] is not speech_ref:
+            features = []
+            for value, channels in ((dac_ref, self.dac_channels), (speech_ref, self.speech_channels)):
+                if value is None or value.ndim != 3 or value.shape[:2] != (1, channels):
+                    raise ValueError(f"Mini requires aligned DAC and Wav2Vec features shaped [1,{channels},T]")
+                features.append(value[0].T.to(dtype=self.dtype))
+            dac, speech = features
+            if len(dac) != len(speech):
+                raise ValueError("DAC and Wav2Vec must be aligned to the same token grid")
+            both = torch.cat((dac, speech), dim=-1).contiguous().to(self.device)
+            held = self.__dict__["_neuron_audio"] = (dac_ref, speech_ref, both)
+        both = held[2]
+        count = mini.HEAD_AUDIO if chunk == 0 else mini.BODY_AUDIO
+        if len(both) != count:
+            start = 0 if chunk == 0 else mini.HEAD_AUDIO + (chunk - 1) * mini.BODY_AUDIO
+            if (len(both) - mini.HEAD_AUDIO) % mini.BODY_AUDIO or len(both) < start + count:
+                raise ValueError(f"Chunk {chunk} needs {count} audio tokens or an aligned 8+25N timeline")
+            both = both[start : start + count]
+        return both[:, : self.dac_channels], both
+
+    cls.prepare_audio = prepare_audio
 
 
 def _install_text_encoder_tp_fold() -> None:
