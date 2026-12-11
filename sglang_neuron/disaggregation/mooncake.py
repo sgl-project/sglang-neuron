@@ -24,7 +24,11 @@ prefill reads it (``register_info_from_zmq``), refuses a decode it cannot send w
 the room fails with the reason, as upstream's state-layout rejection does), and sends each request page whole to the
 DCP rank that keeps it (``send_kvcache_dcp``, dcp_page_transfer.build_dcp_page_transfer_plan). The window state of a
 hybrid SWA pool goes as upstream's SWA state component, in the window pool's blocks (sglang_patches.dcp_window_pool).
-dcp_page_transfer's decode- and prefill-side hooks on SGLang's common classes run under both backends."""
+dcp_page_transfer's decode- and prefill-side hooks on SGLang's common classes run under both backends.
+
+Each buffer region is registered alone and retried (``register_buffers``): with every rank registering on every EFA
+device at once, fi_mr_reg intermittently fails a small host buffer with ENOMEM, and upstream's batch registration only
+logs that at debug level, leaving the rank to fail every transfer that touches it."""
 
 from __future__ import annotations
 
@@ -64,6 +68,8 @@ _TARGETS_MD5 = {
     (_CONN, _SEND_SLICE): "91f19f7de0490210cf66bad09a2d0102",
     # where the transfer worker picks the slice path and fails the room on a nonzero return
     (_CONN, "MooncakeKVManager.transfer_worker"): "0b7a713e13d1037299f1ba9443cd506f",
+    # replaced by register_buffers: the regions it registers (_registerable_regions) in one batch_register
+    (_CONN, "MooncakeKVManager.register_buffer_to_engine"): "d2ddd3884248852b1620eb287f703718",
 }
 # the DCP page transfer's targets: the decode's registration message (21 frames, read by index, so a trailing frame
 # is past what KVArgsRegisterInfo.from_zmq reads), its parse, the prefill's peer registration (returns the rejection
@@ -310,12 +316,47 @@ def send_kvcache_dcp(original_fn, self, mooncake_session_id, prefill_kv_indices,
                              dst_attn_tp_size=dst_attn_tp_size)
 
 
+# EFA's fi_mr_reg intermittently fails a small host buffer (a 2 KiB MetadataBuffers tensor) with ENOMEM while every rank
+# registers on every NIC at once; SGLang's batch_register logs that at debug level and serves on, and that rank then
+# fails every state transfer ("Decode transfer failed"). Register region by region, retry a failed one, and refuse to
+# serve with a region unregistered.
+_REGISTER_ATTEMPTS = 6
+
+
+def register_buffers(original_fn, self, *args, **kwargs):
+    """AROUND MooncakeKVManager.register_buffer_to_engine, replacing it: each region registered alone, retried on
+    failure; a region that stays unregistered is an error, not a rank that fails its transfers."""
+    import random
+    import time
+
+    regions = self._registerable_regions()
+    retried = 0
+    for ptr, length in regions:
+        for attempt in range(_REGISTER_ATTEMPTS):
+            try:
+                self.engine.register(ptr, length)
+                break
+            except RuntimeError:
+                if attempt == _REGISTER_ATTEMPTS - 1:
+                    raise RuntimeError(f"Mooncake could not register {length} bytes at {ptr:#x} in "
+                                       f"{_REGISTER_ATTEMPTS} attempts (EFA fi_mr_reg; see the transfer engine log)")
+                retried += 1
+                try:
+                    self.engine.deregister(ptr)
+                except RuntimeError:
+                    pass
+                time.sleep(0.05 + random.random() * 0.2 * (attempt + 1))
+    if retried:
+        logger.warning("[neuron] Mooncake: %d of %d region registrations retried", retried, len(regions))
+
+
 def register_hooks(registry, around) -> None:
     from sglang_neuron.sglang_patches import source_guard
 
     source_guard.check_targets(_TARGETS_MD5, __name__)
     registry.register(f"{_CONN}.{_SEND_SLICE}", refuse_head_slice, around)
     registry.register(f"{_CONN}.MooncakeKVManager._registerable_regions", registerable_regions, around)
+    registry.register(f"{_CONN}.MooncakeKVManager.register_buffer_to_engine", register_buffers, around)
     registry.register("sglang.srt.disaggregation.common.conn.CommonKVManager.requires_dcp_relayout", refuse_other_dcp,
                       around)
     source_guard.check_targets(_DCP_TARGETS_MD5, __name__)
