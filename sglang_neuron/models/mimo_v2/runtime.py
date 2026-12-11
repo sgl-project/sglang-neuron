@@ -16,6 +16,8 @@ The runtime trims a sliding layer's table from the host's length; a row's span t
 ``SPEC`` positions behind the host's length to ``2 x SPEC`` past it, one page more than a one-token decode's window,
 which the trimmed table takes."""
 
+import os
+
 import torch
 
 from sglang_neuron.distributed.decode_context_parallel import decode_context
@@ -58,6 +60,15 @@ class MiMoV2Runtime(NeuronModelRuntime):
 
     def dcp_decode_context(self, context: int, size: int, block: int, tile: int) -> int:
         return aligned_context(context, size, block, tile)
+
+    def _run(self, kwargs: dict, n_real: int, phase=None, launch_only: bool = False):
+        out = super()._run(kwargs, n_real, phase=phase, launch_only=launch_only)
+        if phase == "prefill" and not launch_only and os.environ.get("SGLANG_NEURON_MIMO_ROUTE_STATS"):
+            from sglang_neuron.models.mimo_v2 import model
+
+            # measurement only: the prefill graph's route counts, read back after each call (model.dump_route_stats)
+            model.dump_route_stats()
+        return out
 
     @property
     def mtp_on(self) -> bool:

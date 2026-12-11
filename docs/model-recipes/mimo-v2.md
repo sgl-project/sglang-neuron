@@ -412,6 +412,55 @@ Without DCP the full pool ran short and SGLang retracted running requests, which
 16 the prefill is the bound: over the DCP point's hour its queue held 10 requests at the median (15 at P90) while the
 decode ran 2 (2.7 on average), so TTFT is mostly the prefill's queue.
 
+### AgentX 1M, conc 16, 1P1D over Mooncake with HiCache
+
+The same client, corpus and restarts, the pair over Mooncake (EFA) instead of NIXL, the DCP decode above
+(`--dcp-size 8 --max-total-tokens 1835008`), and on the prefill HiCache over the window pool
+([above](#hicache-over-the-window-pool)) and the prefill yield (`SGLANG_NEURON_PREFILL_YIELD=8192`). The Mooncake
+backend is sgl-project/sglang-neuron#1 and the prefill yield #7; these rows ran on main with both merged:
+
+```bash
+# prefill node (the decode as above, --disaggregation-transfer-backend mooncake)
+SGLANG_NEURON_HYBRID_SWA_HICACHE=1 SGLANG_NEURON_PREFILL_YIELD=8192 \
+SGLANG_NEURON_MIMO_EXPERT_PLACEMENT=placement.npy SGLANG_NEURON_MIMO_PD_MTP_KV=1 MTP=0 \
+  HOST=<prefill ip> PORT=30001 bash examples/mimo_v2/run_server.sh --kv-cache-dtype fp8_e4m3 \
+  --disaggregation-transfer-backend mooncake --disaggregation-mode prefill --disaggregation-bootstrap-port 8998 \
+  --enable-hierarchical-cache --hicache-size 20
+```
+
+| Prefill | requests | ITL P50 / P90 | TTFT P50 / P90 / P99 | output tok/s | prefix hit | prefill busy |
+| --- | --- | --- | --- | --- | --- | --- |
+| `--hicache-size 16` | 2093 | 10.43 / 17.41 ms | 1.24 / 5.82 / 44.6 s | 541.8 | 89.6% | 72% |
+| 16, the expert placement | 2092 | 10.74 / 18.98 ms | 1.20 / 5.25 / 54.2 s | 541.95 | 89.1% | 72% |
+| 20, the expert placement | 2116 | 11.41 / 20.33 ms | 0.95 / 3.55 / 26.5 s | 557.76 | 92.7% | 61% |
+
+Prefix hit and busy over the profiling hour, from the prefill's log (the share of seconds with a prefill batch). The
+trace's own prefix hit is 97% (the client's `theoretical_prefix_cache_hit`); what the prefill hits is bound by its
+host pool. HiCache writes through, so the host pool holds the device pool's pages as well and its size is the cache's:
+at `--hicache-size 16` (2.93M tokens a rank) it ran full and evicted 67M tokens over the run, so the prefill computed
+about 3.5 times the trace's new tokens and requests queued 3.8 s on average. At 20 (3.66M tokens, 16.85 GB a rank)
+TTFT fell to 19% of the requests' time from 30%. 20 leaves about 85 GB of the node's host memory free (each rank holds
+about 11.5 GB besides its host pool), about as far as it goes.
+
+The score moves less than the server does: over the hour only about 7 of the 16 sessions have a request on the server
+at a time (the trace's gaps between turns hold the rest), and of a request's time the decode is 70-80%. The decode
+step is the same on every row: 16.9 ms at 1-2 rows, 20 at 3-4, 27 at 5-6, 32 at 7-8, about 50 past 8 (150-280K a row).
+
+#### The prefill's expert placement
+
+Under EP64 rank r holds experts 4r .. 4r+3, and a prefill chunk's MoE waits at its output all-reduce for its busiest
+rank, which the routing skews (a layer's busiest rank runs up to 1.75 times the balanced share).
+`SGLANG_NEURON_MIMO_EXPERT_PLACEMENT=<.npy>` (`models/mimo_v2/experts_placement.py`) gives each layer a permutation:
+slot s holds the checkpoint's expert perm[s], and the router's rows and selection bias are permuted the same way, so
+the routing and the output are the checkpoint's and only which rank computes which expert moves. To fit one, serve
+the trace on a prefill launched with `SGLANG_NEURON_MIMO_ROUTE_STATS=<file>` (rank 0 appends each prefill call's
+per-expert route counts; measurement only, it reads the counts back after every call), then
+`python3 tools/mimo_v2/expert_placement.py <file> --out placement.npy`. Fitted on the first half of an AgentX 1M c=16
+run's 1386 calls and read on the second half: the busiest rank's blocks -17.8% (perfect balance -24.4%); the
+prefill's back-to-back throughput 13138 -> 14028 tok/s (+6.8%). GSM8K 0.915 (0.920 without), needles at 50K and 100K
+pass. Checked on a PD prefill only. The expert cache names a placed rank's conversion by its experts, so a
+placement's first launch converts again.
+
 ### Compile times and caches
 
 A first start compiles every graph: about 13 min at 8K, 26 min at 256K, 54 min at 1M (over five rungs; the ten

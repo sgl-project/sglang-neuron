@@ -109,6 +109,40 @@ class MiMoDecoderLayer(nn.Module):
         self.is_swa = config.swa_layers[layer_idx] if kind is None else kind.sliding_window is not None
 
 
+# measurement only (SGLANG_NEURON_MIMO_ROUTE_STATS=<file>): the prefill graph counts each MoE layer's routes of the
+# chunk's real tokens per expert into a device buffer, and rank 0 appends each call's counts to <file> (int32
+# [moe layers, experts] per call), for an expert placement study
+ROUTE_STATS_ENV = "SGLANG_NEURON_MIMO_ROUTE_STATS"
+_STATS_GRAPHS: list = []
+
+
+def dump_route_stats() -> None:
+    import os
+
+    import numpy as np
+
+    for graph in _STATS_GRAPHS:
+        now = graph.route_stats.cpu().to(torch.int64).numpy()
+        last = getattr(graph, "_route_last", None)
+        graph._route_last = now
+        if graph._route_rank0:
+            delta = now - (last if last is not None else 0)
+            if delta.sum() > 0:
+                with open(os.environ[ROUTE_STATS_ENV], "ab") as f:
+                    f.write(delta.astype(np.int32).tobytes())
+
+
+def _route_counts(moe, normed, positions):
+    """[experts] fp32: the routes of the chunk's real tokens (a padding token repeats the last position) per expert."""
+    scores = torch.sigmoid(normed.float() @ moe.router_wT.float())
+    _, ids = torch.topk(scores + moe.expert_bias.view(1, -1), moe.top_k, dim=-1)
+    p = positions.reshape(-1)
+    real = torch.cat([torch.ones(1, dtype=torch.bool, device=p.device), p[1:] != p[:-1]])
+    experts = torch.arange(scores.shape[1], device=p.device, dtype=ids.dtype).view(1, 1, -1)
+    hit = (ids.unsqueeze(-1) == experts) & real.view(-1, 1, 1)
+    return hit.to(torch.float32).sum(dim=(0, 1))
+
+
 class MiMoV2Graph(nn.Module):
     def __init__(self, config: MiMoV2Config, phase: str, *, quantized: bool, expert_suffix: str):
         super().__init__()
@@ -116,6 +150,9 @@ class MiMoV2Graph(nn.Module):
             raise ValueError(f"a role graph is a prefill or a decode, not {phase!r}")
         self.config = config
         self.phase = phase
+        import os as _os
+
+        self.route_stats_on = phase == "prefill" and bool(_os.environ.get(ROUTE_STATS_ENV))
         self.quantized = quantized
         self.expert_suffix = expert_suffix
         self.tp_group = get_attn_tp_group()
@@ -125,6 +162,12 @@ class MiMoV2Graph(nn.Module):
                                                      tp_group=group.device_group)
         self.layers = nn.ModuleList([MiMoDecoderLayer(config, i, self._build_mlp(i))
                                      for i in range(config.num_hidden_layers)])
+        if self.route_stats_on:
+            moe_layers = sum(hasattr(layer.mlp, "router_wT") for layer in self.layers)
+            self.register_buffer("route_stats", torch.zeros(moe_layers, config.num_experts, dtype=torch.float32),
+                                 persistent=False)
+            self._route_rank0 = self.tp_group.rank_in_group == 0
+            _STATS_GRAPHS.append(self)
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.full_rope = RotaryTables(config.full.rope_theta, config.rotary_dim)
         self.swa_rope = RotaryTables(config.swa.rope_theta, config.rotary_dim)
@@ -342,12 +385,17 @@ class MiMoV2Graph(nn.Module):
                 real, ids32 = None, positions.reshape(-1, 1).to(torch.int32)
             else:
                 real, ids32 = torch.arange(positions.shape[0], device=positions.device) <= torch.argmax(positions), None
+            counts = []
             for layer in self.layers:
                 cos, sin = tables[layer.is_swa]
                 attn = layer.self_attn
                 hidden, normed = attn.prefill(hidden, cos, sin, attn_metadata[attn.name], layer.input_layernorm,
                                               layer.post_attention_layernorm)
+                if self.route_stats_on and hasattr(layer.mlp, "router_wT"):
+                    counts.append(_route_counts(layer.mlp, normed, positions))
                 hidden = layer.mlp.prefill_residual(hidden, normed, real=real, positions=ids32)
+            if counts:
+                self.route_stats.add_(torch.stack(counts))
         else:
             inputs = decode_masks(positions)
             for layer in self.layers:
