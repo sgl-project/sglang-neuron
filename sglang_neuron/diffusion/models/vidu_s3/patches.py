@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Let SGLang's Vidu S3 modules (#55987) run off CUDA: torch RoPE, and a refiner that accepts any device.
+"""Let SGLang's Vidu S3 modules (#55987) run off CUDA, and fit the NeuronCores.
+
+- torch RoPE in place of the Triton kernels;
+- a refiner that accepts any device;
+- the video VAE's tile CUDA graphs skipped off CUDA (``TileEncodeGraphs.usable`` asks CUDA first, which a CPU torch
+  build cannot answer);
+- the refiner's per-frame noise drawn on the host (torch-neuronx has no seeded device generator);
+- T5Gemma folded over the TP group rather than the whole replica (its 8 KV heads do not split over 16 or 32 ranks;
+  each TP group encodes the prompt for itself);
+- the Mini DiTs loaded in BF16 with their attention sharded over the TP group (``tp_attention``).
 
 ``install`` is idempotent and runs before the pipeline loads its components, in every worker: the Neuron
 pipeline calls it, and so does the CPU reference run's ``sitecustomize``.
@@ -22,6 +31,29 @@ _REFINER_CUDA_CHECK = (
     '    if self.device.type != "cuda":\n'
     '        raise ValueError("Refiner requires a CUDA device")\n'
 )
+_VAE_MODULE = "sglang.multimodal_gen.runtime.models.vaes.vidu_s3"
+#: TileEncodeGraphs.usable at fba287ba.
+_VAE_USABLE_MD5 = "dcc20ba837f13914c0547cf132fab092"
+_LOADER_MODULE = "sglang.multimodal_gen.runtime.loader.component_loaders.vidu_s3_loader"
+#: ViduS3TransformerLoader.load_customized at fba287ba.
+_LOADER_MD5 = "c3c3036911277edc4615d02b7dc8960e"
+#: The attention layouts ``tp_attention`` slices, at fba287ba: DenseAttention.__init__, RefinerAttention.__init__.
+_ATTENTION_INIT_MD5 = {
+    "sglang.multimodal_gen.runtime.models.dits.vidu_s3.mini": ("DenseAttention", "8571c88f5da3c9cdd9b77de7ae11448a"),
+    _REFINER_MODULE: ("RefinerAttention", "aecf88ed4a94414a3de11e2e0b37e5ab"),
+}
+#: ViduS3DenseRefiner.infer at fba287ba.
+_REFINER_INFER_MD5 = "24685ebda2c64536c2d6fdad5f6dcaae"
+_REFINER_NOISE = (
+    ("generator = torch.Generator(device=self.device).manual_seed(noise_seed)",
+     'generator = torch.Generator(device="cpu").manual_seed(noise_seed)'),
+    ("device=self.device,", 'device="cpu",'),
+    ("frame.copy_(0.5 * frame + 0.5 * noise)", "frame.copy_(0.5 * frame + 0.5 * noise.to(frame.device))"),
+)
+#: ViduS3TextLoader.load_customized at fba287ba.
+_TEXT_LOADER_MD5 = "fbd02d9abb1ce32d8898ff7dffb03522"
+_TEXT_FOLD = "model.shard_projections(get_replica_group())"
+_TEXT_FOLD_TP = "model.shard_projections(get_tp_group() if get_tp_group().world_size > 1 else get_replica_group())"
 _installed = False
 
 
@@ -31,6 +63,10 @@ def install() -> None:
         return
     _install_torch_rope()
     _install_refiner_any_device()
+    _install_vae_tile_graphs_cuda_only()
+    _install_bf16_tp_attention()
+    _install_text_encoder_tp_fold()
+    _install_refiner_host_noise()
     _installed = True
 
 
@@ -58,3 +94,63 @@ def _install_refiner_any_device() -> None:
     namespace: dict = {}
     exec(compile(source, inspect.getsourcefile(init), "exec"), vars(sys.modules[_REFINER_MODULE]), namespace)
     cls.__init__ = namespace["__init__"]
+
+
+def _install_vae_tile_graphs_cuda_only() -> None:
+    """Ask whether every tensor is on CUDA before asking CUDA whether it is capturing a graph."""
+    cls = importlib.import_module(_VAE_MODULE).TileEncodeGraphs
+    usable = cls.usable
+    source_guard.check(usable, _VAE_USABLE_MD5, f"{_VAE_MODULE}.TileEncodeGraphs.usable", __name__)
+
+    def cuda_only_usable(self, tensors):
+        return all(t.is_cuda for t in tensors) and usable(self, tensors)
+
+    cls.usable = cuda_only_usable
+
+
+def _install_bf16_tp_attention() -> None:
+    """Load the Mini backbone and the refiner in BF16 (the INT8 GEMMs are CUDA kernels), attention sharded over TP."""
+    from sglang_neuron.diffusion.models.vidu_s3 import tp_attention
+
+    for module_name, (qualname, md5) in _ATTENTION_INIT_MD5.items():
+        cls = getattr(importlib.import_module(module_name), qualname)
+        source_guard.check(cls.__init__, md5, f"{module_name}.{qualname}.__init__", __name__)
+    cls = importlib.import_module(_LOADER_MODULE).ViduS3TransformerLoader
+    load_customized = cls.load_customized
+    source_guard.check(load_customized, _LOADER_MD5, f"{_LOADER_MODULE}.ViduS3TransformerLoader.load_customized",
+                       __name__)
+
+    def neuron_load_customized(self, component_model_path, server_args, component_name):
+        import torch
+
+        from sglang.multimodal_gen.runtime.distributed import get_tp_group
+        from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import dequantize_int8_linears
+
+        model = load_customized(self, component_model_path, server_args, component_name)
+        if server_args.model_variant.endswith("-mini"):
+            # On the host: SGLang moves the returned model to the device.
+            dequantize_int8_linears(model, torch.bfloat16)
+            tp = get_tp_group()
+            if tp.world_size > 1:
+                tp_attention.shard(model, tp)
+        return model
+
+    cls.load_customized = neuron_load_customized
+
+
+def _install_text_encoder_tp_fold() -> None:
+    cls = importlib.import_module(_LOADER_MODULE).ViduS3TextLoader
+    load_customized = cls.load_customized
+    name = f"{_LOADER_MODULE}.ViduS3TextLoader.load_customized"
+    source_guard.check(load_customized, _TEXT_LOADER_MD5, name, __name__)
+    cls.load_customized = source_guard.with_substitutions(load_customized, [(_TEXT_FOLD, _TEXT_FOLD_TP)])
+
+
+def _install_refiner_host_noise() -> None:
+    import torch
+
+    cls = importlib.import_module(_REFINER_MODULE).ViduS3DenseRefiner
+    infer = cls.infer
+    source_guard.check(infer, _REFINER_INFER_MD5, f"{_REFINER_MODULE}.ViduS3DenseRefiner.infer", __name__)
+    rebuilt = source_guard.with_substitutions(inspect.unwrap(infer), _REFINER_NOISE, decorators=("@torch.inference_mode()\n",))
+    cls.infer = torch.inference_mode()(rebuilt)

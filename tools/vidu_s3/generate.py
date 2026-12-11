@@ -68,10 +68,14 @@ def main() -> None:
     try:
         for i in range(args.repeat):
             path = out if i == args.repeat - 1 else out.with_name(f"{out.stem}.run{i}{out.suffix}")
+            path.unlink(missing_ok=True)
             t0 = time.perf_counter()
-            generator.generate(sampling_params_kwargs={**sampling, "output_path": str(path.parent),
-                                                       "output_file_name": path.name})
+            result = generator.generate(sampling_params_kwargs={**sampling, "output_path": str(path.parent),
+                                                                "output_file_name": path.name})
             timings.append(time.perf_counter() - t0)
+            # DiffGenerator logs a failed request and returns no result rather than raising.
+            if not result or not path.is_file():
+                raise SystemExit(f"request {i} failed after {timings[-1]:.1f} s: no {path}; see the errors above")
             print(json.dumps({"request": i, "seconds": round(timings[-1], 3), "output": str(path)}), flush=True)
     finally:
         generator.shutdown()
