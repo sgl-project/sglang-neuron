@@ -2,8 +2,10 @@
 """Fixed-shape Neuron graphs for the Vidu S3 refiner, in place of eager ops.
 
 Eager torch-neuronx runs one NEFF per op; a refiner call is thousands of them. ``install`` makes the refiner's 24 blocks
-and final layer (``forward_with_positions``) and its latent upscaler each one ``torch.compile`` graph, compiled at the
-first call of each shape (a chunk's shapes repeat once the window is full) and cached as NEFFs.
+and final layer (``forward_with_positions``) and its latent upscaler each one ``torch.compile`` graph, and each backbone
+block's step (``forward_editing`` / ``forward_avatar``) and Avatar condition attention (``prepare_conditions``) one graph
+shared by the 24 blocks. Each compiles at the first call of its shapes (a chunk's shapes repeat once the window is full)
+and is cached as NEFFs.
 
 ``bilinear_resize`` replaces the upscaler's ``F.interpolate(mode="bilinear", align_corners=False)``, which neuronx-cc
 fails to compile at the refiner's odd latent sizes, with the same interpolation as two matmuls.
@@ -104,6 +106,8 @@ def install() -> None:
     torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 256)
     mini.DenseBlock.forward_editing = _shared_block_graph(mini.DenseBlock.forward_editing)
     mini.DenseBlock.forward_avatar = _shared_block_graph(mini.DenseBlock.forward_avatar)
+    # Avatar: each chunk's caption / audio / reference attention per block, once per chunk.
+    mini.DenseBlock.prepare_conditions = _shared_block_graph(mini.DenseBlock.prepare_conditions)
     refiner.ViduS3DenseRefiner.forward_with_positions = graph_forward_with_positions
     refiner.LatentUpscaler.forward = graph_upscaler_forward
     _installed = True
