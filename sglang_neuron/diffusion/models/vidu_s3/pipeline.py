@@ -14,9 +14,11 @@ import logging
 
 from sglang.multimodal_gen.runtime.pipelines.vidu_s3 import ViduS3Pipeline
 
-from sglang_neuron.diffusion.models.vidu_s3 import VIDU_S3_HF_ID
+from sglang_neuron.diffusion.models.vidu_s3 import VIDU_S3_HF_ID, patches
 
 logger = logging.getLogger(__name__)
+
+patches.install()
 
 
 class NeuronViduS3Pipeline(ViduS3Pipeline):
