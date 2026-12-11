@@ -9,6 +9,7 @@ imported.
 
 from __future__ import annotations
 
+import functools
 import math
 from collections.abc import Sequence
 
@@ -30,6 +31,12 @@ def _frequencies(local_pair: Tensor, inverse_width: Tensor, mode: str) -> Tensor
     raise ValueError(f"RoPE mode {mode!r}: expected exp, exp2 or pow")
 
 
+#: Tables kept per argument set. A chunk's tables repeat once the rolling window is full (the history offset stops
+#: moving), so this rebuilds them only while it fills; on Neuron each rebuild is host work and an upload, which
+#: drains the device queue. Each entry is two [tokens, head_dim / 2] FP32 tables on the device.
+_TABLE_CACHE_SIZE = 16
+
+
 def video_rotary(
     grids: Sequence[tuple[int, int, int]],
     start: int,
@@ -39,7 +46,35 @@ def video_rotary(
     mode: str,
     pinned: bool = False,
 ) -> RotaryPhases:
-    """T/H/W tables in frame/row/column raster order: [tokens, head_dim / 2] FP32."""
+    """T/H/W tables in frame/row/column raster order: [tokens, head_dim / 2] FP32. Shared with earlier calls of the
+    same arguments: read-only."""
+    return _video_rotary(tuple(tuple(grid) for grid in grids), start, head_dim, torch.device(device), mode, pinned)
+
+
+def temporal_rotary(
+    start: int,
+    length: int,
+    dim: int,
+    device: torch.device,
+    *,
+    mode: str,
+    interpolation: float = 1.0,
+    dtype: torch.dtype = torch.float32,
+) -> RotaryPhases:
+    """An audio interval or a one-row full-head segment table: [length, dim / 2]. Shared with earlier calls of the
+    same arguments: read-only."""
+    return _temporal_rotary(start, length, dim, torch.device(device), mode, interpolation, dtype)
+
+
+@functools.lru_cache(maxsize=_TABLE_CACHE_SIZE)
+def _video_rotary(
+    grids: Sequence[tuple[int, int, int]],
+    start: int,
+    head_dim: int,
+    device: torch.device,
+    mode: str,
+    pinned: bool,
+) -> RotaryPhases:
     if head_dim <= 0 or head_dim % 16:
         raise ValueError("Video RoPE requires a positive head dimension divisible by 16")
     grids = tuple(tuple(grid) for grid in grids)
@@ -80,17 +115,16 @@ def video_rotary(
     return RotaryPhases(torch.cos(angle).to(device), torch.sin(angle).to(device), widths)
 
 
-def temporal_rotary(
+@functools.lru_cache(maxsize=_TABLE_CACHE_SIZE)
+def _temporal_rotary(
     start: int,
     length: int,
     dim: int,
     device: torch.device,
-    *,
     mode: str,
-    interpolation: float = 1.0,
-    dtype: torch.dtype = torch.float32,
+    interpolation: float,
+    dtype: torch.dtype,
 ) -> RotaryPhases:
-    """An audio interval or a one-row full-head segment table: [length, dim / 2]."""
     if dim <= 0 or dim % 2:
         raise ValueError("Temporal RoPE requires a positive even width")
     token = torch.arange(length, dtype=torch.int64)

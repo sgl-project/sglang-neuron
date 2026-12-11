@@ -11,6 +11,8 @@
 - T5Gemma folded over the TP group rather than the whole replica (its 8 KV heads do not split over 16 or 32 ranks;
   each TP group encodes the prompt for itself);
 - the Mini DiTs loaded in BF16 with their attention sharded over the TP group (``tp_attention``);
+- the decoded video kept for SGLang to save, not streamed to the CUDA-only MP4 encoder (which fails off CUDA and
+  makes every rank decode the video twice);
 - the Ulysses exchange as equal-split all_to_alls (``sequence_exchange``), which torch-neuronx lowers in a graph.
 
 ``install`` is idempotent and runs before the pipeline loads its components, in every worker: the Neuron
@@ -82,6 +84,7 @@ def install() -> None:
     _install_text_encoder_tp_fold()
     _install_refiner_host_noise()
     _install_audio_encoders_on_host()
+    _install_decode_without_cuda_encoder()
     from sglang_neuron.diffusion.models.vidu_s3 import sequence_exchange
 
     sequence_exchange.install()
@@ -159,6 +162,28 @@ def _install_bf16_tp_attention() -> None:
         return model
 
     cls.load_customized = neuron_load_customized
+
+
+_STAGES_MODULE = "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3"
+#: ViduS3RefineDecodeStage.forward at fba287ba.
+_REFINE_DECODE_FORWARD_MD5 = "eb672be04862db3ebbc10ade5246a1f4"
+_VIDEO_PATH = "path = output_rank_video_path(batch, server_args, 1)"
+
+
+def _install_decode_without_cuda_encoder() -> None:
+    """Keep the decoded frames instead of streaming them to the CUDA MP4 encoder.
+
+    The refine-decode stage asks for its output path without the device, so it skips
+    ``CudaVideoEncoder.can_open``: off CUDA the encoder then fails at its first frames, and every rank decodes the
+    whole video a second time to save it (4 of an Avatar request's 8 VAE decodes). With the device the path is None
+    on Neuron, and the stage returns the frames for SGLang to save, as for any pipeline without streamed output.
+    """
+    cls = importlib.import_module(_STAGES_MODULE).ViduS3RefineDecodeStage
+    forward = cls.forward
+    source_guard.check(forward, _REFINE_DECODE_FORWARD_MD5, f"{_STAGES_MODULE}.ViduS3RefineDecodeStage.forward",
+                       __name__)
+    cls.forward = source_guard.with_substitutions(
+        forward, [(_VIDEO_PATH, "path = output_rank_video_path(batch, server_args, 1, device=windows[0].device)")])
 
 
 def _install_text_encoder_tp_fold() -> None:
