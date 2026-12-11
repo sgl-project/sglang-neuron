@@ -46,6 +46,8 @@ def main() -> None:
     from sglang.multimodal_gen.runtime.platforms.plugins import load_plugins
 
     load_plugins()
+    # The plugin loader logs a failing plugin and goes on; import the pipeline here so its patches' errors stop the run.
+    import sglang_neuron.diffusion.models.vidu_s3.pipeline  # noqa: F401
     server_kwargs = dict(model_path=args.model_path, model_variant=args.variant, num_gpus=args.num_gpus)
     if args.tp_size:
         server_kwargs["tp_size"] = args.tp_size

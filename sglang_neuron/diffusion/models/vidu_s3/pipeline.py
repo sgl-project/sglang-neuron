@@ -16,7 +16,8 @@ from dataclasses import dataclass
 from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import ViduS3PipelineConfig
 from sglang.multimodal_gen.runtime.pipelines.vidu_s3 import ViduS3Pipeline
 
-from sglang_neuron.diffusion.models.vidu_s3 import VIDU_S3_HF_ID, patches
+from sglang_neuron.diffusion import envs
+from sglang_neuron.diffusion.models.vidu_s3 import VIDU_S3_HF_ID, graphs, patches
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +25,8 @@ logger = logging.getLogger(__name__)
 _MINI_TP_SIZES = (1, 2, 4, 8)
 
 patches.install()
+if not envs.SGLANG_NEURON_VIDU_S3_EAGER:
+    graphs.install()
 
 
 @dataclass
