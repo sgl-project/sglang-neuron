@@ -174,14 +174,21 @@ class BucketConfig:
         whose prefill takes the chunk alone (``prefill_ladder`` false) runs the chunk's graph only. A decode runs one
         graph per batch size SGLang resolved (--cuda-graph-bs-decode, else the platform's default) up to the per-DP
         batch, and one of the per-DP batch itself, each over the whole context (--context-length), and with
-        ``decode_context_ladder`` also over its quarter and its half. A disaggregated decode (``prefill`` false) has no
+        ``decode_context_ladder`` also over its quarter and its half, or over the contexts a callable of the context
+        gives (a model's own rungs, ModelHost.decode_context_ladder). A disaggregated decode (``prefill`` false) has no
         prefill bucket. Under DCP (``kv_shards`` above 1) each context becomes its DCP decode context, by the decode
         kernel's rule (``dcp_context_rule``, default decode_context_parallel.decode_context)."""
         from sglang_neuron.utils.bucket_utils import SUPPORTED_KV_SEGMENT_SIZES
 
         tile = _lnc_degree() * P_MAX
         max_model_len = _round_up(max_model_len, tile)
-        contexts = sorted({_round_up(max_model_len // q, tile) for q in ((4, 2, 1) if decode_context_ladder else (1,))})
+        # True: the quarter and the half too; a model may give its own rungs as the contexts themselves (a callable of
+        # the context, ModelHost.decode_context_ladder)
+        if callable(decode_context_ladder):
+            rungs = [int(c) for c in decode_context_ladder(max_model_len) if 0 < int(c) <= max_model_len]
+        else:
+            rungs = [max_model_len // q for q in ((4, 2, 1) if decode_context_ladder else (1,))]
+        contexts = sorted({_round_up(c, tile) for c in rungs + [max_model_len]})
         if kv_shards > 1:
             from sglang_neuron.distributed.decode_context_parallel import decode_context
 
@@ -193,6 +200,11 @@ class BucketConfig:
             # whole P_MAX attention tiles that split evenly over the attention TP ranks, at least two tokens a rank
             return tokens > attn_tp_size and tokens % attn_tp_size == 0 and tokens % P_MAX == 0
 
+        def ladder_fits(tokens):
+            # under DCP a prefill starts at a whole virtual page (kv_shards blocks), and so ends at one unless it is a
+            # prompt's last piece: a smaller bucket is a whole number of virtual pages
+            return fits(tokens) and tokens % (kv_shards * block_size) == 0
+
         if not prefill:
             prefill_buckets = []
         elif not fits(chunked_prefill_size):
@@ -200,7 +212,7 @@ class BucketConfig:
                              f"multiple of {P_MAX} and of the attention TP size ({attn_tp_size}), and above it")
         elif prefill_token_counts is None:
             prefill_buckets = sorted(t for t in SUPPORTED_KV_SEGMENT_SIZES
-                                     if prefill_ladder and t < chunked_prefill_size and fits(t))
+                                     if prefill_ladder and t < chunked_prefill_size and ladder_fits(t))
             prefill_buckets.append(chunked_prefill_size)
         else:
             # counts above the chunk never run: every forward is at most one chunk
@@ -393,6 +405,9 @@ class NeuronModelRuntime:
 
         # this rank's DCP placement, or None (PD decode only: validate_dcp_launch refuses anything else at launch)
         self.dcp = runtime_layout(model_runner.page_size)
+        # DCP on the full layers alone (decode_context_parallel.full_layers_only): the hybrid SWA pool's window pool is
+        # whole on every rank, and the sliding layers' tables, slots and bounds are a decode's without DCP, in blocks
+        self.dcp_window = self.dcp is not None and self.window_pool is not None
         self.buckets = BucketConfig.build(
             block_size=model_runner.page_size,
             max_model_len=model_runner.model_config.context_len,
@@ -405,7 +420,7 @@ class NeuronModelRuntime:
             prefill_token_counts=resolution_result(sa, "cuda_graph_bs_prefill", None),
             prefill_ladder=sgl_model.prefill_ladder,
             # the DP ranks of a lockstep decode share no row lengths, so they could not agree on a context rung
-            decode_context_ladder=sgl_model.decode_context_ladder and not self.dp_lockstep,
+            decode_context_ladder=False if self.dp_lockstep else sgl_model.decode_context_ladder,
             kv_shards=1 if self.dcp is None else self.dcp.size,
             dcp_context_rule=None if self.dcp is None else self.dcp_decode_context,
         )
@@ -871,7 +886,7 @@ class NeuronModelRuntime:
     def _swa_num_blocks(self, sliding_window: int) -> int:
         """Table columns a decode row's sliding window spans: its W - 1 prior keys and the active token's page (under
         DCP virtual pages, plus one after the active token's, as in BucketConfig.decode_context)."""
-        layout = getattr(self, "dcp", None)
+        layout = None if getattr(self, "dcp_window", False) else getattr(self, "dcp", None)
         page = self.block_size if layout is None else layout.page
         min_blocks = -(-(sliding_window - 1) // page) + 1 + (0 if layout is None else 1)
         # the decode attention kernel shards the active KV across the LNC cores, each shard a multiple of P_MAX, so the
@@ -894,6 +909,9 @@ class NeuronModelRuntime:
         end = layout.local_count(lengths)
         out = {("full", "end"): end.to(torch.int32),
                ("full", "owner"): (layout.owner(lengths) == layout.rank).to(torch.int32)}
+        if self.dcp_window:
+            # the sliding layers read the window pool without DCP
+            return out
         for sw in sorted({w for w in self.sliding if w is not None}):
             nb = min(self._swa_num_blocks(sw), table_blocks)
             start_blocks = torch.clamp(lengths // layout.page - nb + 2, min=0)
@@ -1069,7 +1087,12 @@ class NeuronModelRuntime:
         # whole table (a decode's trimmed window table is staged below)
         window_hosts = []
         if self.window_pool is not None:
-            window_hosts.append(hybrid_swa.window_slots(self.window_pool, slot_mapping))
+            window_src = slot_mapping
+            if md.virtual_slot_mapping is not None:
+                # under DCP the window slots translate from the allocator's slots, not this rank's full-pool ones
+                window_src = torch.zeros_like(slot_mapping)
+                window_src[:md.num_tokens] = md.virtual_slot_mapping[:md.num_tokens]
+            window_hosts.append(hybrid_swa.window_slots(self.window_pool, window_src))
             if md.is_prefill:
                 window_hosts.append(hybrid_swa.window_blocks(self.window_pool, block_table, self.block_size))
         dcp_keys = [] if bounds is None else [key for key in bounds if key[0] != "start_blocks"]
@@ -1121,16 +1144,23 @@ class NeuronModelRuntime:
             if sw not in window_md:
                 ctx_lens = torch.zeros(padded_reqs, dtype=torch.long)
                 ctx_lens[:n] = md.seq_lens[:n] - 1
-                nb = min(self._swa_num_blocks(sw), block_table.shape[1])
-                start_blocks = (torch.clamp(ctx_lens // self.block_size - nb + 1, min=0) if bounds is None
-                                else bounds[("start_blocks", sw)])
+                source = block_table
+                if self.dcp_window:
+                    # the virtual pages' blocks in order: the window pool's own frame, as without DCP
+                    blocks = torch.arange(layout.size, dtype=torch.int32).reshape(1, 1, -1)
+                    source = torch.where(block_table.unsqueeze(2) >= 0, block_table.unsqueeze(2) * layout.size + blocks,
+                                         torch.full_like(blocks, -1)).reshape(block_table.shape[0], -1)
+                nb = min(self._swa_num_blocks(sw), source.shape[1])
+                start_blocks = (torch.clamp(ctx_lens // self.block_size - nb + 1, min=0)
+                                if bounds is None or self.dcp_window else bounds[("start_blocks", sw)])
                 gather_idx = (start_blocks.unsqueeze(1) + torch.arange(nb, dtype=torch.long).unsqueeze(0)).clamp(
-                    max=block_table.shape[1] - 1)
-                trimmed = block_table.gather(1, gather_idx)
+                    max=source.shape[1] - 1)
+                trimmed = source.gather(1, gather_idx)
                 # columns past the table's width carry the -1 sentinel, not a clamped duplicate
-                valid = (torch.arange(nb).unsqueeze(0) + start_blocks.unsqueeze(1)) < block_table.shape[1]
+                valid = (torch.arange(nb).unsqueeze(0) + start_blocks.unsqueeze(1)) < source.shape[1]
                 trimmed = torch.where(valid, trimmed, torch.full_like(trimmed, -1))
-                offset = (start_blocks * (self.block_size if layout is None else layout.page)).to(torch.int32)
+                frame = self.block_size if layout is None or self.dcp_window else layout.page
+                offset = (start_blocks * frame).to(torch.int32)
                 if window_d:
                     trimmed = hybrid_swa.window_blocks(self.window_pool, trimmed, self.block_size)
                 window_md[sw] = {**full_md,
@@ -1139,7 +1169,7 @@ class NeuronModelRuntime:
                                  "swa_kv_pos_offset": self._staged(("swa_off", sw), offset, dev)}
                 if window_d:
                     window_md[sw]["slot_mapping"] = window_d[0]
-                if bounds is not None:
+                if bounds is not None and not self.dcp_window:
                     window_md[sw].update(dcp_kv_end=dcp_d[(sw, "end")], dcp_kv_start=dcp_d[(sw, "start")])
             attn_metadata[name] = window_md[sw]
 
@@ -1221,7 +1251,9 @@ class NeuronModelRuntime:
         """The serving device-profile window (SGLANG_NEURON_PROFILE_SERVE_*) a decode dispatch counts against, or None.
         Every decode dispatch counts, an idle DP rank's dummy and a non-last PP stage's too: the window's entry and exit
         are barriers every rank of the (stage's) TP group must reach on the same step."""
-        if phase != "decode" or not self._profile_serve:
+        # SGLANG_NEURON_PROFILE_SERVE_PHASE=prefill counts the prefill dispatches instead (an aggregated server's
+        # chunks, which every rank of the TP group runs)
+        if not self._profile_serve or phase != os.environ.get("SGLANG_NEURON_PROFILE_SERVE_PHASE", "decode"):
             return None
         if not hasattr(self, "_serving_capture"):
             from sglang_neuron.model_executor.profiling import ServingCapture, serve_label

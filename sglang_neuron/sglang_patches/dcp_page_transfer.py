@@ -249,12 +249,15 @@ def init_kv_manager(original_fn, self, *args, **kwargs):
     """AROUND DecodePreallocQueue._init_kv_manager: the manager's args carry the pool's DCP run, whether the decode
     pairs by stripes and its drafter-row form."""
     from sglang_neuron.disaggregation import dcp_stripes
+    from sglang_neuron.distributed.decode_context_parallel import full_layers_only
     from sglang_neuron.mem_cache.memory_pool import full_attention_pool
 
     kv_manager = original_fn(self, *args, **kwargs)
     pool = full_attention_pool(self.token_to_kv_pool)
     kv_manager.kv_args.kv_dcp_interleave = int(getattr(pool, "dcp_interleave", 1) or 1)
-    kv_manager.kv_args.neuron_stripe_pairing = pairs_by_stripes(kv_manager)
+    # DCP on the full layers alone (the hybrid window pool kept): the prefill, without DCP, sends pages
+    kv_manager.kv_args.neuron_stripe_pairing = (pairs_by_stripes(kv_manager)
+                                                and not full_layers_only(kv_manager.server_args))
     kv_manager.kv_args.neuron_draft_rows = dcp_stripes.DECODE_DRAFT_ROWS
     return kv_manager
 
@@ -383,17 +386,25 @@ def check_page_peer(mgr, peer_info) -> None:
     """Refuse an MHA DCP decode this prefill cannot send whole pages to. Its DCP run must be this prefill's page, and
     each KV entry must hold the paired entry's page or, at a larger decode attention TP, a head slice of it the whole
     DCP group shares (nixl_head_major maps decode rank i to KV head i // (decode TP / KV heads), so the head replication
-    must be a multiple of the DCP size). Pools with state are refused: hybrid SWA state is not sent to a DCP decode."""
+    must be a multiple of the DCP size). Of state, only a hybrid SWA pool's window goes, to a decode that keeps a window
+    pool (whole on every rank: sent like a peer's without DCP, maybe_send_extra)."""
     page = int(mgr.kv_args.page_size)
     run = int(getattr(peer_info, "dst_dcp_interleave", 1) or 1)
     if run != page:
         raise RuntimeError(
             f"PD DCP to an MHA decode needs it to give each DCP rank whole pages of this prefill's {page} tokens; the "
             f"decode's DCP run is {run} (a decode without the Neuron DCP pool)")
-    if getattr(mgr.kv_args, "state_types", None):
+    from sglang.srt.disaggregation.base.conn import StateType
+
+    states = list(getattr(mgr.kv_args, "state_types", None) or [])
+    if any(state != StateType.SWA for state in states):
         raise NotImplementedError(
-            f"PD DCP page transfer sends no state ({mgr.kv_args.state_types}): the sliding-window state of a hybrid "
-            "SWA pool is not sent to a DCP decode")
+            f"PD DCP page transfer sends no state but a hybrid SWA pool's window ({states})")
+    if states and not list(getattr(peer_info, "dst_state_data_ptrs", None) or []):
+        raise RuntimeError(
+            "PD DCP page transfer of a hybrid SWA pool: the decode registered no window pool (its sliding layers' KV "
+            "is DCP-sharded on one pool); a DCP decode takes the window state only on the hybrid SWA pool, which "
+            "keeps it whole on every rank (decode_context_parallel.full_layers_only)")
     n_src, n_dst = len(mgr.kv_args.kv_item_lens), len(peer_info.dst_kv_item_lens)
     dst_indices = mgr._build_transfer_dst_indices(peer_info=peer_info, n_src=n_src, n_dst=n_dst)
     ratios = {(int(mgr.kv_args.kv_item_lens[i]), int(peer_info.dst_kv_item_lens[j])) for i, j in enumerate(dst_indices)}

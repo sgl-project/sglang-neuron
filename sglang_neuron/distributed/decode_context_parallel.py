@@ -62,6 +62,19 @@ def dcp_size(server_args) -> int:
     return int(getattr(server_args, "dcp_size", 1) or 1)
 
 
+def full_layers_only(server_args=None) -> bool:
+    """Whether a DCP launch shards the full-attention layers' KV alone: a PD decode on the hybrid SWA pool
+    (catalog.ModelSpec.dcp_window_pool; mem_cache.hybrid_swa.unserved keeps one pool otherwise). The allocator's
+    pages are virtual pages of ``size`` blocks for both of its sub-allocators, so a full page still pairs with one
+    window page at the same offsets; the full pool keeps each rank's block of a virtual page (DcpLayout) and the window
+    pool every block of it, its sliding layers attending without DCP over it."""
+    if server_args is None:
+        from sglang.srt.runtime_context import get_server_args
+
+        server_args = get_server_args()
+    return dcp_size(server_args) > 1 and not bool(getattr(server_args, "disable_hybrid_swa_memory", True))
+
+
 def runtime_layout(block: int) -> Optional[DcpLayout]:
     """This rank's DCP placement for ``block``-token KV blocks, or None without DCP. The plugin's DCP group mirrors
     SGLang's and exists before SGLang builds the KV pool."""
@@ -126,6 +139,12 @@ def dcp_inside_dp_attention(server_args, spec, role: str, size: int) -> bool:
             and size == layout.dcp_size)
 
 
+def _declares_decode_layout(spec) -> bool:
+    """Whether the model serves its DCP decode in a decode layout of its own (Kimi-K3), which is PD only."""
+    return bool(getattr(spec, "kv_handoff", "") or getattr(spec, "megakernel", None) is not None
+                or bool(getattr(spec, "decode_layouts", ())))
+
+
 def dcp_launch_problems(server_args, architecture: str, spec) -> list:
     """Why this DCP launch (--dcp-size above 1) cannot run, or []. Each reason names what to change.
 
@@ -137,6 +156,11 @@ def dcp_launch_problems(server_args, architecture: str, spec) -> list:
     size = dcp_size(server_args)
     problems = []
     role = str(getattr(server_args, "disaggregation_mode", "null") or "null")
+    both = getattr(spec, "prefill_context_parallel", False) and getattr(spec, "decode_context_parallel", False)
+    if role in ("null", "none") and both and not _declares_decode_layout(spec):
+        # a model whose prefill and decode both attend over DCP shards (and that declares no decode layout of its
+        # own) serves an aggregated DCP server: both graphs share the pool's placement
+        role = "decode"
     # the PD prefill of a model that declares it is served DCP, pipelined or not; every other launch is checked as a
     # DCP decode
     if not (role == "prefill" and getattr(spec, "prefill_context_parallel", False)):
