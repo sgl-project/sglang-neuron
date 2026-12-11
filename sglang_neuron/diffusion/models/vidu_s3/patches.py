@@ -13,6 +13,7 @@
 - the Mini DiTs loaded in BF16 with their attention sharded over the TP group (``tp_attention``);
 - the decoded video streamed to the MP4 encoder through the host (``host_video_encoder``): SGLang's is CUDA-only,
   and off CUDA it fails at its first frames and makes every rank decode the video a second time;
+- the video VAE sharded over the Ulysses group, as on SGLang's four GPUs, not over every rank;
 - a request's Avatar audio features uploaded to the device once, not per chunk;
 - the Ulysses exchange as equal-split all_to_alls (``sequence_exchange``), which torch-neuronx lowers in a graph;
 - the Editing source decoded once per host and resized by all ranks together (``shared_media``).
@@ -70,6 +71,11 @@ _AUDIO_ON_HOST = (
 )
 #: ViduS3TextLoader.load_customized at fba287ba.
 _TEXT_LOADER_MD5 = "fbd02d9abb1ce32d8898ff7dffb03522"
+#: ViduS3VAELoader.load_customized at fba287ba.
+_VAE_LOADER_MD5 = "6e579010fb2a155742ab338fe861de57"
+_VAE_GROUP = "get_decode_parallel_group_coordinator().device_group,"
+_VAE_GROUP_SP = ("(get_sp_group() if get_sp_group().world_size > 1 else get_decode_parallel_group_coordinator())"
+                 ".device_group,")
 _TEXT_FOLD = "model.shard_projections(get_replica_group())"
 _TEXT_FOLD_TP = "model.shard_projections(get_tp_group() if get_tp_group().world_size > 1 else get_replica_group())"
 _installed = False
@@ -86,6 +92,7 @@ def install() -> None:
     _install_text_encoder_tp_fold()
     _install_refiner_host_noise()
     _install_audio_encoders_on_host()
+    _install_vae_over_ulysses_group()
     _install_audio_upload_once()
     from sglang_neuron.diffusion.models.vidu_s3 import host_video_encoder, sequence_exchange, shared_media
 
@@ -238,3 +245,18 @@ def _install_audio_encoders_on_host() -> None:
     source_guard.check(load_customized, _AUDIO_LOADER_MD5, f"{_LOADER_MODULE}.ViduS3AudioLoader.load_customized",
                        __name__)
     cls.load_customized = source_guard.with_substitutions(load_customized, _AUDIO_ON_HOST)
+
+
+def _install_vae_over_ulysses_group() -> None:
+    """Shard the video VAE over the Ulysses group rather than the whole replica.
+
+    ``ViduS3VideoCodec`` splits each encode and decode into strips, one per rank of its group, each with a halo of
+    neighboring latents (1 to encode, 4 to decode). SGLang gives it every TP and Ulysses rank: 4 on its default four
+    GPUs, 32 at TP8 x Ulysses4, where a 512-pixel-wide image is 32 latent columns, a strip is one column, and the halo
+    no longer covers the encoder's reach (an Editing reference encodes 0.30 rel-L2 from the one-rank encode, 0.14 over
+    8 ranks). Over the Ulysses group the VAE shards as on four GPUs, and its all-gathers stay within one device.
+    """
+    cls = importlib.import_module(_LOADER_MODULE).ViduS3VAELoader
+    load_customized = cls.load_customized
+    source_guard.check(load_customized, _VAE_LOADER_MD5, f"{_LOADER_MODULE}.ViduS3VAELoader.load_customized", __name__)
+    cls.load_customized = source_guard.with_substitutions(load_customized, [(_VAE_GROUP, _VAE_GROUP_SP)])
