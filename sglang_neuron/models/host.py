@@ -124,7 +124,15 @@ class ModelHost(NeuronModel):
             raise NotImplementedError(f"{self.name} on Neuron does not update its weights in place")
         path = self.hf_config._name_or_path
         device = neuron_device()
-        (first_phase, first), *others = self.model_graphs.items()
+        skipped = skipped_graph_weights()
+        loaded = {phase: graph for phase, graph in self.model_graphs.items() if phase not in skipped}
+        if len(loaded) < len(self.model_graphs):
+            logger.info("%s: the %s graph weights are not loaded (SGLANG_NEURON_SKIP_GRAPH_WEIGHTS: the family's "
+                        "external runtime brings its own)", self.name, sorted(set(self.model_graphs) - set(loaded)))
+        if not loaded:
+            self._weights_loaded = True
+            return
+        (first_phase, first), *others = loaded.items()
         first.load_weights(path, device)
         place_rest_on_device(self.name, first_phase, first, device)
         # an aggregated server's graphs declare the same parameters, so the second shares the first's device copy
@@ -202,6 +210,20 @@ def share_weights(source: nn.Module, graph: nn.Module, *, name: str, phase: str,
             if hasattr(src, attr):
                 setattr(graph.get_submodule(module_name), attr, getattr(src, attr))
     logger.info("%s %s graph shares the %s graph's %d device parameters", name, phase, source_phase, len(params))
+
+
+def skipped_graph_weights() -> frozenset:
+    """The graph families whose weights ``ModelHost.load_weights`` leaves unloaded: ``SGLANG_NEURON_SKIP_GRAPH_WEIGHTS``,
+    a comma-separated list of ``decode`` / ``prefill``, for a family whose runtime brings its own weights (an external
+    runtime, ``graph_runner.external_runtime_class``). The family's graph is still built (on the host, for its
+    configuration and process groups) but never reaches the device."""
+    import os
+
+    names = {n.strip() for n in os.environ.get("SGLANG_NEURON_SKIP_GRAPH_WEIGHTS", "").split(",") if n.strip()}
+    bad = sorted(names - {"decode", "prefill"})
+    if bad:
+        raise ValueError(f"SGLANG_NEURON_SKIP_GRAPH_WEIGHTS: {bad} are not graph families (decode, prefill)")
+    return frozenset(names)
 
 
 class SampledExecution(nn.Module):

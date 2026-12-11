@@ -154,7 +154,7 @@ class NeuronModel(nn.Module):
         """Build, compile and warm one runtime per graph family and return them by family name. ``runtime_classes``
         (a megakernel's phase programs) names a family's runtime class (None: the model's runtime_class);
         ``direct_submit`` the families whose decode steps go to the bound executor (backend.direct_submit)."""
-        from sglang_neuron.model_executor.graph_runner import runtime_class_of
+        from sglang_neuron.model_executor.graph_runner import external_runtime_class, runtime_class_of
 
         graphs = getattr(self, "model_graphs", None)
         self.bind_kv_cache(model_runner.token_to_kv_pool)
@@ -168,7 +168,8 @@ class NeuronModel(nn.Module):
         families = sorted(graphs) if graphs else [None]
         runtimes, by_family = {}, {}
         for family, phase in zip(families, sorted(graphs) if aggregated else (None,)):
-            runtime = runtime_class_of(self, (runtime_classes or {}).get(family))(model_runner, self, phase=phase)
+            chosen = (runtime_classes or {}).get(family) or external_runtime_class(family)
+            runtime = runtime_class_of(self, chosen)(model_runner, self, phase=phase)
             if family in direct_submit:
                 runtime.megakernel_direct_submit = True
             runtime.build_compiled()

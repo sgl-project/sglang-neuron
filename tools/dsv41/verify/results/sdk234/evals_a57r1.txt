@@ -1,0 +1,7 @@
+# pair a57r1: clean checkout of a057628 on SDK 2.34; one summary line per eval run (x8a/b/c: AIME 2025 x8 at T 0.9)
+{"run": "gsm8k", "task": "gsm8k", "n": 1319, "accuracy": 0.9682, "no_answer": 0.0, "truncated": 0.0008, "mean_completion_tokens": 207.8}
+{"run": "mmlupro", "task": "mmlupro", "n": 1000, "accuracy": 0.857, "no_answer": 0.003, "truncated": 0.002, "mean_completion_tokens": 329.1}
+{"run": "aime", "task": "aime", "n": 30, "accuracy": 0.6667, "no_answer": 0.0, "truncated": 0.0333, "mean_completion_tokens": 3458.4}
+{"run": "x8a", "task": "aime", "n": 240, "accuracy": 0.775, "no_answer": 0.0, "truncated": 0.0, "mean_completion_tokens": 2607.9}
+{"run": "x8b", "task": "aime", "n": 240, "accuracy": 0.7458, "no_answer": 0.0, "truncated": 0.0, "mean_completion_tokens": 2611.6}
+{"run": "x8c", "task": "aime", "n": 240, "accuracy": 0.7125, "no_answer": 0.0, "truncated": 0.0, "mean_completion_tokens": 2551.8}

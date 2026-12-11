@@ -90,6 +90,8 @@ line = "2.14.3"
 
 # What the hardware gates ran beside the release, each with the reason the release's own build is not used yet. These
 # are reported, not enforced: the release's own builds are what a user installs.
+# SDK 2.34 re-test (not a release change): the backend's source pins (executor_cache._BUILDS, direct_submit._SOURCES)
+# also accept torch-neuronx 2.14.3.1.4+c2c6277 (the DLAMI Neuron SDK 2.34.0 build) for the hardware gates run on it.
 [deviations.torch-neuronx]
 version = "2.14.3.0.2115+149b6fca1"
 release = "2.14.3.0.282+dc70ffa"

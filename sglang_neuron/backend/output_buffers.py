@@ -131,7 +131,7 @@ def install() -> None:
 
     current = Executor.__dict__.get("_allocate_output")
     if not getattr(current, "_sgn_output_buffers", False):
-        if executor_cache._md5(Executor, "_allocate_output") != executor_cache._SOURCES["_allocate_output"]:
+        if executor_cache._md5(Executor, "_allocate_output") not in executor_cache.pinned("_allocate_output"):
             raise RuntimeError("torch-neuronx's Executor._allocate_output differs from the build the plugin's rotating "
                                f"output buffers were written for (torch-neuronx {torch_pins.TORCH_NEURONX_BUILD}); "
                                "re-validate sglang_neuron/backend/output_buffers.py against this torch-neuronx")

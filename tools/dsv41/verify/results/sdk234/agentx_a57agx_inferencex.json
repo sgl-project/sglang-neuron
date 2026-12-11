@@ -1,0 +1,237 @@
+{
+ "hw": "trn2",
+ "conc": 16,
+ "image": "sglang-neuron-local + dsv41 (prefill dsv41cp cp_split11: ENC2 encoder with embedding + Engram on device (device-resident Engram shards), A1 small-row finals with bucket-invariant NKI kernels, NKI kernels for hc / front / shared / route / opath / qb / ffn-actq / ifront, W8MIX MoE, FP8 KV records (KV8=ci, record encoder + FP8 readers), bounded replay + 512-row bounded tail, split tail, batched finals b=2, win_head window hand-off (no WIN_L pages), NEFF-keyed program fence around the encoder, no module reuse (layer-unroll-factor 0), candidate mask built once, split MoE block list, NEURON_RT_EXEC_TIMEOUT=120; HiCache ratio 8 write-through; NIXL LIBFABRIC device push of FP8 records into the decode kv_stage; decode GK cand_1208 at 1M ctx with FP8 attention, on-device FP8->bf16 conversion at admit, DSpark golden AL 3.51 synthetic acceptance)",
+ "recipe_fingerprint": "",
+ "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+ "infmax_model_prefix": "dsv41flash",
+ "framework": "sglang",
+ "precision": "fp8",
+ "spec_decoding": "dspark",
+ "disagg": true,
+ "scenario_type": "agentic-coding",
+ "is_multinode": true,
+ "num_gpus": 32,
+ "tp": 32,
+ "ep": 16,
+ "dp_attention": "false",
+ "kv_offloading": "dram",
+ "kv_offload_backend": {
+  "name": "hicache"
+ },
+ "allocated_cpu_dram_gb": 780,
+ "num_requests_total": 1894,
+ "num_requests_successful": 1717,
+ "request_accounting": {
+  "records_total": 1894,
+  "records_profiled": 1717,
+  "records_dropped_total": 177,
+  "records_warmup_dropped": 177,
+  "records_error_dropped": 0,
+  "error_categories": {}
+ },
+ "prefill_num_workers": 1,
+ "prefill_tp": 16,
+ "prefill_pp": 1,
+ "prefill_dcp_size": 1,
+ "prefill_pcp_size": 1,
+ "prefill_ep": 16,
+ "prefill_dp_attention": "false",
+ "num_prefill_gpu": 16,
+ "decode_num_workers": 1,
+ "decode_tp": 16,
+ "decode_pp": 1,
+ "decode_dcp_size": 1,
+ "decode_pcp_size": 1,
+ "decode_ep": 16,
+ "decode_dp_attention": "false",
+ "num_decode_gpu": 16,
+ "spec_algorithm": "dspark",
+ "kv_p2p_transfer": "nixl",
+ "dataset": {
+  "source_type": "public_dataset",
+  "loader": "semianalysis_cc_traces_weka_062126",
+  "hf_dataset_name": "semianalysisai/cc-traces-weka-062126",
+  "hf_split": "train",
+  "num_dataset_entries": 393
+ },
+ "request_metrics": {
+  "qps": {
+   "window_seconds": 1,
+   "samples": 3621,
+   "mean": 0.4739,
+   "p50": 0.0,
+   "p75": 1,
+   "p90": 1,
+   "p95": 2,
+   "std": 0.73587
+  },
+  "latency": {
+   "ttft": {
+    "mean": 1.13237,
+    "p50": 0.89194,
+    "p75": 1.43836,
+    "p90": 2.07027,
+    "p95": 2.53053,
+    "std": 0.79052
+   },
+   "e2el": {
+    "mean": 17.91334,
+    "p50": 6.7832,
+    "p75": 15.19392,
+    "p90": 41.09129,
+    "p95": 80.81348,
+    "std": 35.56268
+   },
+   "itl": {
+    "mean": 0.01818,
+    "p50": 0.01778,
+    "p75": 0.0186,
+    "p90": 0.02035,
+    "p95": 0.02267,
+    "std": 0.00481
+   },
+   "tpot": {
+    "mean": 0.01818,
+    "p50": 0.01778,
+    "p75": 0.0186,
+    "p90": 0.02035,
+    "p95": 0.02267,
+    "std": 0.00481
+   },
+   "intvty": {
+    "mean": 55.00037,
+    "p50": 56.24089,
+    "p75": 53.7752,
+    "p90": 49.1377,
+    "p95": 44.10147,
+    "std": 350.64944
+   },
+   "e2e_norm_intvty": {
+    "mean": 38.08163,
+    "p50": 48.25894,
+    "p75": 41.45764,
+    "p90": 32.51345,
+    "p95": 26.4593,
+    "std": 10.41842
+   },
+   "full_response_itl": {
+    "mean": 0.01819,
+    "p50": 0.01779,
+    "p75": 0.0186,
+    "p90": 0.02036,
+    "p95": 0.02268,
+    "std": 0.00482
+   },
+   "full_response_intvty": {
+    "mean": 54.98051,
+    "p50": 56.21532,
+    "p75": 53.76901,
+    "p90": 49.11949,
+    "p95": 44.08682,
+    "std": 285.93593
+   }
+  },
+  "tokens": {
+   "input": {
+    "mean": 126642.10076,
+    "p50": 94850,
+    "p75": 136988,
+    "p90": 206792,
+    "p95": 380799.4,
+    "std": 126675.98317
+   },
+   "output_actual": {
+    "mean": 970.07105,
+    "p50": 311,
+    "p75": 812,
+    "p90": 2346.8,
+    "p95": 4562.6,
+    "std": 2077.8153
+   },
+   "output_expected": {
+    "mean": 1728.79102,
+    "p50": 756,
+    "p75": 2181,
+    "p90": 4378,
+    "p95": 5712,
+    "std": 2738.62457
+   }
+  },
+  "throughput": {
+   "input": {
+    "tokens_per_second": 60026.92472
+   },
+   "output": {
+    "tokens_per_second": 459.80272
+   },
+   "total": {
+    "tokens_per_second": 60486.72744
+   },
+   "duration_seconds": 3622.44923,
+   "per_gpu": {
+    "total_tput_tps": 1890.21023,
+    "output_tput_tps": 14.36883,
+    "input_tput_tps": 1875.8414
+   }
+  },
+  "cache": {
+   "theoretical_cache_hit_rate": 0.97035
+  }
+ },
+ "server_metrics": {
+  "present": true,
+  "adapter": "sglang",
+  "metric_count": 99,
+  "cache": {
+   "gpu_cache_hit_rate": 0.95432,
+   "cpu_cache_hit_rate": 0.01204,
+   "external_cache_hit_rate": 0.01204,
+   "overall_cache_hit_rate": 0.96636,
+   "prefix_cache_hits": null,
+   "prefix_cache_queries": null,
+   "external_prefix_cache_hits": null,
+   "external_prefix_cache_queries": null,
+   "cached_tokens_by_source": {
+    "device": 415583232,
+    "host": 5242880
+   },
+   "frontend_cache_hit_rate": null,
+   "router_kv_hit_rate": null,
+   "router_shared_cache_hit_rate": null,
+   "frontend_cached_tokens": null,
+   "frontend_input_tokens": null
+  },
+  "kv_cache": {
+   "gpu_usage_pct": 0.24,
+   "gpu_total_tokens": 1342439424,
+   "cpu_usage_pct": 0.3916,
+   "cpu_used_tokens": 13139968,
+   "cpu_total_tokens": 33554944
+  },
+  "kv_offload": {
+   "bytes_gpu_to_cpu": null,
+   "bytes_cpu_to_gpu": null,
+   "time_gpu_to_cpu": null,
+   "time_cpu_to_gpu": null,
+   "bandwidth_gpu_to_cpu_bytes_per_second": null,
+   "bandwidth_cpu_to_gpu_bytes_per_second": null
+  },
+  "tokens": {
+   "prompt_total": 435475050,
+   "generation_total": 1680646,
+   "requests_completed": 1717,
+   "prompt_by_source": {
+    "gpu_cache_hit": 415583232,
+    "cpu_or_external_cache_hit": 5242880,
+    "computed": 7323817,
+    "raw": {
+     "device": 415583232,
+     "host": 5242880
+    }
+   }
+  },
+  "sources": []
+ },
+ "kv_cache_pool_tokens": 1342439424
+}

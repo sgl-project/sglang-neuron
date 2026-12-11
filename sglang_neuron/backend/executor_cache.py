@@ -34,8 +34,10 @@ again.
 The wrapped methods' sources, and those of the methods whose protocol the cache relies on (``Executor.__call__``: the
 order of the three, the tensor dumper and the copy-back map; ``_allocate_output``: an aliased output is its input's
 prepared tensor; ``_process_outputs``: an output is returned as allocated unless its dtype is restored), are checked
-against the torch-neuronx build this was written for (torch_pins.TORCH_NEURONX_BUILD): on another build the cache
-refuses to install, naming the method, rather than skip checks that build may have changed.
+against the torch-neuronx builds this was validated on (``_BUILDS``: the SDK 2.33 line the release ran,
+torch_pins.TORCH_NEURONX_BUILD, and the SDK 2.34 build): all of one build's sources must match, and on any other build
+the cache refuses to install, naming the methods, rather than skip checks that build may have changed. The matched
+build also decides the one per-input preparation rule that differs between them (``_prepare_one``).
 
 Once an executor has prepared a call's inputs, it hands its NEFF cache key to this thread's next submit
 (``submitting``): ``Executor.__call__`` then allocates the outputs and calls ``execute_compiled_graph``, so a
@@ -53,16 +55,40 @@ from sglang_neuron.backend import spmd_check, torch_pins
 
 logger = logging.getLogger(__name__)
 
-# md5 of each wrapped method's dedented source in torch_pins.TORCH_NEURONX_BUILD
-_SOURCES = {
-    "_prepare_inputs": "854811810186d81c4a61e9e0b87f473b",
-    "_validate_copy_back_targets": "75186816b9e63cf3bb82c293d031a692",
-    "_writeback_shadowed_aliases": "5bc1bbe059d51113e776c49a5c071f07",
-    # not wrapped: the call protocol the cache relies on
-    "__call__": "5b2ca9388610897872693f4590e0a7ab",
-    "_allocate_output": "74c8f1351a8bec153bbb27191a4cb30d",
-    "_process_outputs": "d83d5d1cd4586794123effd230c90ad5",
+# per torch-neuronx build the cache was validated on: the md5 of each wrapped method's dedented source, and of the methods
+# whose call protocol it relies on (not wrapped: __call__, _allocate_output, _process_outputs)
+_BUILDS = {
+    # SDK 2.33: torch_pins.TORCH_NEURONX_BUILD (2.14.3.0.2115+149b6fca1), the same sources as the release container's
+    # 2.14.3.0.1+b1b6c66
+    "2.14.3.0": {
+        "_prepare_inputs": "854811810186d81c4a61e9e0b87f473b",
+        "_validate_copy_back_targets": "75186816b9e63cf3bb82c293d031a692",
+        "_writeback_shadowed_aliases": "5bc1bbe059d51113e776c49a5c071f07",
+        "__call__": "5b2ca9388610897872693f4590e0a7ab",
+        "_allocate_output": "74c8f1351a8bec153bbb27191a4cb30d",
+        "_process_outputs": "d83d5d1cd4586794123effd230c90ad5",
+    },
+    # SDK 2.34: 2.14.3.1.4+c2c6277. _prepare_inputs prepares only the inputs torch_neuronx._C._graph_inputs_to_prepare
+    # lists (exactly those its _prepare_input changes: CPU, non-contiguous, 64-bit / complex128, not an exact Tensor or
+    # Parameter, the same conditions as _prepare_one) and adds one rule (an int64 [..., 1] input with stride(-1) != 1
+    # is cloned contiguous before the int32 view); _validate_copy_back_targets gets a cached-plan fast path;
+    # _writeback_shadowed_aliases skips a result that is the caller's own tensor; __call__ hands plain-tensor views of
+    # subclass inputs (identity for exact Tensors and Parameters) and restores traced output devices only under
+    # TORCH_NEURONX_RETAIN_DEVICE_MODE=1. The call order (validate, prepare, allocate, execute_compiled_graph by module
+    # attribute, process, writeback) is unchanged.
+    "2.14.3.1": {
+        "_prepare_inputs": "f5712a26b54c2b604157ad1d326f8cf0",
+        "_validate_copy_back_targets": "9747112abcf2a04e8dcc91731c7b7048",
+        "_writeback_shadowed_aliases": "b8f73cc99415b95b7ed724b93bbfb592",
+        "__call__": "c8b358ce4dd6f5252062211d8ebe707d",
+        "_allocate_output": "74c8f1351a8bec153bbb27191a4cb30d",
+        "_process_outputs": "d83d5d1cd4586794123effd230c90ad5",
+    },
 }
+# the builds whose _prepare_input clones an int64 [..., 1] input with stride(-1) != 1 before the int32 view
+_INT64_LAST_DIM_CLONE_BUILDS = frozenset({"2.14.3.1"})
+# the installed build's key in _BUILDS (install / check_call_protocol), None before
+_build = [None]
 _installed = False
 # bumped by invalidate(): an executor whose caches were filled under an older generation drops them at its next call,
 # and a direct submit bound under one binds again (backend.direct_submit reads this list)
@@ -90,6 +116,25 @@ def _md5(cls, name: str) -> str:
     return torch_pins.source_md5_or_empty(cls.__dict__.get(name))
 
 
+def pinned(name: str) -> frozenset:
+    """Every validated build's md5 of Executor.``name``."""
+    return frozenset(sources[name] for sources in _BUILDS.values())
+
+
+def matched_build(cls) -> tuple:
+    """(the key of the build in _BUILDS whose every source ``cls`` has, or None; the names that differ from the
+    closest build when none matches)."""
+    found = {name: _md5(cls, name) for name in next(iter(_BUILDS.values()))}
+    best = None
+    for key, sources in _BUILDS.items():
+        changed = [name for name, want in sources.items() if found[name] != want]
+        if not changed:
+            return key, []
+        if best is None or len(changed) < len(best):
+            best = changed
+    return None, best
+
+
 def _dump_policy_set() -> bool:
     import os
 
@@ -114,7 +159,7 @@ def _same_storage(inp, prepared) -> bool:
 
 def _prepare_one(executor, inp, index: int, device_str: str, disable_cpu_autocopy: bool):
     """One input of torch-neuronx's Executor._prepare_inputs (its loop body without the weight-layout relayout, which
-    the caller leaves to the original)."""
+    the caller leaves to the original), as the installed build prepares it (``_INT64_LAST_DIM_CLONE_BUILDS``)."""
     import torch
 
     if not isinstance(inp, torch.Tensor):
@@ -129,6 +174,8 @@ def _prepare_one(executor, inp, index: int, device_str: str, disable_cpu_autocop
     if not tensor.is_contiguous():
         tensor = tensor.contiguous()
     if tensor.dtype in executor.INT_64_TO_32:
+        if _build[0] in _INT64_LAST_DIM_CLONE_BUILDS and tensor.dim() and tensor.shape[-1] == 1 and tensor.stride(-1) != 1:
+            tensor = tensor.clone(memory_format=torch.contiguous_format)
         if tensor.dim() == 0:
             tensor = tensor.reshape(1).view(executor.INT_64_TO_32[tensor.dtype])
         else:
@@ -264,9 +311,9 @@ def check_call_protocol() -> None:
     ``torch_neuronx._C.execute_compiled_graph`` by module attribute, which backend.device_io.add_pre_execute wraps."""
     from torch_neuronx.neuron_dynamo_backend.executor import Executor
 
-    if _md5(Executor, "__call__") != _SOURCES["__call__"]:
-        raise RuntimeError("torch-neuronx's Executor.__call__ differs from the build the plugin's pre-execute hook "
-                           f"was written for (torch-neuronx {torch_pins.TORCH_NEURONX_BUILD}: it calls "
+    if _md5(Executor, "__call__") not in pinned("__call__"):
+        raise RuntimeError("torch-neuronx's Executor.__call__ differs from the builds the plugin's pre-execute hook "
+                           f"was validated on (torch-neuronx {', '.join(_BUILDS)}: it calls "
                            "torch_neuronx._C.execute_compiled_graph by module attribute); re-validate "
                            "sglang_neuron/backend/device_io.add_pre_execute against this torch-neuronx")
 
@@ -278,14 +325,15 @@ def install() -> None:
         return
     from torch_neuronx.neuron_dynamo_backend.executor import Executor
 
-    changed = [name for name, want in _SOURCES.items() if _md5(Executor, name) != want]
-    if changed:
-        raise RuntimeError(f"torch-neuronx's Executor.{', Executor.'.join(changed)} differ from the build the "
-                           f"plugin's executor binding cache was written for (torch-neuronx "
-                           f"{torch_pins.TORCH_NEURONX_BUILD}); re-validate sglang_neuron/backend/executor_cache.py "
-                           "against this torch-neuronx")
+    build, changed = matched_build(Executor)
+    if build is None:
+        raise RuntimeError(f"torch-neuronx's Executor.{', Executor.'.join(changed)} differ from the builds the "
+                           f"plugin's executor binding cache was validated on (torch-neuronx {', '.join(_BUILDS)}; "
+                           f"the release pin {torch_pins.TORCH_NEURONX_BUILD}); re-validate "
+                           "sglang_neuron/backend/executor_cache.py against this torch-neuronx")
+    _build[0] = build
     Executor._prepare_inputs = _announcing(_prepare_inputs(Executor._prepare_inputs))
     Executor._validate_copy_back_targets = _validate_copy_back_targets(Executor._validate_copy_back_targets)
     Executor._writeback_shadowed_aliases = _writeback_shadowed_aliases(Executor._writeback_shadowed_aliases)
     _installed = True
-    logger.info("[neuron] torch-neuronx executor binding cache installed")
+    logger.info("[neuron] torch-neuronx executor binding cache installed (torch-neuronx %s sources)", build)

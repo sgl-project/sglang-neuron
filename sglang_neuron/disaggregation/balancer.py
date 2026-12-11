@@ -835,7 +835,9 @@ def main(argv=None) -> None:
                     ", ".join(loopback))
     backends = Backends(args.prefill, args.bootstrap_port, args.decode, args.timeout_s, retry=not args.no_retry)
     trace = Trace(args.trace_file) if args.trace_file else None
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    # timeout_keep_alive > the AgentX client (aiperf) keep-alive of 300 s: with uvicorn's default 5 s an idle pooled
+    # connection is closed while the client starts the next request on it ("Can not write request body", agxA 02:35)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", timeout_keep_alive=600)
 
 
 if __name__ == "__main__":

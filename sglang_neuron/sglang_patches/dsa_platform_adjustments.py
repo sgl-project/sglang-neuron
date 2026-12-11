@@ -136,8 +136,10 @@ def skip_providers() -> None:
     from sglang_neuron.models import catalog
 
     for arch, spec in sorted(catalog.MODELS.items()):
+        # the providers are registered under SGLang's name of the architecture (a config may normalize the checkpoint's:
+        # DeepseekV41ForCausalLM -> DeepseekV4ForCausalLM, ModelSpec.sglang_architecture)
         for module, name in spec.skipped_override_providers:
-            drop_overrides([arch], module, name, dropped=None)
+            drop_overrides([spec.sglang_architecture or arch], module, name, dropped=None)
 
 
 def register(registry, around) -> None:

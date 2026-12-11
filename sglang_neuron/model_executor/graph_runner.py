@@ -1664,6 +1664,29 @@ class StepPlan:
 _RUNTIME_ENTRY_POINTS = ("__init__", "run_prefill", "run_decode", "run_idle")
 
 
+def external_runtime_class(family) -> Optional[type]:
+    """The runtime class an external module supplies for a graph family (``decode`` or ``prefill``), or None.
+
+    ``SGLANG_NEURON_EXTERNAL_RUNTIME_<FAMILY>`` names it as ``package.module:Class``: a NeuronModelRuntime subclass kept
+    outside this tree (an external megakernel spec module's runtime, say), importable on the server's ``PYTHONPATH``.
+    It replaces the model's own runtime class for that family only; a megakernel's phase program still wins."""
+    import importlib
+    import os
+
+    if family is None:
+        return None
+    value = os.environ.get(f"SGLANG_NEURON_EXTERNAL_RUNTIME_{str(family).upper()}", "").strip()
+    if not value:
+        return None
+    module, sep, name = value.partition(":")
+    if not sep or not module or not name:
+        raise ValueError(f"SGLANG_NEURON_EXTERNAL_RUNTIME_{str(family).upper()}={value!r}: expected "
+                         "'package.module:Class'")
+    cls = getattr(importlib.import_module(module), name)
+    logger.info("[neuron] %s graphs run under the external runtime %s.%s", family, cls.__module__, cls.__qualname__)
+    return cls
+
+
 def runtime_class_of(sgl_model, runtime_class=None) -> type:
     """The runtime class a model's graphs run under: ``runtime_class`` when given (a megakernel's phase program names
     it), else NeuronModelRuntime or the subclass the model names (models.base.NeuronModel.runtime_class). Refused at

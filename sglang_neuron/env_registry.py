@@ -32,6 +32,14 @@ KNOBS: dict = {
     "SGLANG_NEURON_GLM52_POINT": CONFIG,
     "SGLANG_NEURON_GLM52_MTP_SYNTHETIC_AL": BENCHMARK,
     "SGLANG_NEURON_GLM52_ATTN_W8": CONFIG,
+    # an external runtime class per graph family (model_executor.graph_runner.external_runtime_class), and the graph
+    # families whose own weights are not loaded because such a runtime brings its own (models/host.py)
+    "SGLANG_NEURON_EXTERNAL_RUNTIME_DECODE": CONFIG,
+    "SGLANG_NEURON_EXTERNAL_RUNTIME_PREFILL": CONFIG,
+    "SGLANG_NEURON_SKIP_GRAPH_WEIGHTS": CONFIG,
+    # Hy4 (models/hy4): the staged runtime (runtime.py) and the sparse attention's per-rank key cap (model.py)
+    "SGLANG_NEURON_HY4_STAGED": CONFIG,
+    "SGLANG_NEURON_HY4_SPARSE_CAP": CONFIG,
     # the Kimi-K3 prompt cache on the PD prefill (--radix-cache-backend kimi-prompt, mem_cache/kimi_prompt_backend):
     # its host tier, keep_previous, the chunk ends and the read-back of each page copy of a hit
     "SGLANG_NEURON_KIMI_PROMPT_HOST_SLOTS": CONFIG,
@@ -65,6 +73,7 @@ KNOBS: dict = {
     # the kv_cp=1 PD prefill's token-major K pages (models/qwen35/config.KV_TM_ENV)
     "SGLANG_NEURON_QWEN35_KV_TM": CONFIG,
     "SGLANG_NEURON_QWEN35_HICACHE": CONFIG,
+    "SGLANG_NEURON_HY4_HICACHE": CONFIG,
     # Qwen3.5's kv_cp scatter (sglang_patches.kv_cp_scatter): the posted-batch descriptor bound and drain, and its
     # prep/send dump; the model runtime's state dump (models/qwen35/runtime.py)
     "SGLANG_NEURON_QWEN35_SCATTER_MAX_DESCS": DEBUG,
@@ -81,6 +90,11 @@ KNOBS: dict = {
     "SGLANG_NEURON_HICACHE_ASYNC_LOAD": CONFIG,
     "SGLANG_NEURON_HICACHE_STATS": DEBUG,
     "SGLANG_NEURON_HICACHE_VERIFY": DEBUG,
+    "SGLANG_NEURON_HICACHE_INJECT_FILE": DEBUG,
+    "SGLANG_NEURON_HICACHE_MALLOC_PROBE_FILE": DEBUG,
+    "SGLANG_NEURON_HICACHE_TRACE_FRAMES": DEBUG,
+    "SGLANG_NEURON_HICACHE_MAX_BATCH_OPS": CONFIG,
+    "SGLANG_NEURON_HICACHE_BATCH_RETRIES": CONFIG,
     # the HBM the recurrent-state radix checkpoint store leaves free (mem_cache/state_checkpoint_pool.RESERVE_ENV)
     "SGLANG_NEURON_STATE_CKPT_RESERVE_GB": CONFIG,
     # the in-flight bound (backend.device_io), which the giga-kernel decode's result lag takes as its lag

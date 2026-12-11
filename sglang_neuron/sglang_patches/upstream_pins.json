@@ -4,6 +4,7 @@
   "sglang.srt.arg_groups.model_hook:handle_model_specific_adjustments": "a735fb8d579c5fb17e107828e2546b4b",
   "sglang.srt.arg_groups.model_override_base:register_model_override": "bf7aa0e50717341ab9366df48f389e88",
   "sglang.srt.arg_groups.model_overrides.deepseek_v2:_deepseek_family_overrides": "c6fecbf5dc163bc98b84c347007030db",
+  "sglang.srt.arg_groups.model_overrides.deepseek_v4:_deepseek_v4_overrides": "e6d608a5bfb66b208a2118c78dd28337",
   "sglang.srt.arg_groups.model_overrides.kimi_k3:_kimi_k3_overrides": "49629ef20d9554695cf12182d8051ac5",
   "sglang.srt.arg_groups.overrides:_dsa_kv_cache_dtype_default": "b6093588a95612563d228bb833a8c5ec",
   "sglang.srt.arg_groups.overrides:_dsa_split_backend_resolution": "ab1fd73de37548c9c423a3c1958f75eb",
@@ -84,6 +85,8 @@
   "sglang.srt.mem_cache.kv_cache_configurator:KVCacheConfigurator._req_pool_rows": "5b99c530792d8fcb8bec76372acf4cf1",
   "sglang.srt.mem_cache.kv_cache_configurator:KVCacheConfigurator.configure": "26002a8418c48534b2ae0f4dc60a703e",
   "sglang.srt.mem_cache.kv_cache_configurator:KVCacheConfigurator.resolve_max_num_reqs": "41e017d4d8774a9c3a61153ad045bafc",
-  "sglang.srt.mem_cache.memory_pool:MLATokenToKVPool.__init__": "fac79714f82b8c24eb4ac110be55114f"
+  "sglang.srt.mem_cache.memory_pool:MLATokenToKVPool.__init__": "fac79714f82b8c24eb4ac110be55114f",
+  "sglang.srt.disaggregation.decode:DecodeTransferQueue.pop_transferred_with_outcomes": "eefc7913311dd1a015b87b20faaf3de6",
+  "sglang.srt.disaggregation.decode:DecodeTransferQueue._do_release": "8d3d458c315a9655797545f857552edd"
  }
 }

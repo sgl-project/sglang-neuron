@@ -243,3 +243,6 @@ artifacts/
 # OS cruft and local agent state
 .DS_Store
 .omc/
+
+# DeepSeek-V4.1 PD site settings (addresses, instance ids): tools/dsv41/pd/pd.env.example is the template
+tools/dsv41/pd/pd.env

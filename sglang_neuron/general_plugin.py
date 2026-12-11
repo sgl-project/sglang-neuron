@@ -871,7 +871,12 @@ def _one_request_per_prefill(original_fn, self, req, has_chunked_req, *args, **k
     """A prefill forward runs one request: the adder stops after the first, and admits nothing beside a chunked
     request."""
     from sglang.srt.managers.schedule_policy import AddReqResult
+    from sglang_neuron.models import catalog
 
+    spec = catalog.served_spec()
+    if spec is not None and spec.batched_prefill:
+        # the model's own worker runs a prefill of several requests (catalog.ModelSpec.batched_prefill)
+        return original_fn(self, req, has_chunked_req, *args, **kwargs)
     if self.can_run_list or has_chunked_req:
         return AddReqResult.OTHER
     return original_fn(self, req, has_chunked_req, *args, **kwargs)
@@ -881,6 +886,11 @@ def _preempt_only_for_an_admitted_request(original_fn, self, req, *args, **kwarg
     """Preempt only for a request _one_request_per_prefill will admit: the pass's first, with no chunked request in
     the pass. Priority preemption frees running requests' KV, and the scheduler requeues them either way, so
     preempting for a request the pass then refuses would only make those requests recompute their prefill."""
+    from sglang_neuron.models import catalog
+
+    spec = catalog.served_spec()
+    if spec is not None and spec.batched_prefill:
+        return original_fn(self, req, *args, **kwargs)
     if self.can_run_list or getattr(self, "carries_chunked_req", False):
         return False
     return original_fn(self, req, *args, **kwargs)

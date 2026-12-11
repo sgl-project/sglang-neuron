@@ -26,6 +26,9 @@ DECODE_TARGETS = (
     (_NIXL, "NixlKVManager.build_receiver_registration_message"),
     (_COMMON, "CommonKVManager._resolve_rank_mapping"),
     (_DECODE, "DecodePreallocQueue._transfer_page_indices"),
+    # the GK slot quarantine (dsv41serve.worker): concluded transfers and released failed / aborted ones
+    (_DECODE, "DecodeTransferQueue.pop_transferred_with_outcomes"),
+    (_DECODE, "DecodeTransferQueue._do_release"),
 )
 PREFILL_TARGETS = (
     (_UTILS, "get_pd_kv_layout"),

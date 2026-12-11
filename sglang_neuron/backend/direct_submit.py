@@ -78,12 +78,16 @@ logger = logging.getLogger(__name__)
 
 # the steps after a bind that still take the full path and must hand the executor the list a direct step builds
 SHADOW_STEPS = 64
-# md5 of the dedented source in torch_pins.TORCH_NEURONX_BUILD
+# md5s of the dedented source in the torch-neuronx builds the direct submit was validated on: torch_pins.TORCH_NEURONX_BUILD
+# (SDK 2.33, 2.14.3.0) and 2.14.3.1.4+c2c6277 (SDK 2.34)
 _SOURCES = {
-    # the layer the direct submit replaces: self._get_executor()(*inputs)
-    "NeuronOutputCode.__call__": "648a3daec1332acc054d6e0a4bdaca9f",
-    # defines fallback_wrapper, the boxed function AOTAutograd calls: its AutoCompile checks and the eager fallback
-    "neuron_backend_fx_compiler": "1757e48221ab666f6919de4f1a622471",
+    # the layer the direct submit replaces: self._get_executor()(*inputs) (the same source in both builds)
+    "NeuronOutputCode.__call__": frozenset({"648a3daec1332acc054d6e0a4bdaca9f"}),
+    # defines fallback_wrapper, the boxed function AOTAutograd calls: its AutoCompile checks and the eager fallback.
+    # 2.14.3.1 adds, before fallback_wrapper, the op-contract graph rule (a graph that graph_runs_in_eager runs as
+    # gm.forward, logged "Op contract graph rule ...") and passes compiler_args / output_devices to the executor;
+    # fallback_wrapper itself is the same source
+    "neuron_backend_fx_compiler": frozenset({"1757e48221ab666f6919de4f1a622471", "1ce25daa8c5065b44dad2183f06c4a84"}),
 }
 _LOG_EVERY = 1000  # a step that takes the full path is logged at its first and every _LOG_EVERY-th occurrence
 
@@ -135,7 +139,7 @@ def install() -> str:
     found = {"NeuronOutputCode.__call__": torch_pins.source_md5_or_empty(
                  cache_artifact.NeuronOutputCode.__dict__.get("__call__")),
              "neuron_backend_fx_compiler": torch_pins.source_md5_or_empty(backend.neuron_backend_fx_compiler)}
-    changed = [name for name, want in _SOURCES.items() if found[name] != want]
+    changed = [name for name, want in _SOURCES.items() if found[name] not in want]
     if changed:
         reasons.append(f"torch-neuronx's {', '.join(changed)} differ from {torch_pins.TORCH_NEURONX_BUILD}'s")
     codes = [c for c in backend.neuron_backend_fx_compiler.__code__.co_consts

@@ -142,6 +142,13 @@ class ModelSpec:
     # upstream SGLang's attention override providers of the architecture, as (module, function), that declare nothing
     # for it on Neuron: the model's graphs run its attention (sglang_patches.dsa_platform_adjustments.skip_providers)
     skipped_override_providers: tuple = ()
+    # a prefill forward may run several requests (general_plugin._one_request_per_prefill keeps one otherwise): a model
+    # whose own worker runs every prefill (the DeepSeek-V4.1 GK server, whose prompts run through its decode engine
+    # together)
+    batched_prefill: bool = False
+    # SGLang's name of the architecture when its config normalizes the checkpoint's (the key SGLang's override registry
+    # and model registry use; e.g. DeepseekV41ForCausalLM -> DeepseekV4ForCausalLM), "" when it is the catalog key
+    sglang_architecture: str = ""
 
 
 @dataclass(frozen=True)
@@ -240,6 +247,19 @@ MODELS = {
     # writes the prefill's KV into the decode kernel's own caches. The decode also runs on SGLang's fake KV transfer,
     # measured alone, and refuses every other backend (launch._decode_problems).
     # The MXFP4 checkpoint is a Quark export, which each role's graphs load themselves.
+    "HYV4ForCausalLM": ModelSpec(package="sglang_neuron.models.hy4",
+                                 kv_cache_dtypes=("auto", "bf16", "bfloat16"),
+                                 quantizations=("compressed-tensors",),
+                                 page_sizes=(1024, 2048, 512),
+                                 launch_settings=(LaunchSetting(
+                                     "UNSAFE_FP8FNCAST", "1",
+                                     "Hy4's NKI kernels read the FP8 experts as trn2's e4m3 (values halved to at most "
+                                     "224 at load, models/hy4/weights.py)"),),
+                                 # the checkpoint's DFly drafter under SGLang's DFLASH scheduling (models/hy4/dfly.py)
+                                 speculative_algorithms=("DFLASH",),
+                                 # the PD decode's HiCache host tier over the store (models/hy4/kv.py Hy4HostPool)
+                                 decode_hicache_env="SGLANG_NEURON_HY4_HICACHE",
+                                 owns_dsa_attention=True),
     "GlmMoeDsaForCausalLM": ModelSpec(
         package="sglang_neuron.models.glm52",
         kv_cache_dtypes=("auto", "bf16", "bfloat16"),
@@ -297,6 +317,20 @@ MODELS = {
         skipped_override_providers=(("sglang.srt.arg_groups.model_overrides.kimi_k3", "_kimi_k3_overrides"),),
         launch_hooks="sglang_neuron.models.kimi_k3.launch",
     ),
+    # DeepSeek-V4.1-Flash (the real checkpoint; SGLang normalizes the architecture to DeepseekV4ForCausalLM, served by
+    # the external model package dsv41serve): the prefill family on the dsv41cp engine (Hy4's TP4 x CP16 layout, its
+    # stores = the pool's pages), the decode family on the hand-written GK (dsv41gk.runtime_core.DSv41GKCore, 64 ranks
+    # at LNC2, 16 slots, DSPARK drafts in the engine); --disaggregation-mode picks the families (PD: kv_handoff's P3
+    # push into the GK's slot caches). Launch rules: dsv41serve.launch (text only, the package's own pools; SGLang's
+    # DeepSeek-V4 override provider declares nothing for it on Neuron).
+    "DeepseekV41ForCausalLM": ModelSpec(package="dsv41serve", kv_cache_dtypes=("auto", "bf16", "bfloat16"),
+                                        speculative_algorithms=("DSPARK",), device_samplers=("greedy", "temperature", "topk_topp"),
+                                        batched_prefill=True, kv_handoff="dsv41serve.handoff", page_sizes=(128, 512),
+                                        launch_hooks="dsv41serve.launch", sglang_architecture="DeepseekV4ForCausalLM",
+                                        quantizations=("fp8",),
+                                        skipped_override_providers=(
+                                            ("sglang.srt.arg_groups.model_overrides.deepseek_v4",
+                                             "_deepseek_v4_overrides"),)),
 }
 
 
