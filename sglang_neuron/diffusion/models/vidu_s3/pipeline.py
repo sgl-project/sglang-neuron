@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 #: TP sizes for Mini: the attention's 32 heads and T5Gemma's 8 KV heads split evenly.
 _MINI_TP_SIZES = (1, 2, 4, 8)
+_MINI_HEADS = 32
 
 patches.install()
 if not envs.SGLANG_NEURON_VIDU_S3_EAGER:
@@ -38,10 +39,12 @@ class NeuronViduS3PipelineConfig(ViduS3PipelineConfig):
         tp = server_args.tp_size or 1
         if variant.endswith("-pro"):
             raise ValueError("Vidu S3 on Neuron serves the Mini variants (avatar-mini, editing-mini); Pro is not ported")
-        # Every rank is a TP rank: the refiner's sequence-parallel exchange needs NCCL, and T5Gemma's 8 KV heads fold
-        # over the TP group, so TP divides 8.
-        if num_gpus != tp or tp not in _MINI_TP_SIZES:
-            raise ValueError(f"Vidu S3 Mini on Neuron runs --num-gpus N --tp-size N with N in {_MINI_TP_SIZES}; "
+        # TP shards the DiTs (and folds T5Gemma, whose 8 KV heads bound it); the rest of the world is SGLang's Ulysses
+        # group, which splits each TP rank's heads.
+        ulysses = num_gpus // tp
+        if tp not in _MINI_TP_SIZES or num_gpus % tp or (_MINI_HEADS // tp) % ulysses:
+            raise ValueError(f"Vidu S3 Mini on Neuron runs --tp-size T in {_MINI_TP_SIZES} and --num-gpus T x U, U "
+                             f"splitting the {_MINI_HEADS // max(tp, 1)} heads per TP rank; "
                              f"got --num-gpus {num_gpus} --tp-size {tp}")
         # SGLang's check (fba287ba) allows Mini only on 1, 2 or 4 GPUs; the rest of it applies as is.
         server_args.num_gpus = min(num_gpus, 4)

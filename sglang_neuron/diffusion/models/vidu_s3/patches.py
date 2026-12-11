@@ -33,6 +33,11 @@ _REFINER_CUDA_CHECK = (
     '    if self.device.type != "cuda":\n'
     '        raise ValueError("Refiner requires a CUDA device")\n'
 )
+#: Its sequence-parallel exchange is all-to-all over the CP group, which the Neuron process group runs too.
+_REFINER_NCCL_CHECK = (
+    "    elif dist.get_backend(cp_group) != dist.Backend.NCCL:\n"
+    '        raise ValueError("Refiner requires an NCCL CP group")\n'
+)
 _VAE_MODULE = "sglang.multimodal_gen.runtime.models.vaes.vidu_s3"
 #: TileEncodeGraphs.usable at fba287ba.
 _VAE_USABLE_MD5 = "dcc20ba837f13914c0547cf132fab092"
@@ -89,14 +94,15 @@ def _install_torch_rope() -> None:
 
 
 def _install_refiner_any_device() -> None:
-    """Drop the refiner's CUDA-only device check; the rest of its __init__ is device-agnostic."""
+    """Drop the refiner's CUDA-only device and NCCL checks; the rest of its __init__ is device-agnostic."""
     module = importlib.import_module(_REFINER_MODULE)
     cls = module.ViduS3DenseRefiner
     init = cls.__init__
     source_guard.check(init, _REFINER_INIT_MD5, f"{_REFINER_MODULE}.ViduS3DenseRefiner.__init__", __name__)
     source = textwrap.dedent(inspect.getsource(init))
     # Compiled at module level, a zero-argument super() has no __class__ cell.
-    for old, new in ((_REFINER_CUDA_CHECK, ""), ("super().__init__()", "super(ViduS3DenseRefiner, self).__init__()")):
+    for old, new in ((_REFINER_CUDA_CHECK, ""), (_REFINER_NCCL_CHECK, ""),
+                     ("super().__init__()", "super(ViduS3DenseRefiner, self).__init__()")):
         if source.count(old) != 1:
             raise RuntimeError(f"ViduS3DenseRefiner.__init__: {old.strip()!r} occurs {source.count(old)} times")
         source = source.replace(old, new)

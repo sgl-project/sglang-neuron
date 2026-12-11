@@ -24,6 +24,7 @@ def _parse() -> argparse.Namespace:
     p.add_argument("--variant", required=True, choices=("editing-mini", "avatar-mini", "editing-pro", "avatar-pro"))
     p.add_argument("--num-gpus", type=int, default=4)
     p.add_argument("--tp-size", type=int, default=None)
+    p.add_argument("--ulysses-degree", type=int, default=None, help="sequence-parallel ranks per TP rank")
     p.add_argument("--video", help="Editing: the source video")
     p.add_argument("--image", help="Avatar: the portrait")
     p.add_argument("--audio", help="Avatar: the driving audio")
@@ -51,6 +52,8 @@ def main() -> None:
     server_kwargs = dict(model_path=args.model_path, model_variant=args.variant, num_gpus=args.num_gpus)
     if args.tp_size:
         server_kwargs["tp_size"] = args.tp_size
+    if args.ulysses_degree:
+        server_kwargs.update(sp_degree=args.ulysses_degree, ulysses_degree=args.ulysses_degree)
     if args.bf16:
         server_kwargs["component_precisions"] = {"transformer": "bf16", "transformer_2": "bf16"}
     generator = DiffGenerator.from_pretrained(**server_kwargs)
