@@ -20,6 +20,9 @@ from sglang_neuron.diffusion.models.vidu_s3 import VIDU_S3_HF_ID, patches
 
 logger = logging.getLogger(__name__)
 
+#: TP sizes for Mini: the attention's 32 heads and T5Gemma's 8 KV heads split evenly.
+_MINI_TP_SIZES = (1, 2, 4, 8)
+
 patches.install()
 
 
@@ -28,18 +31,21 @@ class NeuronViduS3PipelineConfig(ViduS3PipelineConfig):
     """SGLang's Vidu S3 config with the Neuron layout: the plugin places every component itself."""
 
     def validate_server_args(self, server_args):
-        # SGLang's check limits Mini to 1, 2 or 4 GPUs; here the TP group shards the DiTs' MLPs, and
-        # the rest of the world is SGLang's sequence-parallel (Ulysses) group, as upstream.
-        num_gpus = server_args.num_gpus
+        variant, num_gpus = server_args.model_variant, server_args.num_gpus
         tp = server_args.tp_size or 1
-        saved = server_args.num_gpus
-        server_args.num_gpus = 4 if num_gpus not in (1, 2, 4) else num_gpus
+        if variant.endswith("-pro"):
+            raise ValueError("Vidu S3 on Neuron serves the Mini variants (avatar-mini, editing-mini); Pro is not ported")
+        # Every rank is a TP rank: the refiner's sequence-parallel exchange needs NCCL, and T5Gemma's 8 KV heads fold
+        # over the TP group, so TP divides 8.
+        if num_gpus != tp or tp not in _MINI_TP_SIZES:
+            raise ValueError(f"Vidu S3 Mini on Neuron runs --num-gpus N --tp-size N with N in {_MINI_TP_SIZES}; "
+                             f"got --num-gpus {num_gpus} --tp-size {tp}")
+        # SGLang's check (fba287ba) allows Mini only on 1, 2 or 4 GPUs; the rest of it applies as is.
+        server_args.num_gpus = min(num_gpus, 4)
         try:
             super().validate_server_args(server_args)
         finally:
-            server_args.num_gpus = saved
-        if num_gpus % tp:
-            raise ValueError(f"Vidu S3 on Neuron: --num-gpus {num_gpus} is not a multiple of --tp-size {tp}")
+            server_args.num_gpus = num_gpus
 
     def extra_dit_components(self, server_args):
         # Both DiTs stay on the device; SGLang's memory policy (sized for one GPU) does not apply.

@@ -6,6 +6,8 @@
 - the video VAE's tile CUDA graphs skipped off CUDA (``TileEncodeGraphs.usable`` asks CUDA first, which a CPU torch
   build cannot answer);
 - the refiner's per-frame noise drawn on the host (torch-neuronx has no seeded device generator);
+- the Avatar audio encoders (DAC, wav2vec2) kept on the host: SGLang encodes audio chunks in worker threads, which do
+  not inherit inference mode, and slicing a Neuron inference tensor there raises;
 - T5Gemma folded over the TP group rather than the whole replica (its 8 KV heads do not split over 16 or 32 ranks;
   each TP group encodes the prompt for itself);
 - the Mini DiTs loaded in BF16 with their attention sharded over the TP group (``tp_attention``).
@@ -50,6 +52,12 @@ _REFINER_NOISE = (
     ("device=self.device,", 'device="cpu",'),
     ("frame.copy_(0.5 * frame + 0.5 * noise)", "frame.copy_(0.5 * frame + 0.5 * noise.to(frame.device))"),
 )
+#: ViduS3AudioLoader.load_customized at fba287ba.
+_AUDIO_LOADER_MD5 = "d414b260be375de8afb8f1afa97764b5"
+_AUDIO_ON_HOST = (
+    ("server_args.explicit_residency_mode(component_name) is None", "True"),
+    ('get_local_torch_device() if self._native_load_manages_placement else "cpu"', '"cpu"'),
+)
 #: ViduS3TextLoader.load_customized at fba287ba.
 _TEXT_LOADER_MD5 = "fbd02d9abb1ce32d8898ff7dffb03522"
 _TEXT_FOLD = "model.shard_projections(get_replica_group())"
@@ -67,6 +75,7 @@ def install() -> None:
     _install_bf16_tp_attention()
     _install_text_encoder_tp_fold()
     _install_refiner_host_noise()
+    _install_audio_encoders_on_host()
     _installed = True
 
 
@@ -154,3 +163,11 @@ def _install_refiner_host_noise() -> None:
     source_guard.check(infer, _REFINER_INFER_MD5, f"{_REFINER_MODULE}.ViduS3DenseRefiner.infer", __name__)
     rebuilt = source_guard.with_substitutions(inspect.unwrap(infer), _REFINER_NOISE, decorators=("@torch.inference_mode()\n",))
     cls.infer = torch.inference_mode()(rebuilt)
+
+
+def _install_audio_encoders_on_host() -> None:
+    cls = importlib.import_module(_LOADER_MODULE).ViduS3AudioLoader
+    load_customized = cls.load_customized
+    source_guard.check(load_customized, _AUDIO_LOADER_MD5, f"{_LOADER_MODULE}.ViduS3AudioLoader.load_customized",
+                       __name__)
+    cls.load_customized = source_guard.with_substitutions(load_customized, _AUDIO_ON_HOST)
