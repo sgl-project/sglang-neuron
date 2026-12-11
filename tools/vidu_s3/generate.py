@@ -37,6 +37,7 @@ def _parse() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--repeat", type=int, default=1, help="requests to run (the first one compiles)")
     p.add_argument("--output", required=True)
+    p.add_argument("--master-port", type=int, default=None, help="torch.distributed port (two servers on one host)")
     p.add_argument("--bf16", action="store_true", help="dequantize the INT8 DiTs to BF16 at load")
     return p.parse_args()
 
@@ -54,6 +55,8 @@ def main() -> None:
         server_kwargs["tp_size"] = args.tp_size
     if args.ulysses_degree:
         server_kwargs.update(sp_degree=args.ulysses_degree, ulysses_degree=args.ulysses_degree)
+    if args.master_port:
+        server_kwargs["master_port"] = args.master_port
     if args.bf16:
         server_kwargs["component_precisions"] = {"transformer": "bf16", "transformer_2": "bf16"}
     generator = DiffGenerator.from_pretrained(**server_kwargs)
