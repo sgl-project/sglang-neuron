@@ -43,34 +43,40 @@ def replicated(transposed: bool = True, dtype=DTYPE, quantized: bool = False) ->
     return SafetensorsWeightLoader(transform=transform)
 
 
-def head_rows(rows_per_rank: int, quantized: bool) -> SafetensorsWeightLoader:
+# The head loaders take ``rep``: each head on ``rep`` consecutive ranks where a layer has fewer heads than its attention
+# TP (a sparse layer's 32 at TP64), rank r holding head shard r // rep. The row-parallel o_proj is then divided by
+# rep, so the all-reduce sums each head's output once (a power of two: exact).
+
+
+def head_rows(rows_per_rank: int, quantized: bool, rep: int = 1) -> SafetensorsWeightLoader:
     """A column-parallel weight [out, in] split by heads: this rank's out rows, as [in, rows]."""
     return SafetensorsWeightLoader(transform=lambda slices, rank: _view(slices, quantized)[
-        rank * rows_per_rank:(rank + 1) * rows_per_rank, :].to(DTYPE).t())
+        rank // rep * rows_per_rank:(rank // rep + 1) * rows_per_rank, :].to(DTYPE).t())
 
 
-def head_cols(cols_per_rank: int, quantized: bool) -> SafetensorsWeightLoader:
-    """A row-parallel weight [H, in] split by heads: this rank's in columns, as [cols, H]."""
-    return SafetensorsWeightLoader(transform=lambda slices, rank: _view(slices, quantized)[
-        :, rank * cols_per_rank:(rank + 1) * cols_per_rank].to(DTYPE).t())
+def head_cols(cols_per_rank: int, quantized: bool, rep: int = 1) -> SafetensorsWeightLoader:
+    """A row-parallel weight [H, in] split by heads: this rank's in columns, as [cols, H] (divided by ``rep``)."""
+    return SafetensorsWeightLoader(transform=lambda slices, rank: (_view(slices, quantized)[
+        :, rank // rep * cols_per_rank:(rank // rep + 1) * cols_per_rank].float() / rep).to(DTYPE).t())
 
 
-def kv_b(heads: int, nope: int, v: int, part: str) -> SafetensorsWeightLoader:
+def kv_b(heads: int, nope: int, v: int, part: str, rep: int = 1) -> SafetensorsWeightLoader:
     """This rank's heads of ``kv_b_proj`` [heads x (nope + v), latent] as W_uk [heads, nope, latent] (``part``
     "k") or W_uv [heads, v, latent] ("v")."""
 
     def transform(slices, rank):
         per = nope + v
-        w = slices[0][rank * heads * per:(rank + 1) * heads * per, :].to(DTYPE).view(heads, per, -1)
+        shard = rank // rep
+        w = slices[0][shard * heads * per:(shard + 1) * heads * per, :].to(DTYPE).view(heads, per, -1)
         return (w[:, :nope] if part == "k" else w[:, nope:]).contiguous()
 
     return SafetensorsWeightLoader(transform=transform)
 
 
-def head_vector(per_rank: int) -> SafetensorsWeightLoader:
+def head_vector(per_rank: int, rep: int = 1) -> SafetensorsWeightLoader:
     """A per-head vector (the sinks) as this rank's heads, fp32."""
     return SafetensorsWeightLoader(transform=lambda slices, rank: slices[0][
-        rank * per_rank:(rank + 1) * per_rank].to(torch.float32))
+        rank // rep * per_rank:(rank // rep + 1) * per_rank].to(torch.float32))
 
 
 def vector(dtype=None) -> SafetensorsWeightLoader:

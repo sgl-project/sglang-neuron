@@ -7,7 +7,8 @@ MHA pool as one KV head of 288 channels, its first half in K and its second in V
 the sliding layers' in SGLang's window pool. Each head scores the latent through its slice of ``kv_b_proj`` folded
 into the query (absorbed MLA) and reads its values back out of the attended latent. The softmax carries a learned
 sink logit per head; the output is gated by ``sigmoid(gate_proj(x))``, projected
-out by the rank's columns of ``o_proj``, all-reduced and closed by ``post_proj_norm``.
+out by the rank's columns of ``o_proj``, all-reduced and closed by ``post_proj_norm``. At TP64 each of a sparse
+layer's 32 heads sits on two ranks (each with half its o_proj).
 
 **What a query reads.** A sliding layer's query attends to the 512 positions ending at its own. A sparse layer's runs
 the IndexPool: every 4-token group's indexer keys pool into one group key (written when the group completes, at the
@@ -253,9 +254,12 @@ class Attention(nn.Module):
         self.tp_group = get_attn_tp_group()
         self.attn_tp_group = groups.get_neuron_attn_tp_group()
         tp = self.attn_tp_group.world_size
-        if kind.num_heads % tp:
+        # a layer with fewer heads than the attention TP (a sparse layer's 32 at TP64) keeps each head on rep ranks
+        # (weights.head_rows: its o_proj divided by rep for the all-reduce)
+        rep = tp // kind.num_heads if tp > kind.num_heads and tp % kind.num_heads == 0 else 1
+        if (kind.num_heads * rep) % tp:
             raise ValueError(f"{kind.num_heads} heads of layer {layer_idx} do not shard over an attention TP of {tp}")
-        self.heads = heads = kind.num_heads // tp
+        self.heads = heads = kind.num_heads * rep // tp
         hidden, q_lora, latent = config.hidden_size, config.q_lora_rank, config.kv_lora_rank
         rope, nope, v = kind.qk_rope_head_dim, kind.qk_nope_head_dim, kind.v_head_dim
         # layer 0 is bf16 in the FP8 checkpoint; every later layer's q_b, gate and o projections are FP8 blocks
@@ -273,12 +277,12 @@ class Attention(nn.Module):
         self.post_norm = RMSNorm(hidden, config.rms_norm_eps)
         set_weight_loader(self.q_a, weights.replicated())
         set_weight_loader(self.kv_a, weights.replicated())
-        set_weight_loader(self.q_b, weights.head_rows(heads * kind.qk_head_dim, self.quantized))
-        set_weight_loader(self.gate, weights.head_rows(heads * v, self.quantized))
-        set_weight_loader(self.o, weights.head_cols(heads * v, self.quantized))
-        set_weight_loader(self.w_uk, weights.kv_b(heads, nope, v, "k"))
-        set_weight_loader(self.w_uv, weights.kv_b(heads, nope, v, "v"))
-        set_weight_loader(self.sinks, weights.head_vector(heads))
+        set_weight_loader(self.q_b, weights.head_rows(heads * kind.qk_head_dim, self.quantized, rep))
+        set_weight_loader(self.gate, weights.head_rows(heads * v, self.quantized, rep))
+        set_weight_loader(self.o, weights.head_cols(heads * v, self.quantized, rep))
+        set_weight_loader(self.w_uk, weights.kv_b(heads, nope, v, "k", rep))
+        set_weight_loader(self.w_uv, weights.kv_b(heads, nope, v, "v", rep))
+        set_weight_loader(self.sinks, weights.head_vector(heads, rep))
         self.register_buffer("inv_freq", ops.inv_freq(kind.rope_theta, rope), persistent=False)
         self.indexer = None if self.sliding else IndexPool(config)
         # bound by bind_kv_cache: the layer's K and V pool buffers as rows [slots, 288], each half of an MLA row

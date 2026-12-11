@@ -19,12 +19,14 @@ def check_layout(config, tp: int, ep: int, attn_dp: int) -> None:
     problems = []
     if attn_dp > 1:
         problems.append("DP attention is not served")
-    if tp != config.sparse.num_heads:
-        # the pool holds one KV head a rank (sglang_patches/hy4_flash_launch.py: the config's 32 KV heads over the TP)
-        problems.append(f"--tp-size {tp}: the KV pool holds one {config.sparse.num_heads}th of the config's KV heads a "
-                        f"rank, --tp-size {config.sparse.num_heads}")
+    if tp % config.sparse.num_heads:
+        # the pool holds one KV head a rank (sglang_patches/hy4_flash_launch.py: the config's 32 KV heads over the TP,
+        # replicated above 32)
+        problems.append(f"--tp-size {tp}: the KV pool holds one of the config's {config.sparse.num_heads} KV heads a "
+                        f"rank, --tp-size a multiple of {config.sparse.num_heads}")
     for what, kind in (("sparse", config.sparse), ("sliding", config.swa)):
-        if kind.num_heads % tp:
+        # fewer heads than ranks: each head on tp / heads ranks (attention.Attention)
+        if kind.num_heads % tp and tp % kind.num_heads:
             problems.append(f"{kind.num_heads} {what}-attention heads do not shard over --tp-size {tp}")
     if ep != tp:
         problems.append(f"--ep-size {ep}: the experts run whole on their rank, --ep-size {tp}")
