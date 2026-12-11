@@ -42,6 +42,10 @@ KNOBS: dict = {
     "SGLANG_NEURON_COMPILE_SPEEDUPS_DEBUG": CONFIG,
     # MiMo-V2: the converted FP8 experts kept on disk across launches (models/mimo_v2/experts_fp8._ExpertCache)
     "SGLANG_NEURON_MIMO_EXPERT_CACHE": CONFIG,
+    # MiMo-V2: which checkpoint expert each EP slot holds (models/mimo_v2/experts_placement), and the prefill's
+    # per-expert route counts for fitting one (tools/mimo_v2/expert_placement.py)
+    "SGLANG_NEURON_MIMO_EXPERT_PLACEMENT": CONFIG,
+    "SGLANG_NEURON_MIMO_ROUTE_STATS": DEBUG,
     # MiMo-V2: the decode MoE half kernel and the step's head kernels (models/mimo_v2/model.py)
     "SGLANG_NEURON_MIMO_KVDP": CONFIG,
     "SGLANG_NEURON_MIMO_SWA_MASK_VEC": CONFIG,

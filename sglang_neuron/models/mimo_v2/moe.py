@@ -45,6 +45,16 @@ class MiMoV2MoE(SparseMoE):
         super().__init__(hidden_size=hidden_size, num_experts=num_experts, top_k=top_k,
                          intermediate_size=intermediate_size, norm_topk_prob=norm_topk_prob, prefill=prefill)
         self.scaling = scaling
+        from sglang_neuron.models.mimo_v2 import experts_placement
+
+        # the checkpoint expert each slot holds (experts_placement); the router's rows and bias follow it
+        self.placement = experts_placement.layer_perm(layer_key, num_experts)
+        if self.placement is not None:
+            slots = self.local_experts
+            self.local_experts = [int(self.placement[s]) for s in slots]
+            perm = self.placement
+            set_weight_loader(self.router_weight, SafetensorsWeightLoader(
+                transform=lambda slices, rank: slices[0][...].index_select(0, perm).to(self.router_weight.dtype)))
         from sglang_neuron.parallel import groups as neuron_groups
         from sglang_neuron.parallel.state import STATE
 
@@ -55,6 +65,10 @@ class MiMoV2MoE(SparseMoE):
             self.dp_group = neuron_groups.get_dp_group()
             self.wide_ep_group = neuron_groups.get_wide_ep_group()
         self.expert_bias = nn.Parameter(torch.empty(num_experts, dtype=torch.float32))
+        if self.placement is not None:
+            perm = self.placement
+            set_weight_loader(self.expert_bias, SafetensorsWeightLoader(
+                transform=lambda slices, rank: slices[0][...].index_select(0, perm).to(torch.float32)))
         # "" for a bf16 checkpoint, else the experts' scale key (weight_scale: MXFP4, weight_scale_inv: FP8 blocks)
         self.expert_scale_suffix = expert_scale_suffix
         self.expert_tp_rank = _expert_tp_rank(self)
@@ -69,8 +83,11 @@ class MiMoV2MoE(SparseMoE):
             # unused, since an aggregated server's two graphs share one device copy of the weights
             self.router_wT = nn.Parameter(torch.empty(hidden_size, num_experts, dtype=torch.bfloat16),
                                           requires_grad=False)
+            perm = self.placement
             set_weight_loader(self.router_wT, SafetensorsWeightLoader(
-                transform=lambda slices, rank: slices[0][...].to(torch.bfloat16).t().contiguous()))
+                transform=lambda slices, rank: (
+                    slices[0][...] if perm is None else slices[0][...].index_select(0, perm))
+                .to(torch.bfloat16).t().contiguous()))
             self.fused = not prefill
         elif expert_scale_suffix:
             for p in (self.gate_up_weight, self.down_weight):

@@ -207,7 +207,13 @@ def make_fp8(moe, layer_key: str) -> None:
     memo = _Memo()
     experts = moe.local_experts
     # what decides a conversion's bytes (_ExpertCache); no cache without a layer key to tell the layers apart
-    names = ({kind: f"{layer_key}.{kind}.x{experts.start}-{experts.stop}.s{shard.start}-{shard.stop}.h{h}"
+    if isinstance(experts, range):
+        held = f"x{experts.start}-{experts.stop}"
+    else:  # a placement's experts (experts_placement): named by the list, in slot order
+        import hashlib
+
+        held = "p" + hashlib.sha256(",".join(map(str, experts)).encode()).hexdigest()[:16]
+    names = ({kind: f"{layer_key}.{kind}.{held}.s{shard.start}-{shard.stop}.h{h}"
               for kind in ("gate_up", "down")} if layer_key else None)
     moe.gate_up_weight = nn.Parameter(torch.empty(e, h, 2, i, dtype=FP8), requires_grad=False)
     moe.down_weight = nn.Parameter(torch.empty(e, i, h, dtype=FP8), requires_grad=False)
