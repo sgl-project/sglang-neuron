@@ -18,6 +18,7 @@ from sglang.multimodal_gen.runtime.pipelines.vidu_s3 import ViduS3Pipeline
 
 from sglang_neuron.diffusion import envs
 from sglang_neuron.diffusion.models.vidu_s3 import VIDU_S3_HF_ID, graphs, patches
+from sglang_neuron.sglang_patches import diffusion_mesh_rank_order
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,8 @@ _MINI_TP_SIZES = (1, 2, 4, 8)
 _MINI_HEADS = 32
 
 patches.install()
+# The refiner's and the backbone's Ulysses exchange is an all_to_all over each SP group.
+diffusion_mesh_rank_order.use_ulysses_blocks()
 if not envs.SGLANG_NEURON_VIDU_S3_EAGER:
     graphs.install()
 

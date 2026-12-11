@@ -10,7 +10,8 @@
   not inherit inference mode, and slicing a Neuron inference tensor there raises;
 - T5Gemma folded over the TP group rather than the whole replica (its 8 KV heads do not split over 16 or 32 ranks;
   each TP group encodes the prompt for itself);
-- the Mini DiTs loaded in BF16 with their attention sharded over the TP group (``tp_attention``).
+- the Mini DiTs loaded in BF16 with their attention sharded over the TP group (``tp_attention``);
+- the Ulysses exchange as equal-split all_to_alls (``sequence_exchange``), which torch-neuronx lowers in a graph.
 
 ``install`` is idempotent and runs before the pipeline loads its components, in every worker: the Neuron
 pipeline calls it, and so does the CPU reference run's ``sitecustomize``.
@@ -81,6 +82,9 @@ def install() -> None:
     _install_text_encoder_tp_fold()
     _install_refiner_host_noise()
     _install_audio_encoders_on_host()
+    from sglang_neuron.diffusion.models.vidu_s3 import sequence_exchange
+
+    sequence_exchange.install()
     _installed = True
 
 
