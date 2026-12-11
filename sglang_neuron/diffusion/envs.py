@@ -18,6 +18,11 @@
   decoded frames there (``[T, 3, H, W]`` bf16 in [0, 1], the goldens' layout, which is
   bf16-exact), for the accuracy gate. ``{index}`` in the path numbers one file per request.
   Unset: nothing is saved.
+- ``SGLANG_NEURON_VIDU_S3_EAGER``: run Vidu S3 op by op, without its fixed-shape graphs (``vidu_s3/graphs.py``).
+- ``SGLANG_NEURON_DIFFUSION_PIPELINES``: comma list of the Neuron pipeline families the plugin
+  registers (``flux``, ``minimax_h3``, ``wan``, ``lingbot_world``, ``vidu_s3``). Unset: all but
+  ``vidu_s3``, the families written against the plugin's pinned SGLang. Vidu S3 needs a newer SGLang
+  (#55987) than the others are validated on, so its environment sets ``vidu_s3`` alone.
 - ``SGLANG_NEURON_WAN_SAVE_VIDEO_PT_INDICES``: comma list of the 0-based request indices (per
   process) to save, e.g. ``6`` for the last of 2 warm-ups + 5 runs. Unset: every request.
 
@@ -47,10 +52,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_NEURON_WAN_SAVE_VIDEO_PT": lambda: os.getenv("SGLANG_NEURON_WAN_SAVE_VIDEO_PT") or None,
     "SGLANG_NEURON_LINGBOT_TIMING_FILE": lambda: os.getenv("SGLANG_NEURON_LINGBOT_TIMING_FILE")
     or None,
+    "SGLANG_NEURON_VIDU_S3_EAGER": lambda: _bool("SGLANG_NEURON_VIDU_S3_EAGER"),
+    "SGLANG_NEURON_DIFFUSION_PIPELINES": lambda: _name_set(
+        os.getenv("SGLANG_NEURON_DIFFUSION_PIPELINES")
+    ),
     "SGLANG_NEURON_WAN_SAVE_VIDEO_PT_INDICES": lambda: _index_set(
         os.getenv("SGLANG_NEURON_WAN_SAVE_VIDEO_PT_INDICES")
     ),
 }
+
+
+def _name_set(value: str | None) -> frozenset[str] | None:
+    names = frozenset(n.strip() for n in (value or "").split(",") if n.strip())
+    return names or None
 
 
 def _index_set(value: str | None) -> frozenset[int] | None:

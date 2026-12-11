@@ -63,6 +63,18 @@ _SOURCES = {
     "_allocate_output": "74c8f1351a8bec153bbb27191a4cb30d",
     "_process_outputs": "d83d5d1cd4586794123effd230c90ad5",
 }
+# The same for torch-neuronx 2.14.3.1 (Neuron SDK 2.34.0, its container's 2.14.3.1.4+c2c6277). It prepares only the
+# inputs that need it (_C._graph_inputs_to_prepare), what _prepare_inputs below does by binding, so its own method is
+# kept and only announced; _validate_copy_back_targets and _writeback_shadowed_aliases gained fast paths that keep the
+# contract the wrappers rely on (the copy-back targets validated, each result written back or already in place).
+_SOURCES_2_14_3_1 = {
+    "_prepare_inputs": "f5712a26b54c2b604157ad1d326f8cf0",
+    "_validate_copy_back_targets": "9747112abcf2a04e8dcc91731c7b7048",
+    "_writeback_shadowed_aliases": "b8f73cc99415b95b7ed724b93bbfb592",
+    "__call__": "c8b358ce4dd6f5252062211d8ebe707d",
+    "_allocate_output": "74c8f1351a8bec153bbb27191a4cb30d",
+    "_process_outputs": "d83d5d1cd4586794123effd230c90ad5",
+}
 _installed = False
 # bumped by invalidate(): an executor whose caches were filled under an older generation drops them at its next call,
 # and a direct submit bound under one binds again (backend.direct_submit reads this list)
@@ -182,6 +194,19 @@ def _prepare_inputs(original):
     return prepare
 
 
+def _noting_first_call(prepare):
+    """torch-neuronx 2.14.3.1's own _prepare_inputs, noting each executor's first call for the SPMD check (which the
+    binding cache's _prepare_inputs does on the older builds)."""
+    def prepare_noted(self, inputs, device_id):
+        prepared = prepare(self, inputs, device_id)
+        if "_sgn_noted" not in self.__dict__:
+            self._sgn_noted = True
+            spmd_check.note_first_call(self)
+        return prepared
+
+    return prepare_noted
+
+
 def _announcing(prepare):
     def announce(self, inputs, device_id):
         prepared = prepare(self, inputs, device_id)
@@ -264,7 +289,7 @@ def check_call_protocol() -> None:
     ``torch_neuronx._C.execute_compiled_graph`` by module attribute, which backend.device_io.add_pre_execute wraps."""
     from torch_neuronx.neuron_dynamo_backend.executor import Executor
 
-    if _md5(Executor, "__call__") != _SOURCES["__call__"]:
+    if _md5(Executor, "__call__") not in (_SOURCES["__call__"], _SOURCES_2_14_3_1["__call__"]):
         raise RuntimeError("torch-neuronx's Executor.__call__ differs from the build the plugin's pre-execute hook "
                            f"was written for (torch-neuronx {torch_pins.TORCH_NEURONX_BUILD}: it calls "
                            "torch_neuronx._C.execute_compiled_graph by module attribute); re-validate "
@@ -278,13 +303,18 @@ def install() -> None:
         return
     from torch_neuronx.neuron_dynamo_backend.executor import Executor
 
-    changed = [name for name, want in _SOURCES.items() if _md5(Executor, name) != want]
-    if changed:
-        raise RuntimeError(f"torch-neuronx's Executor.{', Executor.'.join(changed)} differ from the build the "
-                           f"plugin's executor binding cache was written for (torch-neuronx "
-                           f"{torch_pins.TORCH_NEURONX_BUILD}); re-validate sglang_neuron/backend/executor_cache.py "
-                           "against this torch-neuronx")
-    Executor._prepare_inputs = _announcing(_prepare_inputs(Executor._prepare_inputs))
+    found = {name: _md5(Executor, name) for name in _SOURCES}
+    native_prepare = found == _SOURCES_2_14_3_1
+    if not native_prepare:
+        changed = [name for name, want in _SOURCES.items() if found[name] != want]
+        if changed:
+            raise RuntimeError(f"torch-neuronx's Executor.{', Executor.'.join(changed)} differ from the builds the "
+                               f"plugin's executor binding cache was written for (torch-neuronx "
+                               f"{torch_pins.TORCH_NEURONX_BUILD} and 2.14.3.0.2115); re-validate "
+                               "sglang_neuron/backend/executor_cache.py against this torch-neuronx")
+    # 2.14.3.1 prepares only the inputs that need it itself: keep its method, announced for the program-switch fence
+    Executor._prepare_inputs = _announcing(_noting_first_call(Executor._prepare_inputs) if native_prepare
+                                           else _prepare_inputs(Executor._prepare_inputs))
     Executor._validate_copy_back_targets = _validate_copy_back_targets(Executor._validate_copy_back_targets)
     Executor._writeback_shadowed_aliases = _writeback_shadowed_aliases(Executor._writeback_shadowed_aliases)
     _installed = True

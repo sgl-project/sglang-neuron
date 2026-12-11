@@ -209,12 +209,16 @@ def source_pins() -> None:
                "torch.distributed.init_process_group": torch.distributed.init_process_group}
     for name, sources in torch_pins.SOURCES.items():
         check(f"pinned source {name}", torch_pins.source_md5_or_empty(wrapped[name]) in sources)
+    # the build the executor binding cache and the direct submit were written for, or torch-neuronx 2.14.3.1's
+    # (Neuron SDK 2.34.0), whose sources they also hold (their _SOURCES_2_14_3_1)
     for name, want in executor_cache._SOURCES.items():
-        check(f"pinned source Executor.{name}", torch_pins.source_md5_or_empty(Executor.__dict__.get(name)) == want)
+        check(f"pinned source Executor.{name}", torch_pins.source_md5_or_empty(Executor.__dict__.get(name))
+              in (want, executor_cache._SOURCES_2_14_3_1[name]))
     found = {"NeuronOutputCode.__call__": cache_artifact.NeuronOutputCode.__dict__.get("__call__"),
              "neuron_backend_fx_compiler": backend.neuron_backend_fx_compiler}
     for name, want in direct_submit._SOURCES.items():
-        check(f"pinned source {name}", torch_pins.source_md5_or_empty(found[name]) == want)
+        check(f"pinned source {name}", torch_pins.source_md5_or_empty(found[name])
+              in (want, direct_submit._SOURCES_2_14_3_1[name]))
 
 
 def nixl() -> None:
@@ -223,7 +227,9 @@ def nixl() -> None:
 
     import torch
 
-    variant = f"nixl-cu{torch.version.cuda.split('.')[0]}"
+    from sglang_neuron.disaggregation.nixl_backend import nixl_backend_module
+
+    variant = nixl_backend_module(torch.version.cuda).replace("_", "-")
     dists = sorted((d.metadata["Name"].lower(), d.version) for d in md.distributions()
                    if (d.metadata["Name"] or "").lower() in NIXL_NAMES_SEEN_ON_PYPI)
     check(f"NIXL is installed once: the patched build's nixl and {variant} {NIXL_VERSION}",

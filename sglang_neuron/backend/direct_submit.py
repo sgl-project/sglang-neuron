@@ -85,6 +85,13 @@ _SOURCES = {
     # defines fallback_wrapper, the boxed function AOTAutograd calls: its AutoCompile checks and the eager fallback
     "neuron_backend_fx_compiler": "1757e48221ab666f6919de4f1a622471",
 }
+# torch-neuronx 2.14.3.1 (Neuron SDK 2.34.0): neuron_backend_fx_compiler gained an op-contract eager path (a graph it
+# runs eagerly makes no NeuronOutputCode) and passes output_devices and compiler_args to the executor; its
+# fallback_wrapper, whose locals _caller_refusal reads, is unchanged. NeuronOutputCode.__call__ is the same source.
+_SOURCES_2_14_3_1 = {
+    "NeuronOutputCode.__call__": "648a3daec1332acc054d6e0a4bdaca9f",
+    "neuron_backend_fx_compiler": "1ce25daa8c5065b44dad2183f06c4a84",
+}
 _LOG_EVERY = 1000  # a step that takes the full path is logged at its first and every _LOG_EVERY-th occurrence
 
 _BINDING, _SHADOW, _DIRECT, _REFUSED = "binding", "shadow", "direct", "refused"
@@ -135,7 +142,7 @@ def install() -> str:
     found = {"NeuronOutputCode.__call__": torch_pins.source_md5_or_empty(
                  cache_artifact.NeuronOutputCode.__dict__.get("__call__")),
              "neuron_backend_fx_compiler": torch_pins.source_md5_or_empty(backend.neuron_backend_fx_compiler)}
-    changed = [name for name, want in _SOURCES.items() if found[name] != want]
+    changed = [name for name, want in _SOURCES.items() if found[name] not in (want, _SOURCES_2_14_3_1[name])]
     if changed:
         reasons.append(f"torch-neuronx's {', '.join(changed)} differ from {torch_pins.TORCH_NEURONX_BUILD}'s")
     codes = [c for c in backend.neuron_backend_fx_compiler.__code__.co_consts

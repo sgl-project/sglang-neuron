@@ -12,12 +12,12 @@
 # Inputs from the context are bind-mounted into the steps that read them, and every pip step writes its cache to a
 # tmpfs, so no build input or leftover lands in a layer.
 
-# The Neuron SDK 2.33.0 release container, by digest (sglang_neuron/release/neuron_sdk.toml [image]). It carries the
-# pinned neuronx-cc, nki, runtime, collectives and tools, torch 2.14.0+cu130 and torch-neuronx 2.14.3.0.1+b1b6c66 (the
-# 2.14.3 line neuron_sdk.toml enforces). Every stage starts from it, so the build tools and the image see one Python,
+# The Neuron SDK 2.34.0 release container, by digest (sglang_neuron/release/neuron_sdk.toml [image]). It carries the
+# pinned neuronx-cc, nki, runtime, collectives and tools, torch 2.14.0+cpu (the same torch revision as 2.33.0's cu130
+# build, built without CUDA) and torch-neuronx 2.14.3.1.4+c2c6277 (the 2.14.3 line neuron_sdk.toml enforces). Every stage starts from it, so the build tools and the image see one Python,
 # one torch and one glibc. Its torch-neuronx is an editable install from /workspace/torch_neuronx, so a volume mounted at
 # /workspace hides it (docker/README.md, "Known limitations").
-ARG BASE=public.ecr.aws/neuron/torch-neuronx@sha256:b4648437b8c7dbfa2acde18301a4bb4ae9658da5a412da75c59693ed4fd308ec
+ARG BASE=public.ecr.aws/neuron/torch-neuronx@sha256:b348b5ff5df62eba946f671e7ffd298fd0fd5ae34862529208854aeb4b5a12a8
 # The SGLang revision the plugin's SGLang patches are written against and md5-pinned to (README, setup-guide.md), and
 # the version its wheel gets: the one SGLang's own versioning gives this commit (its setuptools-scm describe command:
 # the newest release tag, v0.5.23, plus the commit's distance from it, 413), which a depth-1 fetch cannot compute.
@@ -175,11 +175,11 @@ HEALTHCHECK NONE
 ARG SGLANG_NEURON_COMMIT
 ARG BUILD_DATE
 LABEL org.opencontainers.image.title="sglang-neuron" \
-      org.opencontainers.image.description="SGLang with the SGLang-Neuron plugin on the AWS Neuron SDK 2.33.0 container" \
+      org.opencontainers.image.description="SGLang with the SGLang-Neuron plugin on the AWS Neuron SDK 2.34.0 container" \
       org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.version="0.1.0" \
       org.opencontainers.image.revision="${SGLANG_NEURON_COMMIT}" \
-      com.amazonaws.neuron.sdk="2.33.0" \
+      com.amazonaws.neuron.sdk="2.34.0" \
       com.amazonaws.sglang-neuron.sglang-commit="${SGLANG_COMMIT}"
 
 
