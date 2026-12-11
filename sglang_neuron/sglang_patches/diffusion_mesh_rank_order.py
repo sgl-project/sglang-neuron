@@ -38,11 +38,12 @@ _TARGETS_MD5 = {
         "sglang.multimodal_gen.runtime.distributed.utils",
         "RankGenerator.__init__",
     ): "55d2cf9f13da984959ce593a6e226466",
-    # builds the TP and SP groups through get_ranks with SGLANG_RANK_ORDER
+    # builds the TP and SP groups through get_ranks with SGLANG_RANK_ORDER: 43881a7, and fba287ba (Vidu S3, #55987),
+    # which adds a single-rank early return and imports parallel_groups unconditionally; the groups are built the same
     (
         "sglang.multimodal_gen.runtime.distributed.parallel_state",
         "initialize_model_parallel",
-    ): "606391376d2e998e43d6237c9e64dc65",
+    ): ("606391376d2e998e43d6237c9e64dc65", "25533cd92d6d0ad6b03e38d408004bcd"),
 }
 SGLANG_RANK_ORDER = "tp-sp-pp-cfg-dp"
 
