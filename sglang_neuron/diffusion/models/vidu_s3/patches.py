@@ -358,7 +358,8 @@ _REFINER_GROUPS = {}
 
 
 def _refiner_groups(server_args, env="VIDU_REFINER_TP"):
-    """``VIDU_REFINER_TP=<n>`` (default 4 on 8+ ranks, 0 = the backbone's groups): the Mini refiner's own (TP, Ulysses) groups, TP ``n`` over consecutive ranks (one
+    """``VIDU_REFINER_TP=<n>`` (default 4 on 32+ ranks, 0 = the backbone's groups): the Mini refiner's own
+    (TP, Ulysses) groups, TP ``n`` over consecutive ranks (one
     device's cores at ``n`` = 4) and Ulysses over the world / ``n`` ranks a stride ``n`` apart (one core a device).
 
     At the backbone's TP 8 x Ulysses 4 an Editing refiner window's two TP all-reduces a block are [2028, 4096] BF16,
@@ -370,9 +371,10 @@ def _refiner_groups(server_args, env="VIDU_REFINER_TP"):
 
     value = os.environ.get(env)
     if value is None:
-        # Default: the refiner at TP 4 (one device's cores) once the world spans more than one device.
+        # Default: the refiner at TP 4 (one device's cores) x Ulysses 8 on the 32-rank mesh it was measured on. On
+        # 8 ranks (TP 4 x Ulysses 2) an Avatar request fails in the runtime ("Invalid NEFF, instruction, or input").
         size = dist.get_world_size()
-        value = "4" if env == "VIDU_REFINER_TP" and size >= 8 and size % 4 == 0 else "0"
+        value = "4" if env == "VIDU_REFINER_TP" and size >= 32 and size % 4 == 0 else "0"
     degree = int(value)
     if degree <= 0 or not server_args.model_variant.endswith("-mini"):
         return None

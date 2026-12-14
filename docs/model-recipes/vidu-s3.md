@@ -33,7 +33,7 @@ N / T` runs SGLang's Ulysses sequence parallelism across them (`32 / T` heads mu
   24 blocks, final layer) is one graph; the chunks before it run one graph per block, shared by the 24 blocks. Their
   attention is the plugin's NKI flash attention (`flash_attention.py`); left to SGLang's SDPA backend it lowers to an
   explicit score matrix, 72% of the refiner's device time.
-- **The refiner's mesh** (`VIDU_REFINER_TP`, default 4 on 8+ ranks): TP 4 over one device's cores x Ulysses 8, not the
+- **The refiner's mesh** (`VIDU_REFINER_TP`, default 4 on 32+ ranks): TP 4 over one device's cores x Ulysses 8, not the
   backbone's TP 8 x Ulysses 4. At TP 8 an Editing window's two TP all-reduces a block cross two devices and took 37 of
   the graph's 78 ms; TP 4 keeps them in a device (62 ms a window).
 - **The video VAE** (`vae_shard.py`): each decode (and each encode) is split into one block of the latent per rank on a
@@ -68,8 +68,24 @@ N / T` runs SGLang's Ulysses sequence parallelism across them (`32 / T` heads mu
 ## Setup
 
 Vidu S3 needs an SGLang with #55987 (`fba287ba` or later), newer than the `43881a7` the other models are pinned to, so it
-gets its own venv. Start the Neuron SDK 2.34 container and build the SGLang Diffusion venv as in the
-[setup guide](../getting-started/setup-guide.md), on SGLang `fba287ba`:
+does not run in the SGLang-Neuron image (whose SGLang is `43881a7`). It runs in the plain Neuron SDK 2.34.0 torch-neuronx
+container, the one `docker/Dockerfile` builds that image on (`BASE`; torch 2.14.0, torch-neuronx 2.14.3.1.4, neuronx-cc
+2.29, Python 3.14, Ubuntu 26.04), with its own venv on a mounted disk. Pull the container by digest, since a tag can be
+moved, and mount a disk with room for the weights (both Minis, the refiners and the shared encoders ~170 GB; the two
+Pro backbones another ~480 GB) and the compile cache (~13 GB):
+
+```bash
+docker run -d --name vidu --privileged --network host --ipc host --shm-size 64g -v /path/to/disk:/work \
+  public.ecr.aws/neuron/torch-neuronx@sha256:b348b5ff5df62eba946f671e7ffd298fd0fd5ae34862529208854aeb4b5a12a8 \
+  sleep infinity
+docker exec -it vidu bash
+```
+
+`--privileged` exposes the Neuron devices. The Editing source is decoded once into a `/dev/shm` file that every worker
+reads (`shared_media.py`), hence the large `--shm-size`; with `--ipc host` a container removed mid-request can leave such
+files behind, so check `df /dev/shm` after a crash. Everything below lives
+under `/work`, so the container can be removed and started again without rebuilding. Inside it, build the SGLang
+Diffusion venv as in the [setup guide](../getting-started/setup-guide.md), on SGLang `fba287ba`:
 
 ```bash
 git clone https://github.com/sgl-project/sglang /work/sglang
@@ -94,6 +110,10 @@ hf download GensPI/Vidu-S3 --local-dir /work/models/Vidu-S3 --include model_inde
 hf download google/t5gemma-9b-9b-prefixlm-it --local-dir /work/models/Vidu-S3/local/text_encoder
 hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir /work/models/Vidu-S3/local/video_vae
 hf download facebook/wav2vec2-base-960h --local-dir /work/models/Vidu-S3/local/wav2vec
+# Pro (experimental): the BF16 exports only, not the W4A8 ones SGLang's GPU path loads
+hf download GensPI/Vidu-S3 --local-dir /work/models/Vidu-S3 \
+  --include "editing-pro/model_index.json" --include "editing-pro/backbone/bf16/*" \
+  --include "avatar-pro/model_index.json" --include "avatar-pro/backbone/bf16/*"
 ```
 
 ## Generating
@@ -188,6 +208,8 @@ refine + decode on the cores, in sequence; SGLang runs a session's chunks one af
 <details><summary>中文</summary>
 
 本插件让 SGLang Diffusion 在 trn2.48xlarge 上以 BF16 运行 `GensPI/Vidu-S3` 的两个 Mini 变体（editing-mini、avatar-mini），每个请求用 32 个 NeuronCore（TP8 × Ulysses4，对应 SGLang 默认的四卡）。模型代码是 SGLang 自己的 Vidu S3 实现（sgl-project/sglang#55987），插件只注册 Neuron 配置并在 import 时替换 CUDA 专用部分。Avatar 支持 `sglang serve` WebSocket 实时流式；Pro（MoE）能从 BF16 export 加载，但尚未验证。
+
+运行环境：Vidu S3 需要比其他模型更新的 SGLang（`fba287ba`），所以不用 SGLang-Neuron 镜像，而是直接用该镜像的底座，即 Neuron SDK 2.34.0 的官方 torch-neuronx 容器。按 digest 拉取：`public.ecr.aws/neuron/torch-neuronx@sha256:b348b5ff…`，与 `docker/Dockerfile` 的 `BASE` 相同。再在挂载盘上自建 venv。权重、venv 和编译缓存都在挂载盘上，删掉容器后重建也不用重装。
 
 主要改动：
 - backbone 和 refiner 在加载时把 INT8 投影反量化为 BF16，attention 按 head 做 TP 切分（`tp_attention.py`）；
