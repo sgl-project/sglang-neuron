@@ -16,6 +16,7 @@ odd latent sizes, with the same interpolation as two matmuls.
 from __future__ import annotations
 
 import functools
+import os
 
 import torch
 from torch import Tensor
@@ -27,7 +28,7 @@ from sglang_neuron.sglang_patches import source_guard
 _UPSCALER_FORWARD_MD5 = "3cf95051d7db4aaab942b80fcd0e2969"
 _installed = False
 
-TRANSFORMER_COMPILER_ARGS = ("--model-type=transformer", "--auto-cast=none", "-O1",
+TRANSFORMER_COMPILER_ARGS = ("--model-type=transformer", "--auto-cast=none", os.environ.get("VIDU_CC_OPT", "-O1"),
                              "--hbm-scratchpad-page-size=2048")
 
 
@@ -75,7 +76,25 @@ def _shared_block_graph(method):
             graph = compile_graph(method, TRANSFORMER_COMPILER_ARGS)
         return graph(self, *args, **kwargs)
 
+    call.__wrapped__ = method
     return call
+
+
+def _cached_positions(prepare_positions):
+    """The refiner's RoPE tables and selector, built once per window shape instead of every window.
+
+    They depend on the window's shape, the audio length and the rank only, and as eager Neuron ops each window's
+    rebuild is dozens of dispatches between the upscaler and the refiner graph."""
+
+    @functools.wraps(prepare_positions)
+    def cached(self, state, audio_ref):
+        key = (tuple(state.shape), state.device, None if audio_ref is None else tuple(audio_ref.shape))
+        cache = self.__dict__.setdefault("_vidu_positions", {})
+        if key not in cache:
+            cache[key] = prepare_positions(self, state, audio_ref)
+        return cache[key]
+
+    return cached
 
 
 def installed() -> bool:
@@ -111,5 +130,10 @@ def install() -> None:
     # Avatar: each chunk's caption / audio / reference attention per block, once per chunk.
     mini.DenseBlock.prepare_conditions = _shared_block_graph(mini.DenseBlock.prepare_conditions)
     refiner.ViduS3DenseRefiner.forward_with_positions = graph_forward_with_positions
+    refiner.ViduS3DenseRefiner.prepare_positions = _cached_positions(refiner.ViduS3DenseRefiner.prepare_positions)
     refiner.LatentUpscaler.forward = upscaler_forward
+    from sglang_neuron.diffusion.models.vidu_s3 import whole_step
+
+    whole_step.install()
+    whole_step.install_backbone_without_ulysses()
     _installed = True
