@@ -9,7 +9,8 @@ torch-neuronx, 32 NeuronCores (TP8 x Ulysses4, the counterpart of SGLang's four-
 The model is SGLang's own Vidu S3 implementation (sgl-project/sglang#55987): its `ViduS3Pipeline`, stages, Mini
 backbone, refiner and video VAE. The plugin registers that pipeline with a Neuron config
 (`sglang_neuron/diffusion/models/vidu_s3/pipeline.py`) and patches the CUDA-only parts at import
-(`patches.py`). The Pro (MoE) variants are not ported.
+(`patches.py`). Avatar also streams in real time over `sglang serve`'s WebSocket; the Pro (MoE) variants load from
+their BF16 export but are not validated yet (see Pro below).
 
 ## The model
 
@@ -26,16 +27,24 @@ N / T` runs SGLang's Ulysses sequence parallelism across them (`32 / T` heads mu
   SGLang; the plugin also splits the attention by head (`tp_attention.py`): each QKV projection keeps its heads' output
   rows and each output projection the matching input columns, followed by an all-reduce. Without it every rank holds the
   full attention of both DiTs and an 8-way Editing Mini does not fit 24 GB per NeuronCore.
-- **Static graphs** (`graphs.py`): each backbone block's Editing and Avatar step and its condition prefill, and the
-  refiner DiT, compile once per chunk shape into Neuron graphs (`torch.compile`, the plugin's `sglang_neuron` backend);
-  the 24 backbone blocks share one graph per shape. Their attention is the plugin's NKI flash attention
-  (`flash_attention.py`); left to SGLang's SDPA backend it lowers to an explicit score matrix, 72% of the refiner's
-  device time. The convolution networks (the video VAE and the refiner's latent upscaler) stay eager: as neuronx-cc
-  graphs they run about 2x slower (a one-frame VAE encode 107 vs 57 ms, the upscaler 25.7 vs 14.6 ms).
-- **The video VAE** shards each encode and decode into one strip per rank, with a halo of neighboring latents (1 to
-  encode, 4 to decode). SGLang shards it over every rank: over 32, a 512-pixel-wide encode strip is one latent column and
-  its halo no longer covers the encoder (the 512 x 288 Editing example drops to 22.2 dB from the CPU run). The plugin
-  shards the encoder over the Ulysses group, 4 ranks as on SGLang's four GPUs; the decoder stays on all 32.
+- **Static graphs** (`graphs.py`, `whole_step.py`): the refiner DiT, and each backbone block's condition prefill,
+  compile once per chunk shape into Neuron graphs (`torch.compile`, the plugin's `sglang_neuron` backend). Once the
+  rolling window is full every chunk has the same shapes, and each backbone step (Editing and Avatar: patch embedding,
+  24 blocks, final layer) is one graph; the chunks before it run one graph per block, shared by the 24 blocks. Their
+  attention is the plugin's NKI flash attention (`flash_attention.py`); left to SGLang's SDPA backend it lowers to an
+  explicit score matrix, 72% of the refiner's device time.
+- **The refiner's mesh** (`VIDU_REFINER_TP`, default 4 on 8+ ranks): TP 4 over one device's cores x Ulysses 8, not the
+  backbone's TP 8 x Ulysses 4. At TP 8 an Editing window's two TP all-reduces a block cross two devices and took 37 of
+  the graph's 78 ms; TP 4 keeps them in a device (62 ms a window).
+- **The video VAE** (`vae_shard.py`): each decode (and each encode) is split into one block of the latent per rank on a
+  2-D grid, padded to the grid and masked outside the frame, and each 3x3 convolution all-gathers a one-pixel halo
+  first, so the result is the unsplit network's (no seam, BF16 noise only). The convolutions are one NKI kernel each
+  (`nki_conv.py`, `VIDU_CONV_NKI`, default on), split over the two physical cores of a logical NeuronCore; aten
+  `conv3d` in a graph does not compile at these sizes. SGLang's own split is one strip per rank with a 1-latent encode
+  halo: over 32 ranks a 512-pixel-wide strip is one latent column and the halo no longer covers the encoder (the
+  512 x 288 Editing example drops to 22.2 dB from the CPU run). An Editing window decodes in 30 ms, a one-frame encode
+  in 22 ms. The refiner's latent upscaler stays eager (as a neuronx-cc graph it runs 25.7 vs 14.6 ms); with
+  `VIDU_UPSCALE_AHEAD` (default on) an offline request upscales every window up front, split over the ranks.
 - **Sequence parallelism** is SGLang's Ulysses exchange, as equal-split `all_to_all`s (`sequence_exchange.py`: the
   refiner's token counts do not divide over the group, and torch-neuronx cannot lower the uneven 5-D `all_to_all_v`).
   The Neuron runtime runs an `all_to_all` only over replica groups of consecutive ranks starting at a multiple of the
@@ -46,7 +55,10 @@ N / T` runs SGLang's Ulysses sequence parallelism across them (`32 / T` heads mu
   `tests/vidu_s3/rope_vs_triton_interpreter.py`), its tables cached per chunk shape.
 - **Host work**: the refiner's per-frame noise is drawn on the host from the same seeded generator, and the Avatar audio
   encoders run on the host; a request's audio features are uploaded to the device once rather than per chunk (each
-  host-to-device copy waits for the device queue). The Editing source video is decoded once per host and resized by all
+  host-to-device copy waits for the device queue). Each rank's torch threads are capped at its share of the host's
+  CPUs while encoding audio, and a realtime chunk's audio is encoded once, DAC on the first rank and wav2vec2 on the
+  second at the same time, then broadcast (`VIDU_AUDIO_SHARED`): SGLang encodes it on every rank, and 32 copies on
+  one host took 1.39 s a chunk. The Editing source video is decoded once per host and resized by all
   ranks together (`shared_media.py`; SGLang decodes it on every rank, which at 32 workers takes 15.6 s for 720 frames).
 - **Encode while decoding**: SGLang streams each decoded window to its MP4 encoder, which only takes CUDA frames; off
   CUDA it fails at the first window and every rank then decodes the video a second time. `host_video_encoder.py` brings
@@ -106,57 +118,88 @@ hf download facebook/wav2vec2-base-960h --local-dir /work/models/Vidu-S3/local/w
 exits non-zero when a request writes no video. `--master-port` separates two servers on one host (each on its own
 `NEURON_RT_VISIBLE_CORES`).
 
+### Realtime Avatar
+
+The cookbook's "Stream Avatar in real time" runs over `sglang serve`'s WebSocket, `/v1/realtime_video/generate`: the
+client sends the portrait, then 0.5 s PCM chunks, and gets 12 frames back per chunk. `tools/vidu_s3/serve.py` is
+`sglang serve` with two imports the Neuron venv cannot satisfy stood in for (the web UI and other models' Triton norm
+kernels, neither used by Vidu S3); `tools/vidu_s3/realtime_client.py` streams a WAV and times the chunks:
+
+```bash
+/work/venv-vidu/bin/python tools/vidu_s3/serve.py --model-type diffusion --model-path /work/models/Vidu-S3 \
+  --model-variant avatar-mini --num-gpus 32 --tp-size 8 --sp-degree 4 --ulysses-degree 4 --port 30000
+# once it logs "Uvicorn running"; the first session compiles (about 2.5 min with a warm NEFF cache)
+/work/venv-vidu/bin/python tools/vidu_s3/realtime_client.py portrait.png speech_24k_mono.wav prompt.json --paced
+```
+
+A realtime session's audio is the chunk's 0.5 s, so its video is not the offline request's frame for frame.
+
+### Pro (experimental)
+
+`editing-pro` and `avatar-pro` load the BF16 export (`pro_bf16.py`; SGLang runs Pro's W4A8 export only, with CUDA
+kernels): every linear layer is a BF16 band of the export's four TP slices, and the 256 experts are split whole over
+the ranks, `256 / N` each, run by nkilib's blockwise MoE kernel (`moe_kernel.py`). `--num-gpus` must divide Pro's 32
+heads. Pro is not validated yet: with the MoE kernel inside the step graphs, Avatar Pro is 20.9 dB from its eager run
+(28.3 dB with the dense expert loop).
+
 ## Accuracy and speed
 
-On 32 NeuronCores (TP8 x Ulysses4, half a trn2.48xlarge) against SGLang's
-[Vidu S3 cookbook](https://github.com/sgl-project/sglang/blob/main/docs/cookbook/diffusion/GensPI/Vidu-S3.mdx) on four
-H200s (FlashAttention 3, warm HTTP latency at the default quality), on the cookbook's inputs (Editing: the example's
-30 s source at 24 fps, 720 frames at 832 x 1248; Avatar: 10 s of audio, 241 frames at 768 x 1376). The Neuron numbers
-are the second request of a `tools/vidu_s3/generate.py --repeat 2` run (offline, MP4 written), with the device to
-itself:
+On 32 NeuronCores (TP8 x Ulysses4, half a trn2.48xlarge) against four H200s running SGLang `fba287ba` with
+FlashAttention 3 (TP1 x Ulysses4, BF16 DiTs via `--component-precisions`, the like-for-like precision: Trainium has no
+INT8 matmul, and on H200 BF16 Mini is faster than its INT8 default), on the
+[cookbook](https://github.com/sgl-project/sglang/blob/main/docs/cookbook/diffusion/GensPI/Vidu-S3.mdx)'s inputs
+(Editing: the example's 30 s source at 24 fps, 720 frames at 832 x 1248, with its two references; Avatar: 10 s of audio,
+241 frames at 768 x 1376). Both sides are the second request of a `--repeat 2` run in one process (offline, MP4
+written), the device to itself, the plugin's defaults:
 
-| Variant | 4x H200 | 32 NeuronCores | Ratio |
+| Variant | 4x H200 BF16 | 32 NeuronCores | Ratio |
 |---|---|---|---|
-| editing-mini, 30 s | 29.0 s | 71.8 s | 2.48x |
-| avatar-mini, 10 s | 7.1 s | 19.0 s | 2.68x |
+| editing-mini, 30 s | 28.74 s | 44.39 s | 1.54x |
+| avatar-mini, 10 s | 6.36 s | 13.56 s | 2.13x |
 
-The stages of those requests:
+(The cookbook's own 4x H200 numbers, warm HTTP at its INT8 default: 29.0 s and 7.1 s.)
 
 | Stage | Editing | Avatar |
 |---|---|---|
 | Media (decode the source) | 3.5 s | 0.1 s |
-| Visual encoding | 0.6 s | 0.0 s |
-| Backbone (180 / 20 chunks) | 20.9 s | 4.2 s |
-| Refine + decode + MP4 | 45.9 s | 14.6 s |
+| Visual encoding | 0.6 s | 0.1 s |
+| Backbone (180 / 20 chunks) | 16.2 s | 3.8 s |
+| Refine + decode + MP4 | 24.0 s | 9.5 s |
 
-An Editing chunk is about 100 ms of backbone (two denoising steps), then 100 ms of refiner, 90 ms of VAE decode and
-67 ms re-encoding its last frame as the next chunk's reference: the refiner, decode and encode of each chunk wait on the
-previous one. The refiner runs at about a quarter of the NeuronCores' BF16 peak (it takes 3.1x longer on 8 cores);
-its attention is 12.5 ms and its gated MLP 33.6 ms of the 83 ms graph. The first request compiles the graphs (or
-loads them from the NEFF cache): 200 s for Editing and 253 s for Avatar with a warm cache.
+An Editing window is about 62 ms of refiner graph, 14 ms of latent upscaler, 30 ms of VAE decode and 22 ms re-encoding
+its last frame as the next chunk's reference (H200: 46 / 3 / 14 / 10 ms), each window waiting on the previous one.
 
-Against SGLang's CPU run of the same request (BF16 dequantized DiTs, one rank), at 32 NeuronCores:
+PSNR of the same requests' MP4s against the H200 BF16 run, mean / minimum over the frames:
 
-| Variant | Size, frames | PSNR vs CPU |
+| Variant | 32 NeuronCores BF16 | for scale: H200 INT8 (its default) |
 |---|---|---|
-| editing-mini | 512 x 288, 25 | 28.3 dB |
-| avatar-mini | 768 x 1376 (the portrait's), 25 | 32.8 dB |
+| editing-mini, 720 frames | 36.18 / 27.77 dB | 34.34 / 19.16 dB |
+| avatar-mini, 241 frames | 26.60 / 20.68 dB | 29.19 / 20.91 dB |
 
-The chunked denoise carries BF16 rounding from chunk to chunk: Editing at TP4 and TP8 on 4 and 8 NeuronCores differ by
-27.9 dB, about as much as either differs from the CPU, and TP2 x Ulysses2 on the host is 27.4 dB from the one-rank run.
-Two Neuron runs of a request are bit-identical.
+The chunked denoise carries rounding from chunk to chunk, so two correct BF16 runs drift apart over a long video: the
+Avatar frames start at 35 dB and fall with the chunk index, as H200's INT8 run does against its BF16 one. Two Neuron
+runs of a request are bit-identical.
+
+**Realtime Avatar** (`tools/vidu_s3/realtime_client.py`, the 10 s example in 20 chunks): 751 ms a chunk
+(1.33 chunks/s; real time needs 500 ms, 2 chunks/s; 4x H200 2.65 chunks/s), the first chunk 1.3 s after the
+session opens. A chunk is about 140 ms of audio encoding on the host, 275 ms of backbone (three steps) and 330 ms of
+refine + decode on the cores, in sequence; SGLang runs a session's chunks one after another.
 
 <details><summary>中文</summary>
 
-本插件让 SGLang Diffusion 在 trn2.48xlarge 上以 BF16 运行 `GensPI/Vidu-S3` 的两个 Mini 变体（editing-mini、avatar-mini），每个请求用 32 个 NeuronCore（TP8 × Ulysses4，对应 SGLang 默认的四卡）。模型代码是 SGLang 自己的 Vidu S3 实现（sgl-project/sglang#55987），插件只注册 Neuron 配置并在 import 时替换 CUDA 专用部分；Pro（MoE）未移植。
+本插件让 SGLang Diffusion 在 trn2.48xlarge 上以 BF16 运行 `GensPI/Vidu-S3` 的两个 Mini 变体（editing-mini、avatar-mini），每个请求用 32 个 NeuronCore（TP8 × Ulysses4，对应 SGLang 默认的四卡）。模型代码是 SGLang 自己的 Vidu S3 实现（sgl-project/sglang#55987），插件只注册 Neuron 配置并在 import 时替换 CUDA 专用部分。Avatar 支持 `sglang serve` WebSocket 实时流式；Pro（MoE）能从 BF16 export 加载，但尚未验证。
 
 主要改动：
 - backbone 和 refiner 在加载时把 INT8 投影反量化为 BF16，attention 按 head 做 TP 切分（`tp_attention.py`）；
-- backbone 每个 block 的 step 和 refiner DiT 按 chunk 形状编成 Neuron 静态图，attention 用插件的 NKI flash attention；卷积网络（视频 VAE、refiner 的 latent upscaler）保持 eager，因为编成图后约慢 2 倍；
+- refiner DiT 和 backbone 每个 block 的条件 prefill 按 chunk 形状编成 Neuron 静态图；滑窗填满后 backbone 每一步（Editing 和 Avatar）整步一张图（`whole_step.py`）；attention 用插件的 NKI flash attention；
+- refiner 默认改用 TP4（同一 device 的 4 核）× Ulysses8（`VIDU_REFINER_TP`），TP all-reduce 不再跨 device；
+- 视频 VAE 按 2-D 网格每 rank 一块，每个 3×3 卷积前图内交换 1 像素 halo，结果与不切分完全一致（`vae_shard.py`）；卷积是 NKI kernel（`nki_conv.py`，默认开）。上游按全部 rank 切条、encode halo 只有 1 列，32 路时 Editing 会掉到 22.2 dB；
 - Ulysses 交换改为等长 all_to_all（`sequence_exchange.py`），并重排 rank，使每个 Ulysses 组是同一 device 的 4 个核；
-- 视频 VAE 的 encoder 只在 Ulysses 组（4 核）内切条，decoder 仍在 32 核上切条：上游按全部 rank 切条，32 路时 encode 的 halo 盖不住感受野，Editing 精度会从 28.3 dB 掉到 22.2 dB；
-- 源视频每台机器只解码一次（`shared_media.py`），MP4 通过 host 边解码边编码（`host_video_encoder.py`）。
+- 源视频每台机器只解码一次（`shared_media.py`），MP4 通过 host 边解码边编码（`host_video_encoder.py`）；
+- 实时 Avatar：每 chunk 的音频只编码一次（DAC 在第一个 rank、wav2vec2 在第二个 rank 并行，然后广播），每 rank 的 torch 线程限在本机 CPU 的份额内；输出 RGB24 由 NKI kernel 在设备上转换（`nki_rgb.py`，逐字节相同），只把 uint8 拷回 host。
 
-性能（第二次请求，独占设备）：Editing 30 s 源视频 71.8 s（4×H200 为 29.0 s，2.48×）；Avatar 10 s 音频 19.0 s（4×H200 为 7.1 s，2.68×）。精度（与 SGLang 单 rank CPU 运行对比）：Editing 28.3 dB、Avatar 32.8 dB；两次 Neuron 运行逐位相同。
+性能（cookbook 输入，第二次请求，独占设备，插件默认配置）：Editing 30 s 源视频 44.39 s（4×H200 BF16 为 28.74 s，1.54×）；Avatar 10 s 音频 13.56 s（4×H200 BF16 为 6.36 s，2.13×）。实时 Avatar 每 chunk 751 ms（1.33 chunk/s；实时需要 500 ms，4×H200 为 2.65 chunk/s）。
+
+精度（与 H200 BF16 输出比，均值/最小 PSNR）：Editing 36.18/27.77 dB，Avatar 26.60/20.68 dB；作为参照，H200 自己的 INT8 对 BF16 是 34.34/19.16 与 29.19/20.91 dB。逐 chunk 自回归会累积舍入，长视频两次正确的 BF16 运行也会逐渐分开。两次 Neuron 运行逐位相同。
 
 </details>
