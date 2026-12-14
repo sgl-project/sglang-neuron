@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import os
 import sys
 import textwrap
 
@@ -33,6 +34,7 @@ from sglang_neuron.sglang_patches import source_guard
 
 _ROPE_MODULE = "sglang.kernels.ops.attention.vidu_s3_rope"
 _REFINER_MODULE = "sglang.multimodal_gen.runtime.models.dits.vidu_s3.refiner"
+_STAGES_MODULE = "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3"
 #: ViduS3DenseRefiner.__init__ at fba287ba.
 _REFINER_INIT_MD5 = "0bf2a94ce03c7b217cca340f8cada4e3"
 _REFINER_CUDA_CHECK = (
@@ -102,12 +104,215 @@ def install() -> None:
     _install_audio_encoders_on_host()
     _install_vae_encode_over_ulysses_group()
     _install_audio_upload_once()
-    from sglang_neuron.diffusion.models.vidu_s3 import host_video_encoder, sequence_exchange, shared_media
+    _install_audio_encoding_threads()
+    _install_shared_audio_condition()
+    _install_fast_rgb24()
+
+    from sglang_neuron.diffusion.models.vidu_s3 import host_video_encoder, sequence_exchange, shared_media, vae_shard
+
+    if os.environ.get("VIDU_VAE_BLOCK_SHARD", "1") != "0":
+        vae_shard.install()
+    from sglang_neuron.diffusion.models.vidu_s3 import interleave
+
+    if not interleave.enabled():
+        _install_replay_latents_on_device()
+    interleave.install()
+    from sglang_neuron.diffusion.models.vidu_s3 import upscale_ahead
+
+    upscale_ahead.install()
 
     host_video_encoder.install()
     sequence_exchange.install()
     shared_media.install()
+    _install_stage_sync_debug()  # last: it wraps forwards the patches above rebuild from source
     _installed = True
+
+
+def _audio_threads() -> int:
+    """Host threads one rank's audio encoders may use: the host's CPUs shared by the ranks on it
+    (VIDU_AUDIO_THREADS overrides)."""
+    import os
+
+    override = os.environ.get("VIDU_AUDIO_THREADS")
+    if override:
+        return max(1, int(override))
+    local = int(os.environ.get("LOCAL_WORLD_SIZE") or 0)
+    if not local:
+        import torch.distributed as dist
+
+        local = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+    return max(1, (os.cpu_count() or 1) // max(1, local))
+
+
+def _install_audio_encoding_threads() -> None:
+    """Every rank encodes each Avatar audio chunk on the host (the stage is replicated, the encoders live on the host,
+    see ``_install_audio_encoders_on_host``), and each rank's torch thread pool is sized for the whole host: 32 ranks
+    ran ~6000 threads on 192 CPUs and a realtime chunk's DAC + Wav2Vec took 1.39 s (backbone 0.25 s, refine 0.22 s).
+    The stage runs with this rank's share of the CPUs; the arithmetic does not change."""
+    import functools
+
+    import torch
+
+    cls = importlib.import_module(_STAGES_MODULE).ViduS3AudioEncodingStage
+    forward = cls.forward
+    if getattr(forward, "_vidu_threads", False):
+        return
+
+    @functools.wraps(forward)
+    def threaded(self, batch, server_args):
+        before = torch.get_num_threads()
+        torch.set_num_threads(_audio_threads())
+        try:
+            return forward(self, batch, server_args)
+        finally:
+            torch.set_num_threads(before)
+
+    threaded._vidu_threads = True
+    cls.forward = threaded
+
+
+def _install_shared_audio_condition() -> None:
+    """Realtime Avatar: encode each chunk's audio on one rank and broadcast the tokens (VIDU_AUDIO_SHARED=0 keeps
+    upstream's every-rank encoding).
+
+    Upstream encodes on every rank so the request needs no pickling, but on one host the 32 copies of DAC + Wav2Vec
+    fight over the CPUs: a chunk took 0.66 s even with each rank capped at its 6 CPUs. Alone, DAC + Wav2Vec take
+    79 + 14 ms at 24 threads (more threads get slower: 48 -> 134 ms, 192 -> 7 s), and the result is 25 tokens x 832
+    floats. Same function on the same input, so the tokens are the ones every rank used to compute."""
+    if os.environ.get("VIDU_AUDIO_SHARED", "1") == "0":
+        return
+    import torch
+    import torch.distributed as dist
+
+    from sglang_neuron.diffusion.models.vidu_s3.shared_media import _world
+
+    stages = importlib.import_module(_STAGES_MODULE)
+    condition = stages.audio_condition
+    if getattr(condition, "_vidu_shared", False):
+        return
+
+    media = importlib.import_module("sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3_media")
+
+    def encode_one(which, dac, speech, wave, previous):
+        # audio_condition's two encoders, one at a time (they are independent): same inputs, same slicing.
+        if previous is None:
+            tokens, dac_wave, speech_wave = media._HEAD_TOKENS, wave, wave
+        else:
+            tokens = media._BODY_TOKENS
+            context = media._DAC_CONTEXT_TOKENS * dac.downsampling_ratio
+            dac_wave = torch.cat((previous[..., -context:], wave), dim=-1)
+            speech_wave = torch.cat((previous, wave), dim=-1)
+        if which == "dac":
+            out = dac.encode(dac_wave)[..., -tokens:]
+        else:
+            out = speech(speech_wave).transpose(1, 2)[..., -tokens:]
+        if out.shape[-1] != tokens:
+            raise RuntimeError(f"Avatar audio encoders must both produce {tokens} tokens")
+        return out.float().cpu().contiguous()
+
+    def shared_condition(dac, speech, wave, previous):
+        world = _world()
+        if world is None or world.world_size == 1:
+            return condition(dac, speech, wave, previous)
+        rank = dist.get_rank()
+        # DAC (fp32, ~79 ms at 24 threads) on the first rank, Wav2Vec (~14 ms) on the second, concurrently
+        jobs = {world.ranks[0]: ("dac", "VIDU_AUDIO_ROOT_THREADS", "24"), world.ranks[1]: ("speech", None, "12")}
+        mine = None
+        if rank in jobs:
+            which, env, default = jobs[rank]
+            before = torch.get_num_threads()
+            torch.set_num_threads(int(os.environ.get(env, default) if env else default))
+            try:
+                mine = encode_one(which, dac, speech, wave, previous)
+            finally:
+                torch.set_num_threads(before)
+        box = [mine if rank == world.ranks[0] else None]
+        dist.broadcast_object_list(box, src=world.ranks[0], group=world.cpu_group)
+        audio_ref = box[0]
+        box = [mine if rank == world.ranks[1] else None]
+        dist.broadcast_object_list(box, src=world.ranks[1], group=world.cpu_group)
+        return audio_ref, box[0]
+
+    shared_condition._vidu_shared = True
+    stages.audio_condition = shared_condition
+
+
+def _install_fast_rgb24() -> None:
+    """Realtime raw-RGB output: a chunk's [C, F, H, W] float frames to [F, H, W, C] uint8 bytes (VIDU_FAST_RGB=0 keeps
+    upstream's).
+
+    Upstream's ``(x * 255).clamp(0, 255).to(uint8).permute(1, 2, 3, 0).contiguous().cpu()`` runs on the output rank's
+    device frames as eager ops: at 12 x 1376 x 768 the cast took 72 ms and the permute 53 ms of a ~0.9 s chunk, and
+    copying the FP32 frames to the host instead took 104 ms (they are a non-contiguous view). ``nki_rgb`` does it as
+    one kernel and copies only the uint8 frames (4.2 ms); frames on the host take one threaded pass. Same truncating
+    conversion, same bytes."""
+    if os.environ.get("VIDU_FAST_RGB", "1") == "0":
+        return
+    import torch
+
+    video = importlib.import_module("sglang.multimodal_gen.runtime.realtime.video")
+    if getattr(video._tensor_sample_to_rgb24_array, "_vidu_fast", False):
+        return
+    from sglang_neuron.diffusion.models.vidu_s3 import nki_rgb  # wraps the kernel at import, not per chunk
+
+    def fast(sample):
+        if sample.dim() == 3:
+            sample = sample.unsqueeze(1)
+        if sample.device.type != "cpu":
+            return nki_rgb.rgb24(sample).numpy()
+        before = torch.get_num_threads()
+        torch.set_num_threads(int(os.environ.get("VIDU_RGB_THREADS", "24")))
+        try:
+            frames = sample.permute(1, 2, 3, 0)
+            out = torch.empty(frames.shape, dtype=torch.uint8)
+            out.copy_(frames.mul(255).clamp_(0, 255))
+        finally:
+            torch.set_num_threads(before)
+        return out.numpy()
+
+    fast._vidu_fast = True
+    video._tensor_sample_to_rgb24_array = fast
+
+
+def _install_stage_sync_debug() -> None:
+    """Debug (VIDU_RT_SYNC=1): wait for the device after each Vidu stage and print the stage's time including its
+    device work (the stage logs time only the host's launches). The device runs a rank's graphs in order, so a new
+    one-element op read back waits for everything queued before it."""
+    if os.environ.get("VIDU_RT_SYNC") != "1":
+        return
+    import functools
+    import time
+
+    import torch
+    import torch.distributed as dist
+
+    stages = importlib.import_module(_STAGES_MODULE)
+    for name in ("ViduS3AudioEncodingStage", "ViduS3BackboneStage", "ViduS3RefineDecodeStage"):
+        cls = getattr(stages, name)
+        forward = cls.forward
+
+        def timed(self, batch, server_args, _forward=forward, _name=name):
+            t0 = time.perf_counter()
+            out = _forward(self, batch, server_args)
+            t1 = time.perf_counter()
+            torch.ones(1, device="neuron").add_(1).item()
+            t2 = time.perf_counter()
+            if not dist.is_initialized() or dist.get_rank() == 0:
+                print(f"VIDU_RT_SYNC {_name} chunk={getattr(batch, 'block_idx', None)} host={1e3 * (t1 - t0):.1f}ms "
+                      f"device_tail={1e3 * (t2 - t1):.1f}ms total={1e3 * (t2 - t0):.1f}ms", flush=True)
+            return out
+
+        cls.forward = functools.wraps(forward)(timed)
+
+
+def _install_replay_latents_on_device() -> None:
+    """Keep the refine loop's replay latents (kept for a replay if the MP4 encoder fails) on the device: upstream
+    copies each window's to the host, and on Neuron every device->host copy drains the queued graphs, once a window."""
+    stages = importlib.import_module(_STAGES_MODULE)
+    cls = stages.ViduS3RefineDecodeStage
+    cls.forward = source_guard.with_substitutions(cls.forward, [
+        ("replay_latents.append(z.cpu())", "replay_latents.append(z)"),
+    ])
 
 
 def _install_torch_rope() -> None:
@@ -149,6 +354,47 @@ def _install_vae_tile_graphs_cuda_only() -> None:
     cls.usable = cuda_only_usable
 
 
+_REFINER_GROUPS = {}
+
+
+def _refiner_groups(server_args, env="VIDU_REFINER_TP"):
+    """``VIDU_REFINER_TP=<n>`` (default 4 on 8+ ranks, 0 = the backbone's groups): the Mini refiner's own (TP, Ulysses) groups, TP ``n`` over consecutive ranks (one
+    device's cores at ``n`` = 4) and Ulysses over the world / ``n`` ranks a stride ``n`` apart (one core a device).
+
+    At the backbone's TP 8 x Ulysses 4 an Editing refiner window's two TP all-reduces a block are [2028, 4096] BF16,
+    16 MB a rank over two devices: 37 of its 78 ms on the cores (146 collectives, profiled). TP 4 x Ulysses 8 halves
+    the bytes and keeps them inside a device, for twice the refiner weights a rank."""
+    import os
+
+    import torch.distributed as dist
+
+    value = os.environ.get(env)
+    if value is None:
+        # Default: the refiner at TP 4 (one device's cores) once the world spans more than one device.
+        size = dist.get_world_size()
+        value = "4" if env == "VIDU_REFINER_TP" and size >= 8 and size % 4 == 0 else "0"
+    degree = int(value)
+    if degree <= 0 or not server_args.model_variant.endswith("-mini"):
+        return None
+    if degree not in _REFINER_GROUPS:
+        from sglang.multimodal_gen.runtime.distributed import get_world_group
+        from sglang.multimodal_gen.runtime.distributed.parallel_state import init_parallel_group_coordinator
+
+        world = get_world_group()
+        size = dist.get_world_size()
+        if size % degree:
+            raise ValueError(f"VIDU_REFINER_TP={degree} does not divide the {size} ranks")
+        backend = dist.get_backend(world.device_group)
+        tp = init_parallel_group_coordinator(
+            group_ranks=[list(range(start, start + degree)) for start in range(0, size, degree)],
+            local_rank=world.local_rank, backend=backend, parallel_mode="tensor")
+        sp = init_parallel_group_coordinator(
+            group_ranks=[list(range(start, size, degree)) for start in range(degree)],
+            local_rank=world.local_rank, backend=backend, parallel_mode="vae_decode")
+        _REFINER_GROUPS[degree] = tp, sp
+    return _REFINER_GROUPS[degree]
+
+
 def _install_bf16_tp_attention() -> None:
     """Load the Mini backbone and the refiner in BF16 (the INT8 GEMMs are CUDA kernels), attention sharded over TP."""
     from sglang_neuron.diffusion.models.vidu_s3 import tp_attention
@@ -167,11 +413,23 @@ def _install_bf16_tp_attention() -> None:
         from sglang.multimodal_gen.runtime.distributed import get_tp_group
         from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import dequantize_int8_linears
 
-        model = load_customized(self, component_model_path, server_args, component_name)
-        if server_args.model_variant.endswith("-mini"):
-            # On the host: SGLang moves the returned model to the device.
+        tp = get_tp_group()
+        groups = _refiner_groups(server_args, "VIDU_REFINER_TP" if component_name == "transformer_2"
+                                 else "VIDU_BACKBONE_TP")
+        if groups is None:
+            model = load_customized(self, component_model_path, server_args, component_name)
+        else:
+            tp, sp = groups
+            loader = importlib.import_module(_LOADER_MODULE)
+            saved = loader.get_tp_group, loader.get_sp_group
+            loader.get_tp_group, loader.get_sp_group = (lambda: tp), (lambda: sp)
+            try:
+                model = load_customized(self, component_model_path, server_args, component_name)
+            finally:
+                loader.get_tp_group, loader.get_sp_group = saved
+        if server_args.model_variant.endswith("-mini") or component_name == "transformer_2":
+            # On the host: SGLang moves the returned model to the device. (Pro's backbone is BF16, pro_bf16.)
             dequantize_int8_linears(model, torch.bfloat16)
-            tp = get_tp_group()
             if tp.world_size > 1:
                 tp_attention.shard(model, tp)
             from sglang_neuron.diffusion.models.vidu_s3 import flash_attention, graphs
@@ -243,7 +501,23 @@ def _install_refiner_host_noise() -> None:
     cls = importlib.import_module(_REFINER_MODULE).ViduS3DenseRefiner
     infer = cls.infer
     source_guard.check(infer, _REFINER_INFER_MD5, f"{_REFINER_MODULE}.ViduS3DenseRefiner.infer", __name__)
-    rebuilt = source_guard.with_substitutions(inspect.unwrap(infer), _REFINER_NOISE, decorators=("@torch.inference_mode()\n",))
+    from sglang_neuron.diffusion.models.vidu_s3 import interleave
+
+    substitutions = _REFINER_NOISE
+    if interleave.enabled():
+        # The frame's noise from the request's single upload (interleave), not one upload a frame.
+        module = importlib.import_module(_REFINER_MODULE)
+        module._vidu_refiner_noise = interleave.refiner_noise
+        substitutions = (*_REFINER_NOISE[:2], (
+            "frame.copy_(0.5 * frame + 0.5 * noise)",
+            "frame.copy_(0.5 * frame + 0.5 * _vidu_refiner_noise(noise_seed, noise, frame.device))"))
+    from sglang_neuron.diffusion.models.vidu_s3 import upscale_ahead
+
+    if upscale_ahead.enabled():
+        # The window's upscaled latent from the loop's up-front split upscale (upscale_ahead).
+        importlib.import_module(_REFINER_MODULE)._vidu_upscaled = upscale_ahead.upscaled
+        substitutions = (*substitutions, ("state = self.upscaler(window)", "state = _vidu_upscaled(self, window, start)"))
+    rebuilt = source_guard.with_substitutions(inspect.unwrap(infer), substitutions, decorators=("@torch.inference_mode()\n",))
     cls.infer = torch.inference_mode()(rebuilt)
 
 
