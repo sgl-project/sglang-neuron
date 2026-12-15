@@ -30,7 +30,8 @@ N / T` runs SGLang's Ulysses sequence parallelism across them (`32 / T` heads mu
 - **Static graphs** (`graphs.py`, `whole_step.py`): the refiner DiT, and each backbone block's condition prefill,
   compile once per chunk shape into Neuron graphs (`torch.compile`, the plugin's `sglang_neuron` backend). Once the
   rolling window is full every chunk has the same shapes, and each backbone step (Editing and Avatar: patch embedding,
-  24 blocks, final layer) is one graph; the chunks before it run one graph per block, shared by the 24 blocks. Their
+  24 blocks, final layer) is one graph, and so is an Avatar chunk's condition prefill (the 24 blocks'
+  `prepare_conditions`, `VIDU_AVATAR_PREPARE_GRAPH`); the chunks before it run one graph per block, shared by the 24 blocks. Their
   attention is the plugin's NKI flash attention (`flash_attention.py`); left to SGLang's SDPA backend it lowers to an
   explicit score matrix, 72% of the refiner's device time.
 - **The refiner's mesh** (`VIDU_REFINER_TP`, default 4 on the measured mesh, 32 ranks with the backbone at TP 8): TP 4
@@ -38,7 +39,7 @@ N / T` runs SGLang's Ulysses sequence parallelism across them (`32 / T` heads mu
   all-reduces a block cross two devices and took 37 of the graph's 78 ms; TP 4 keeps them in a device (62 ms a window).
   Its Ulysses groups `[r, r + 4, ..., r + 28]` take one core on each of the 8 devices, a replica-group shape the LNC=2
   runtime accepts.
-- **Sequence-parallel refiner blocks** (`sp_refiner.py`, `VIDU_REFINER_SP`, default on for Editing Mini): each block's
+- **Sequence-parallel refiner blocks** (`sp_refiner.py`, `VIDU_REFINER_SP`, default on for both Minis): each block's
   TP projections run on the rank's own rows, an all-gather before the column-parallel matmuls and a reduce-scatter
   after the row-parallel ones, instead of every TP rank computing every row and all-reducing them. The collectives are
   the compiler's (`VIDU_REFINER_SP_KERNEL=compiler`); `fgcc` runs them as fused all-gather + matmul NKI kernels
@@ -190,7 +191,7 @@ INT8 matmul, and on H200 BF16 Mini is faster than its INT8 default), on the
 | Variant | 4x H200 BF16 | 32 NeuronCores | Ratio |
 |---|---|---|---|
 | editing-mini, 30 s | 28.74 s | 32.83 s | 1.14x |
-| avatar-mini, 10 s | 6.36 s | 9.74 s | 1.53x |
+| avatar-mini, 10 s | 6.36 s | 9.22 s | 1.45x |
 
 (The cookbook's own 4x H200 numbers, warm HTTP at its INT8 default: 29.0 s and 7.1 s. `VIDU_RT_SYNC=1` and
 `VIDU_WINDOW_SYNC=1` print each stage's and each refine window's device time; without them a stage's logged time is
@@ -201,7 +202,7 @@ PSNR of the same requests' MP4s against the H200 BF16 run, mean / minimum over t
 | Variant | 32 NeuronCores BF16 | for scale: H200 INT8 (its default) |
 |---|---|---|
 | editing-mini, 720 frames | 36.20 / 28.62 dB | 34.34 / 19.16 dB |
-| avatar-mini, 241 frames | 26.22 / 18.83 dB | 29.19 / 20.91 dB |
+| avatar-mini, 241 frames | 26.26 / 18.84 dB | 29.19 / 20.91 dB |
 
 The chunked denoise carries rounding from chunk to chunk, so two correct BF16 runs drift apart over a long video: the
 Avatar frames start at 35 dB and fall with the chunk index, as H200's INT8 run does against its BF16 one. Repeated
@@ -222,15 +223,15 @@ refine + decode on the cores, in sequence; SGLang runs a session's chunks one af
 - backbone 和 refiner 在加载时把 INT8 投影反量化为 BF16，attention 按 head 做 TP 切分（`tp_attention.py`）；
 - refiner DiT 和 backbone 每个 block 的条件 prefill 按 chunk 形状编成 Neuron 静态图；滑窗填满后 backbone 每一步（Editing 和 Avatar）整步一张图，Avatar 每 chunk 的条件 prefill（24 个 block 的 `prepare_conditions`）也合成一张图（`whole_step.py`）；attention 用插件的 NKI flash attention；
 - refiner 在实测过的 mesh（32 rank、backbone TP8）上默认改用 TP4（同一 device 的 4 核）× Ulysses8（`VIDU_REFINER_TP`），TP all-reduce 不再跨 device；Ulysses 组 `[r, r+4, …, r+28]` 在 8 个 device 上各占 1 核，是 LNC=2 runtime 接受的形状；
-- Editing Mini 的 refiner block 默认做序列并行（`sp_refiner.py`，`VIDU_REFINER_SP`）：每 rank 只算自己的行，列并行 matmul 前 all-gather、行并行之后 reduce-scatter，代替每个 TP rank 算全部行再 all-reduce；默认用编译器的 collective，`VIDU_REFINER_SP_KERNEL=fgcc` 改用融合 all-gather+matmul 的 NKI kernel（`kernels/vidu/fgcc.py`，这里实测更慢）；
+- 两个 Mini 的 refiner block 默认做序列并行（`sp_refiner.py`，`VIDU_REFINER_SP`）：每 rank 只算自己的行，列并行 matmul 前 all-gather、行并行之后 reduce-scatter，代替每个 TP rank 算全部行再 all-reduce；默认用编译器的 collective，`VIDU_REFINER_SP_KERNEL=fgcc` 改用融合 all-gather+matmul 的 NKI kernel（`kernels/vidu/fgcc.py`，这里实测更慢）；
 - 编译优化级别：backbone `-O3`、refiner `-O2`、VAE `-O1`（`VIDU_CC_OPT` / `VIDU_REFINER_CC_OPT` / `VIDU_VAE_CC_OPT`），其他组合实测更慢；
 - 视频 VAE 按 2-D 网格每 rank 一块，每个 3×3 卷积前图内交换 1 像素 halo（默认 `line`：只在本 rank 的网格行、列内交换），mid block 的整帧 attention 先 gather 整帧，卷积 FP32 累加，结果与不切分一致（`vae_shard.py`，`tests/vidu_s3/test_vae_shard_window.py` 验证）；卷积是 NKI kernel（`nki_conv.py`，默认开）。上游按全部 rank 切条、encode halo 只有 1 列，32 路时 Editing 会掉到 22.2 dB；
 - Ulysses 交换改为等长 all_to_all（`sequence_exchange.py`），并重排 rank，使每个 Ulysses 组是同一 device 的 4 个核；
 - 源视频每个 rank 各自解码，但只转换、缩放自己那几组 8 帧，写进所有 rank 共享映射的 `/dev/shm` 缓冲（`shared_media.py`，像素与上游逐位相同）；refiner 每帧噪声每请求只上传一次；MP4 通过 host 边解码边编码（`host_video_encoder.py`）；
 - 实时 Avatar：每 chunk 的音频只编码一次（DAC 在第一个 rank、wav2vec2 在第二个 rank 并行，然后广播），每 rank 的 torch 线程限在本机 CPU 的份额内；输出 RGB24 由 NKI kernel 在设备上转换（`nki_rgb.py`，逐字节相同），只把 uint8 拷回 host。
 
-性能（cookbook 输入，插件默认配置，`sglang serve` 三次热 HTTP 请求取中位数，独占整机；H200 为同进程第二次请求，比 HTTP 少约 1 s）：Editing 30 s 源视频 32.83 s（4×H200 BF16 为 28.74 s，1.14×）；Avatar 10 s 音频 9.74 s（4×H200 BF16 为 6.36 s，1.53×）。实时 Avatar 每 chunk 751 ms（1.33 chunk/s；实时需要 500 ms，4×H200 为 2.65 chunk/s）。
+性能（cookbook 输入，插件默认配置，`sglang serve` 三次热 HTTP 请求取中位数，独占整机；H200 为同进程第二次请求，比 HTTP 少约 1 s）：Editing 30 s 源视频 32.83 s（4×H200 BF16 为 28.74 s，1.14×）；Avatar 10 s 音频 9.22 s（4×H200 BF16 为 6.36 s，1.45×）。实时 Avatar 每 chunk 751 ms（1.33 chunk/s；实时需要 500 ms，4×H200 为 2.65 chunk/s）。
 
-精度（与 H200 BF16 输出比，均值/最小 PSNR）：Editing 36.20/28.62 dB，Avatar 26.22/18.83 dB；作为参照，H200 自己的 INT8 对 BF16 是 34.34/19.16 与 29.19/20.91 dB。逐 chunk 自回归会累积舍入，长视频两次正确的 BF16 运行也会逐渐分开。两次 Neuron 运行逐位相同。
+精度（与 H200 BF16 输出比，均值/最小 PSNR）：Editing 36.20/28.62 dB，Avatar 26.26/18.84 dB；作为参照，H200 自己的 INT8 对 BF16 是 34.34/19.16 与 29.19/20.91 dB。逐 chunk 自回归会累积舍入，长视频两次正确的 BF16 运行也会逐渐分开。两次 Neuron 运行逐位相同。
 
 </details>
