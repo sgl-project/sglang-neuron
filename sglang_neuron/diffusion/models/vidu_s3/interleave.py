@@ -128,6 +128,88 @@ def install_preupload() -> None:
     _installed = True
 
 
+#: Chunks of Avatar backbone noise drawn and uploaded at once (``_avatar_noise``).
+_AVATAR_NOISE_AHEAD = 32
+
+
+def _avatar_noise(model, generator, tokens: int, channels: int) -> torch.Tensor:
+    """The Avatar chunk's initial noise as ``infer`` draws it (``torch.randn`` from the request's generator, then BF16 on
+    the device), from batches of ``_AVATAR_NOISE_AHEAD`` chunks drawn in order and uploaded together. The generator
+    draws nothing else, so the k-th chunk gets the same numbers; each per-chunk upload drained the device queue, so the
+    chunk's 27 graph launches started with the cores idle."""
+    state = model.__dict__.get("_vidu_avatar_noise")
+    if state is not None and state["generator"] is generator:
+        if state["shape"] != (tokens, channels):
+            raise RuntimeError("Avatar noise shape changed within a session")
+        if state["next"] < len(state["noise"]):
+            state["next"] += 1
+            return state["noise"][state["next"] - 1]
+    host = torch.stack([torch.randn((tokens, channels), generator=generator, device="cpu", dtype=torch.float32)
+                        for _ in range(_AVATAR_NOISE_AHEAD)])
+    uploaded = host.to(model.device, model.dtype)
+    # each chunk its own tensor: an eager op on a view passes the whole stacked buffer
+    noise = [uploaded[i].clone() for i in range(_AVATAR_NOISE_AHEAD)]
+    model.__dict__["_vidu_avatar_noise"] = {"generator": generator, "shape": (tokens, channels), "noise": noise,
+                                            "next": 1}
+    return noise[0]
+
+
+def _avatar_reference_ids(model, ref_grids) -> torch.Tensor:
+    """``infer``'s reference token ids for these reference grids, uploaded once."""
+    import math
+
+    cache = model.__dict__.setdefault("_vidu_reference_ids", {})
+    key = tuple(ref_grids)
+    if key not in cache:
+        cache[key] = torch.tensor([index for index, shape in enumerate(ref_grids, 1) for _ in range(math.prod(shape))],
+                                  device=model.device, dtype=torch.long)
+    return cache[key]
+
+
+def install_avatar_preupload() -> None:
+    """The Avatar backbone ``infer``, rebuilt once with: ``VIDU_AVATAR_PREUPLOAD`` (default 1), the per-chunk uploads --
+    the chunk's noise and the reference ids -- made ahead (see ``_avatar_noise``); and
+    ``whole_step.avatar_prepare_all``, the chunk's condition prefill as one graph."""
+    import importlib
+
+    from sglang_neuron.diffusion.models.vidu_s3 import whole_step
+    from sglang_neuron.sglang_patches import source_guard
+
+    mini = importlib.import_module(_MINI)
+    cls = mini.ViduS3DenseBackbone
+    if getattr(cls.infer, "_vidu_avatar_preupload", False):
+        return
+    mini._vidu_avatar_noise, mini._vidu_avatar_reference_ids = _avatar_noise, _avatar_reference_ids
+    mini._vidu_prepare_all = whole_step.avatar_prepare_all
+    substitutions = [
+        ("conditions, new_audio = [], []\n    for i, block in enumerate(self.vidu_blocks):",
+         "_vidu_ready = _vidu_prepare_all(self, cache, caption_tokens, audio_tokens, reference_tokens, audio_rope, "
+         "audio_history_rope, ref_rope, reference_ids, caption_counts)\n"
+         "    conditions, new_audio = _vidu_ready or ([], [])\n"
+         "    for i, block in (() if _vidu_ready else enumerate(self.vidu_blocks)):"),
+    ]
+    if os.environ.get("VIDU_AVATAR_PREUPLOAD", "1") == "1":
+        substitutions += [
+            ("reference_ids = torch.tensor(",
+             "reference_ids = _vidu_avatar_reference_ids(self, ref_grids) if True else torch.tensor("),
+            # (the dedented source: the call's arguments 12 spaces in)
+            ("video = torch.randn(\n            (frames * height * width, channels),",
+             "video = _vidu_avatar_noise(self, generator, frames * height * width, channels) if True else torch.randn(\n"
+             "            (frames * height * width, channels),"),
+        ]
+    rebuilt = source_guard.with_substitutions(inspect_unwrap(cls.infer), substitutions,
+                                              decorators=("@torch.inference_mode()\n", '@torch.autocast("cuda", enabled=False)\n'))
+    infer = torch.inference_mode()(torch.autocast("cuda", enabled=False)(rebuilt))
+    infer._vidu_avatar_preupload = True
+    cls.infer = infer
+
+
+def inspect_unwrap(fn):
+    import inspect
+
+    return inspect.unwrap(fn)
+
+
 class LazyWindows:
     """The backbone's per-chunk LR latents, each made when the refine loop first needs it or prefetches it."""
 

@@ -132,3 +132,48 @@ def _install_avatar(cls, steady) -> None:
             mini.DenseBlock.forward_avatar = block_graph
 
     cls.forward = whole_avatar_step
+
+
+def _prepare_all_eager(self, cache, caption_tokens, audio_tokens, reference_tokens, audio_rope, audio_history_rope,
+                       ref_rope, reference_ids, caption_counts):
+    # upstream infer's condition loop, verbatim
+    conditions, new_audio = [], []
+    for i, block in enumerate(self.vidu_blocks):
+        caption_tokens, audio_tokens, reference_tokens, condition, raw_audio = block(
+            block.prepare_conditions, caption_tokens, audio_tokens, reference_tokens,
+            [part.audio[i] for part in cache], audio_rope, audio_history_rope, ref_rope, reference_ids,
+            caption_counts)
+        conditions.append(condition)
+        new_audio.append(raw_audio)
+    return conditions, new_audio
+
+
+def avatar_prepare_all(self, cache, caption_tokens, audio_tokens, reference_tokens, audio_rope, audio_history_rope,
+                       ref_rope, reference_ids, caption_counts):
+    """``VIDU_AVATAR_PREPARE_GRAPH`` (default 1): an Avatar chunk's condition prefill -- the 24 blocks'
+    ``prepare_conditions`` -- as one graph once the window is full (same shapes every chunk), returning
+    ``(conditions, new_audio)``; ``None`` keeps upstream's loop of per-block graphs. Each per-block launch paid its
+    guard checks and output allocation on the host, 24 times a chunk, while the cores waited."""
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3 import mini
+
+    if (os.environ.get("VIDU_AVATAR_PREPARE_GRAPH", "1") != "1" or audio_tokens.device.type == "cpu"
+            or len(cache) != self.sink_chunks + self.window_chunks):
+        return None
+    graph = self.__dict__.get("_vidu_prepare_graph")
+    if graph is None:
+        from sglang_neuron.diffusion.compile_backend import compile_graph
+        from sglang_neuron.diffusion.models.vidu_s3.graphs import TRANSFORMER_COMPILER_ARGS
+
+        graph = self.__dict__["_vidu_prepare_graph"] = compile_graph(
+            functools.partial(_prepare_all_eager, self), TRANSFORMER_COMPILER_ARGS)
+    block_graph = mini.DenseBlock.prepare_conditions
+    block_eager = getattr(block_graph, "__wrapped__", None)
+    if block_eager is None:
+        return None
+    mini.DenseBlock.prepare_conditions = block_eager  # inside the graph the blocks run their own code
+    try:
+        conditions, new_audio = graph(cache, caption_tokens, audio_tokens, reference_tokens, audio_rope,
+                                      audio_history_rope, ref_rope, reference_ids, caption_counts)
+    finally:
+        mini.DenseBlock.prepare_conditions = block_graph
+    return list(conditions), list(new_audio)

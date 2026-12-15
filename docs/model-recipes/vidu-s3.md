@@ -220,7 +220,7 @@ refine + decode on the cores, in sequence; SGLang runs a session's chunks one af
 
 主要改动：
 - backbone 和 refiner 在加载时把 INT8 投影反量化为 BF16，attention 按 head 做 TP 切分（`tp_attention.py`）；
-- refiner DiT 和 backbone 每个 block 的条件 prefill 按 chunk 形状编成 Neuron 静态图；滑窗填满后 backbone 每一步（Editing 和 Avatar）整步一张图（`whole_step.py`）；attention 用插件的 NKI flash attention；
+- refiner DiT 和 backbone 每个 block 的条件 prefill 按 chunk 形状编成 Neuron 静态图；滑窗填满后 backbone 每一步（Editing 和 Avatar）整步一张图，Avatar 每 chunk 的条件 prefill（24 个 block 的 `prepare_conditions`）也合成一张图（`whole_step.py`）；attention 用插件的 NKI flash attention；
 - refiner 在实测过的 mesh（32 rank、backbone TP8）上默认改用 TP4（同一 device 的 4 核）× Ulysses8（`VIDU_REFINER_TP`），TP all-reduce 不再跨 device；Ulysses 组 `[r, r+4, …, r+28]` 在 8 个 device 上各占 1 核，是 LNC=2 runtime 接受的形状；
 - Editing Mini 的 refiner block 默认做序列并行（`sp_refiner.py`，`VIDU_REFINER_SP`）：每 rank 只算自己的行，列并行 matmul 前 all-gather、行并行之后 reduce-scatter，代替每个 TP rank 算全部行再 all-reduce；默认用编译器的 collective，`VIDU_REFINER_SP_KERNEL=fgcc` 改用融合 all-gather+matmul 的 NKI kernel（`kernels/vidu/fgcc.py`，这里实测更慢）；
 - 编译优化级别：backbone `-O3`、refiner `-O2`、VAE `-O1`（`VIDU_CC_OPT` / `VIDU_REFINER_CC_OPT` / `VIDU_VAE_CC_OPT`），其他组合实测更慢；

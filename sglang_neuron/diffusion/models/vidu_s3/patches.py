@@ -120,6 +120,7 @@ def install() -> None:
         _install_replay_latents_on_device()
     interleave.install()
     interleave.install_preupload()
+    interleave.install_avatar_preupload()
     from sglang_neuron.diffusion.models.vidu_s3 import upscale_ahead
 
     upscale_ahead.install()
