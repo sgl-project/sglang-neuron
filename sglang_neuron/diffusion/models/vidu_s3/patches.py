@@ -107,6 +107,7 @@ def install() -> None:
     _install_audio_upload_once()
     _install_audio_encoding_threads()
     _install_shared_audio_condition()
+    _install_raw_frames_in_inference_mode()
     _install_fast_rgb24()
     _install_compiled_mark()
 
@@ -293,6 +294,32 @@ def _install_compiled_mark() -> None:
         return graph(frames.contiguous(), shadow, weight)
 
     media.marked_video = marked_video
+
+
+def _install_raw_frames_in_inference_mode() -> None:
+    """Realtime raw-RGB output: split a chunk's frames in inference mode.
+
+    The stages run under the platform's ``torch.inference_mode()``, so a chunk's output is an inference tensor, and
+    the worker hands it to ``build_raw_rgb_frame_batches`` outside that mode, where ``list(output)`` unbinds it. On
+    torch-neuronx that unbind raises "Inference tensors do not track version counter" for any device tensor that is
+    not itself a view (CPU tensors and views pass), so a session fails at its first chunk. Inside inference mode the
+    same unbind is fine; the frames are only read and converted to bytes there."""
+    import functools
+
+    import torch
+
+    worker = importlib.import_module("sglang.multimodal_gen.runtime.managers.gpu_worker")
+    build = worker.build_raw_rgb_frame_batches
+    if getattr(build, "_vidu_inference", False):
+        return
+
+    @functools.wraps(build)
+    def build_in_inference_mode(*args, **kwargs):
+        with torch.inference_mode():
+            return build(*args, **kwargs)
+
+    build_in_inference_mode._vidu_inference = True
+    worker.build_raw_rgb_frame_batches = build_in_inference_mode
 
 
 def _install_fast_rgb24() -> None:

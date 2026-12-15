@@ -208,10 +208,9 @@ The chunked denoise carries rounding from chunk to chunk, so two correct BF16 ru
 Avatar frames start at 35 dB and fall with the chunk index, as H200's INT8 run does against its BF16 one. Repeated
 Neuron requests are bit-identical.
 
-**Realtime Avatar** (`tools/vidu_s3/realtime_client.py`, the 10 s example in 20 chunks): 751 ms a chunk
-(1.33 chunks/s; real time needs 500 ms, 2 chunks/s; 4x H200 2.65 chunks/s), the first chunk 1.3 s after the
-session opens. A chunk is about 140 ms of audio encoding on the host, 275 ms of backbone (three steps) and 330 ms of
-refine + decode on the cores, in sequence; SGLang runs a session's chunks one after another.
+**Realtime Avatar** (`tools/vidu_s3/realtime_client.py`, the 10 s example in 20 chunks): 697 ms a chunk
+(1.44 chunks/s; 707 ms paced at the audio's rate; real time needs 500 ms, 2 chunks/s; 4x H200 2.65 chunks/s), the
+first chunk 1.2 s after a warm session opens. SGLang runs a session's chunks one after another.
 
 <details><summary>中文</summary>
 
@@ -230,7 +229,7 @@ refine + decode on the cores, in sequence; SGLang runs a session's chunks one af
 - 源视频每个 rank 各自解码，但只转换、缩放自己那几组 8 帧，写进所有 rank 共享映射的 `/dev/shm` 缓冲（`shared_media.py`，像素与上游逐位相同）；refiner 每帧噪声每请求只上传一次；MP4 通过 host 边解码边编码（`host_video_encoder.py`）；
 - 实时 Avatar：每 chunk 的音频只编码一次（DAC 在第一个 rank、wav2vec2 在第二个 rank 并行，然后广播），每 rank 的 torch 线程限在本机 CPU 的份额内；输出 RGB24 由 NKI kernel 在设备上转换（`nki_rgb.py`，逐字节相同），只把 uint8 拷回 host。
 
-性能（cookbook 输入，插件默认配置，`sglang serve` 三次热 HTTP 请求取中位数，独占整机；H200 为同进程第二次请求，比 HTTP 少约 1 s）：Editing 30 s 源视频 32.83 s（4×H200 BF16 为 28.74 s，1.14×）；Avatar 10 s 音频 9.22 s（4×H200 BF16 为 6.36 s，1.45×）。实时 Avatar 每 chunk 751 ms（1.33 chunk/s；实时需要 500 ms，4×H200 为 2.65 chunk/s）。
+性能（cookbook 输入，插件默认配置，`sglang serve` 三次热 HTTP 请求取中位数，独占整机；H200 为同进程第二次请求，比 HTTP 少约 1 s）：Editing 30 s 源视频 32.83 s（4×H200 BF16 为 28.74 s，1.14×）；Avatar 10 s 音频 9.22 s（4×H200 BF16 为 6.36 s，1.45×）。实时 Avatar 每 chunk 697 ms（1.44 chunk/s，按语速送 707 ms；实时需要 500 ms，4×H200 为 2.65 chunk/s）。
 
 精度（与 H200 BF16 输出比，均值/最小 PSNR）：Editing 36.20/28.62 dB，Avatar 26.26/18.84 dB；作为参照，H200 自己的 INT8 对 BF16 是 34.34/19.16 与 29.19/20.91 dB。逐 chunk 自回归会累积舍入，长视频两次正确的 BF16 运行也会逐渐分开。两次 Neuron 运行逐位相同。
 
