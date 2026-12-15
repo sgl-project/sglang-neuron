@@ -3,12 +3,13 @@
 
 Sends the portrait and prompt, then the WAV (24 kHz mono int16) in 0.5 s PCM chunks, all at once or ``--paced`` at the
 audio's own rate, then ``end``; prints the first chunk's latency, the steady time per chunk (from the third chunk on)
-and, paced, how far each chunk's frames trail its audio.
+and, paced, how far each chunk's frames trail its audio; ``--md5`` also prints the md5 of all frame bytes, in order.
 
-    python tools/vidu_s3/realtime_client.py portrait.png audio.wav prompt.json [--paced] [--port 30000]
+    python tools/vidu_s3/realtime_client.py portrait.png audio.wav prompt.json [--paced] [--md5] [--port 30000]
 """
 
 import asyncio
+import hashlib
 import json
 import sys
 import time
@@ -26,11 +27,12 @@ def _args():
     if "--port" in sys.argv:
         rest.remove(str(port))
     image, wav, prompt_file = rest[:3]
-    return image, wav, prompt_file, "--paced" in sys.argv, port
+    return image, wav, prompt_file, "--paced" in sys.argv, "--md5" in sys.argv, port
 
 
 async def main():
-    image, wav, prompt_file, paced, port = _args()
+    image, wav, prompt_file, paced, md5, port = _args()
+    digest = hashlib.md5()
     with wave.open(wav) as w:
         if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (24000, 1, 2):
             raise SystemExit("the WAV must be 24 kHz mono int16")
@@ -64,9 +66,15 @@ async def main():
             if kind == "error":
                 raise SystemExit(f"error: {header}")
             if kind == "frame_batch_header":
-                await ws.recv()  # the frames
+                data = await ws.recv()  # the frames
+                if md5:
+                    digest.update(data)
             elif kind != "frame_batch":
                 continue
+            elif md5:  # frames inline in the message
+                for value in header.get("frames") or ():
+                    if isinstance(value, (bytes, bytearray, memoryview)):
+                        digest.update(value)
             frames += int(header.get("num_frames", 0) or 0)
             if header.get("is_final_frame_batch", True):
                 arrivals[int(header["chunk_index"])] = time.perf_counter() - t0
@@ -77,6 +85,8 @@ async def main():
     if gaps:
         steady = gaps[2:] or gaps
         print(f"steady {1e3 * sum(steady) / len(steady):.1f} ms/chunk = {len(steady) / sum(steady):.2f} chunks/s")
+    if md5:
+        print(f"frames md5 {digest.hexdigest()}")
     if paced:
         lag = [arrivals[k] - sent[k] for k in sorted(arrivals) if k < len(sent)]
         print("frames behind audio (s): " + " ".join(f"{x:.2f}" for x in lag))

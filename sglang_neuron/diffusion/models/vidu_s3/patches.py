@@ -108,6 +108,8 @@ def install() -> None:
     _install_audio_encoding_threads()
     _install_shared_audio_condition()
     _install_raw_frames_in_inference_mode()
+    _install_quality_once()
+    _install_realtime_overlap()
     _install_fast_rgb24()
     _install_compiled_mark()
 
@@ -296,6 +298,112 @@ def _install_compiled_mark() -> None:
     media.marked_video = marked_video
 
 
+#: ViduS3RefineDecodeStage._forward_realtime and GPUWorker.__init__ at fba287ba.
+_REFINE_REALTIME_MD5 = "fdf54517e501bcb3cc8738e570ba4ff9"
+_WORKER_INIT_MD5 = "094b993e3c2d1f38c7f99c46b8e3cbd0"
+
+
+def _install_realtime_overlap() -> None:
+    """Realtime Avatar: let a chunk's host work run while the cores finish the previous chunk (VIDU_RT_OVERLAP=0
+    keeps upstream's).
+
+    A chunk is host audio encoding, then the backbone's and the refiner's graphs. Three things kept the host waiting
+    on the cores instead, so the cores idled through every chunk's audio encoding:
+
+    - ``GPUWorker`` defers a chunk's output finalize (the frames' copy to the host and the reply) to its finalize
+      thread only on CUDA (``_async_output_save``), so on Neuron the next chunk starts once the frames are on the
+      host. Here the output rank defers it too (``--async-output-save``, as on CUDA); the frames' uint8 conversion
+      (``nki_rgb``) is still queued by the request thread, right behind the decode, and the finalize thread only
+      copies the result.
+    - The refine stage uploads the session's HR reference latent every chunk (the session state holds CPU tensors,
+      as it is broadcast with each request); an upload waits for every graph queued before it, ~180 ms of the
+      backbone's. Each rank keeps the session's device copy instead, taken on its first chunk."""
+    if os.environ.get("VIDU_RT_OVERLAP", "1") == "0":
+        return
+    import functools
+
+    import torch
+
+    stages = importlib.import_module(_STAGES_MODULE)
+    cls = stages.ViduS3RefineDecodeStage
+    if getattr(cls._forward_realtime, "_vidu_overlap", False):
+        return
+    source_guard.check(cls._forward_realtime, _REFINE_REALTIME_MD5, f"{_STAGES_MODULE}.ViduS3RefineDecodeStage._forward_realtime",
+                       __name__)
+    worker_module = importlib.import_module("sglang.multimodal_gen.runtime.managers.gpu_worker")
+    worker_init = worker_module.GPUWorker.__init__
+    source_guard.check(worker_init, _WORKER_INIT_MD5, "sglang.multimodal_gen.runtime.managers.gpu_worker.GPUWorker.__init__",
+                       __name__)
+
+    references: dict = {}
+
+    def reference_on_device(batch, state, device):
+        key = getattr(batch, "realtime_session_id", None)
+        held = references.get(key)
+        if held is None or batch.block_idx == 0:
+            references.clear()  # one live session at a time (RealtimeSessionCache(max_sessions=1))
+            held = references[key] = state.reference_latent.to(device)
+        return held
+
+    def rgb24_queued(video):
+        if (os.environ.get("VIDU_FAST_RGB", "1") == "0" or not isinstance(video, torch.Tensor)
+                or video.device.type != "neuron" or video.dim() != 5):
+            return video
+        from sglang_neuron.diffusion.models.vidu_s3 import nki_rgb
+
+        # [B, 3, F, H, W] float -> [B, F, H, W, 3] uint8, queued (``_install_fast_rgb24`` copies it as is)
+        return torch.stack([nki_rgb.rgb24_device(sample) for sample in video])
+
+    stages._vidu_reference_on_device = reference_on_device
+    stages._vidu_rgb24_queued = rgb24_queued
+    rebuilt = source_guard.with_substitutions(cls._forward_realtime, [
+        ("state.reference_latent.to(window.device),", "_vidu_reference_on_device(batch, state, window.device),"),
+        ("output=marked_video(frames) if output_rank else None,",
+         "output=_vidu_rgb24_queued(marked_video(frames)) if output_rank else None,"),
+    ])
+    rebuilt._vidu_overlap = True
+    cls._forward_realtime = rebuilt
+
+    signature = inspect.signature(worker_init)
+
+    @functools.wraps(worker_init)
+    def init(self, *args, **kwargs):
+        worker_init(self, *args, **kwargs)
+        server_args = signature.bind(self, *args, **kwargs).arguments.get("server_args")
+        if not self._async_output_save and getattr(server_args, "async_output_save", False) and self.is_output_rank:
+            self._async_output_save = True
+
+    worker_module.GPUWorker.__init__ = init
+
+
+def _install_quality_once() -> None:
+    """Set a denoising stage's request quality only when it changes (VIDU_QUALITY_ONCE=0 keeps upstream's per call).
+
+    ``_ViduS3DenoisingStage._set_quality`` runs at the start of every backbone and refine call: it walks the model's
+    modules to mount or unmount the quality-gated CUDA fusions (and the B300 FA4 layers), ~25 ms of host time a stage
+    on a realtime chunk while the cores wait for the stage's first graph. With the same quality as the stage's last
+    call the walk finds nothing to change, so it is skipped."""
+    if os.environ.get("VIDU_QUALITY_ONCE", "1") == "0":
+        return
+    import functools
+
+    cls = importlib.import_module(_STAGES_MODULE)._ViduS3DenoisingStage
+    set_quality = cls._set_quality
+    if getattr(set_quality, "_vidu_once", False):
+        return
+
+    @functools.wraps(set_quality)
+    def once(self, quality):
+        if self.__dict__.get("_vidu_quality", object()) == quality:
+            return None
+        out = set_quality(self, quality)
+        self.__dict__["_vidu_quality"] = quality
+        return out
+
+    once._vidu_once = True
+    cls._set_quality = once
+
+
 def _install_raw_frames_in_inference_mode() -> None:
     """Realtime raw-RGB output: split a chunk's frames in inference mode.
 
@@ -341,6 +449,8 @@ def _install_fast_rgb24() -> None:
     from sglang_neuron.diffusion.models.vidu_s3 import nki_rgb  # wraps the kernel at import, not per chunk
 
     def fast(sample):
+        if sample.dtype == torch.uint8 and sample.dim() == 4:  # [F, H, W, 3], converted on the device already
+            return sample.cpu().numpy()
         if sample.dim() == 3:
             sample = sample.unsqueeze(1)
         if sample.device.type != "cpu":
