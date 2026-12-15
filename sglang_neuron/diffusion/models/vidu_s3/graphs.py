@@ -177,6 +177,16 @@ def install() -> None:
     if os.environ.get("VIDU_REFINER_WHERE", "1") == "1":
         refiner.refiner_affine = refiner_affine
     refiner.ViduS3DenseRefiner.prepare_positions = _cached_positions(refiner.ViduS3DenseRefiner.prepare_positions)
+    from sglang_neuron.diffusion.models.vidu_s3 import upscaler_graph
+
+    if upscaler_graph.enabled():
+        eager_upscaler = upscaler_forward
+
+        def upscaler_forward(self, x):
+            if x.device.type != "neuron" or not upscaler_graph.wanted(x):
+                return eager_upscaler(self, x)
+            return upscaler_graph.build(self, bilinear_resize)(x.float().contiguous())
+
     refiner.LatentUpscaler.forward = upscaler_forward
     from sglang_neuron.diffusion.models.vidu_s3 import whole_step
 

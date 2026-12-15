@@ -3,9 +3,11 @@
 
 Sends the portrait and prompt, then the WAV (24 kHz mono int16) in 0.5 s PCM chunks, all at once or ``--paced`` at the
 audio's own rate, then ``end``; prints the first chunk's latency, the steady time per chunk (from the third chunk on)
-and, paced, how far each chunk's frames trail its audio; ``--md5`` also prints the md5 of all frame bytes, in order.
+and, paced, how far each chunk's frames trail its audio; ``--md5`` also prints the md5 of all frame bytes, in order,
+and ``--save PATH`` writes them there (RGB24, frame after frame).
 
-    python tools/vidu_s3/realtime_client.py portrait.png audio.wav prompt.json [--paced] [--md5] [--port 30000]
+    python tools/vidu_s3/realtime_client.py portrait.png audio.wav prompt.json [--paced] [--md5] [--save out.rgb] \
+        [--port 30000]
 """
 
 import asyncio
@@ -22,17 +24,23 @@ CHUNK = 24000  # bytes: 0.5 s of int16 mono at 24 kHz
 
 
 def _args():
-    rest = [a for a in sys.argv[1:] if not a.startswith("--")]
-    port = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else 30000
-    if "--port" in sys.argv:
-        rest.remove(str(port))
+    argv = list(sys.argv[1:])
+    values = {}
+    for flag in ("--port", "--save"):
+        if flag in argv:
+            i = argv.index(flag)
+            values[flag] = argv[i + 1]
+            del argv[i:i + 2]
+    rest = [a for a in argv if not a.startswith("--")]
     image, wav, prompt_file = rest[:3]
-    return image, wav, prompt_file, "--paced" in sys.argv, "--md5" in sys.argv, port
+    return (image, wav, prompt_file, "--paced" in argv, "--md5" in argv, int(values.get("--port", 30000)),
+            values.get("--save"))
 
 
 async def main():
-    image, wav, prompt_file, paced, md5, port = _args()
+    image, wav, prompt_file, paced, md5, port, save = _args()
     digest = hashlib.md5()
+    out = open(save, "wb") if save else None
     with wave.open(wav) as w:
         if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (24000, 1, 2):
             raise SystemExit("the WAV must be 24 kHz mono int16")
@@ -69,16 +77,22 @@ async def main():
                 data = await ws.recv()  # the frames
                 if md5:
                     digest.update(data)
+                if out is not None:
+                    out.write(data)
             elif kind != "frame_batch":
                 continue
-            elif md5:  # frames inline in the message
+            elif md5 or out is not None:  # frames inline in the message
                 for value in header.get("frames") or ():
                     if isinstance(value, (bytes, bytearray, memoryview)):
                         digest.update(value)
+                        if out is not None:
+                            out.write(value)
             frames += int(header.get("num_frames", 0) or 0)
             if header.get("is_final_frame_batch", True):
                 arrivals[int(header["chunk_index"])] = time.perf_counter() - t0
         await task
+    if out is not None:
+        out.close()
     ts = [arrivals[k] for k in sorted(arrivals)]
     print(f"first chunk {ts[0]:.3f} s, last {ts[-1]:.3f} s, {len(ts)} chunks, {frames} frames")
     gaps = [b - a for a, b in zip(ts, ts[1:])]

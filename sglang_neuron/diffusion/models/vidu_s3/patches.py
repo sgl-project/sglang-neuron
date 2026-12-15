@@ -301,6 +301,8 @@ def _install_compiled_mark() -> None:
 #: ViduS3RefineDecodeStage._forward_realtime and GPUWorker.__init__ at fba287ba.
 _REFINE_REALTIME_MD5 = "fdf54517e501bcb3cc8738e570ba4ff9"
 _WORKER_INIT_MD5 = "094b993e3c2d1f38c7f99c46b8e3cbd0"
+#: ViduS3BackboneStage._forward_realtime at fba287ba.
+_BACKBONE_REALTIME_MD5 = "d5ddf44b4dc68ba2192cbbb2ac94d029"
 
 
 def _install_realtime_overlap() -> None:
@@ -317,7 +319,11 @@ def _install_realtime_overlap() -> None:
       copies the result.
     - The refine stage uploads the session's HR reference latent every chunk (the session state holds CPU tensors,
       as it is broadcast with each request); an upload waits for every graph queued before it, ~180 ms of the
-      backbone's. Each rank keeps the session's device copy instead, taken on its first chunk."""
+      backbone's. Each rank keeps the session's device copy instead, taken on its first chunk.
+    - The refiner uploads the chunk's DAC tokens (``audio_ref``) in its ``infer``, behind the backbone's graphs: the
+      upload waits for them, and the refine's eager upscaler then starts on idle cores, one host launch at a time. The
+      backbone stage uploads them instead, next to its own audio upload (which waits for the previous chunk anyway),
+      cast on the host to the refiner's BF16 as the refiner's ``.to(device, dtype)`` does, so that ``.to`` is a no-op."""
     if os.environ.get("VIDU_RT_OVERLAP", "1") == "0":
         return
     import functools
@@ -354,10 +360,33 @@ def _install_realtime_overlap() -> None:
         # [B, 3, F, H, W] float -> [B, F, H, W, 3] uint8, queued (``_install_fast_rgb24`` copies it as is)
         return torch.stack([nki_rgb.rgb24_device(sample) for sample in video])
 
+    def audio_ref_on_device(extra, model):
+        held = extra.pop("_vidu_audio_ref", None)
+        if held is not None and held.device == model.device and held.dtype == model.dtype:
+            return held
+        return extra["audio_ref"]
+
+    backbone = stages.ViduS3BackboneStage
+    source_guard.check(backbone._forward_realtime, _BACKBONE_REALTIME_MD5,
+                       f"{_STAGES_MODULE}.ViduS3BackboneStage._forward_realtime", __name__)
+    backbone_realtime = backbone._forward_realtime
+
+    @functools.wraps(backbone_realtime)
+    def backbone_uploading(self, batch):
+        dac = batch.extra.get("audio_ref")
+        device = getattr(self.model, "device", None)
+        if isinstance(dac, torch.Tensor) and dac.device.type == "cpu" and getattr(device, "type", None) == "neuron":
+            batch.extra["_vidu_audio_ref"] = dac.to(torch.bfloat16).to(device)
+        return backbone_realtime(self, batch)
+
+    backbone._forward_realtime = backbone_uploading
+
     stages._vidu_reference_on_device = reference_on_device
     stages._vidu_rgb24_queued = rgb24_queued
+    stages._vidu_audio_ref_on_device = audio_ref_on_device
     rebuilt = source_guard.with_substitutions(cls._forward_realtime, [
         ("state.reference_latent.to(window.device),", "_vidu_reference_on_device(batch, state, window.device),"),
+        ('extra["audio_ref"],', "_vidu_audio_ref_on_device(extra, self.model),"),
         ("output=marked_video(frames) if output_rank else None,",
          "output=_vidu_rgb24_queued(marked_video(frames)) if output_rank else None,"),
     ])
