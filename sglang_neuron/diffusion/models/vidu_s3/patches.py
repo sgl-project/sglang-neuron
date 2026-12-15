@@ -24,6 +24,7 @@ pipeline calls it, and so does the CPU reference run's ``sitecustomize``.
 
 from __future__ import annotations
 
+import functools
 import importlib
 import inspect
 import os
@@ -107,6 +108,7 @@ def install() -> None:
     _install_audio_encoding_threads()
     _install_shared_audio_condition()
     _install_fast_rgb24()
+    _install_compiled_mark()
 
     from sglang_neuron.diffusion.models.vidu_s3 import host_video_encoder, sequence_exchange, shared_media, vae_shard
 
@@ -117,6 +119,7 @@ def install() -> None:
     if not interleave.enabled():
         _install_replay_latents_on_device()
     interleave.install()
+    interleave.install_preupload()
     from sglang_neuron.diffusion.models.vidu_s3 import upscale_ahead
 
     upscale_ahead.install()
@@ -125,6 +128,9 @@ def install() -> None:
     sequence_exchange.install()
     shared_media.install()
     _install_stage_sync_debug()  # last: it wraps forwards the patches above rebuild from source
+    from sglang_neuron.diffusion.models.vidu_s3 import window_timing
+
+    window_timing.install()
     _installed = True
 
 
@@ -224,17 +230,68 @@ def _install_shared_audio_condition() -> None:
             torch.set_num_threads(int(os.environ.get(env, default) if env else default))
             try:
                 mine = encode_one(which, dac, speech, wave, previous)
+            except Exception as error:  # broadcast it, or every other rank waits on the broadcast forever
+                mine = RuntimeError(f"Avatar audio encoder ({which}) failed on rank {rank}: {error!r}")
             finally:
                 torch.set_num_threads(before)
-        box = [mine if rank == world.ranks[0] else None]
-        dist.broadcast_object_list(box, src=world.ranks[0], group=world.cpu_group)
-        audio_ref = box[0]
-        box = [mine if rank == world.ranks[1] else None]
-        dist.broadcast_object_list(box, src=world.ranks[1], group=world.cpu_group)
-        return audio_ref, box[0]
+        out = []
+        for src in world.ranks[:2]:  # both broadcasts always run, so a failure on either rank leaves no one waiting
+            box = [mine if rank == src else None]
+            dist.broadcast_object_list(box, src=src, group=world.cpu_group)
+            out.append(box[0])
+        for value in out:
+            if isinstance(value, Exception):
+                raise value
+        return out[0], out[1]
 
     shared_condition._vidu_shared = True
     stages.audio_condition = shared_condition
+
+
+def _install_compiled_mark() -> None:
+    """``VIDU_MARK_GRAPH`` (default 1): the output mark (``marked_video``) on a Neuron window as one graph.
+
+    Upstream applies it in place with ~8 eager ops a window; on Neuron each eager op takes ~3 ms on the host to
+    launch, with the cores idle between them (~9.5 ms a window at Editing's 720 frames). The mark's alpha is still
+    rendered on the host once per frame size into frame-wide shadow and lerp-weight maps (see ``mark``)."""
+    if os.environ.get("VIDU_MARK_GRAPH", "1") != "1":
+        return
+    import torch
+
+    from sglang_neuron.diffusion.compile_backend import compile_graph
+
+    media = importlib.import_module(f"{_STAGES_MODULE}_media")
+    original = media.marked_video
+    graphs: dict = {}
+
+    def mark(frames, shadow, weight):
+        # Outside the mark the shadow factor is 1 and the lerp weight 0: x * 1 and p + 0 * (1 - p) are exact, so this
+        # is upstream's in-place shadow multiply and lerp (weight < 0.5: start + weight * (end - start)) frame-wide.
+        pixels = frames.mul(0.5).add(0.5).clamp(0, 1) * shadow
+        return pixels + weight * (1 - pixels)
+
+    def marked_video(frames):
+        if frames.device.type != "neuron" or frames.dtype != torch.float32:
+            return original(frames)
+        width, height = frames.size(-1), frames.size(-2)
+        key = (height, width)
+        maps = graphs.get(key)
+        if maps is None:
+            alpha = media._mark_alpha(width, torch.device("cpu")).float()
+            h, w = alpha.shape
+            h, w = min(h, height - 1), min(w, width - 1)
+            alpha = alpha[:h, :w]
+            y, x = max(0, height - h - 10), max(0, width - w - 10)
+            shadow = torch.ones(height, width)
+            shadow[y + 1: y + h + 1, x + 1: x + w + 1] = 1 - alpha * 0.10
+            weight = torch.zeros(height, width)
+            weight[y: y + h, x: x + w] = alpha * 0.15
+            graph = compile_graph(mark, ("--model-type=transformer", "-O1"))
+            maps = graphs[key] = (graph, shadow.to(frames.device), weight.to(frames.device))
+        graph, shadow, weight = maps
+        return graph(frames.contiguous(), shadow, weight)
+
+    media.marked_video = marked_video
 
 
 def _install_fast_rgb24() -> None:
@@ -371,10 +428,13 @@ def _refiner_groups(server_args, env="VIDU_REFINER_TP"):
 
     value = os.environ.get(env)
     if value is None:
-        # Default: the refiner at TP 4 (one device's cores) x Ulysses 8 on the 32-rank mesh it was measured on. On
-        # 8 ranks (TP 4 x Ulysses 2) an Avatar request fails in the runtime ("Invalid NEFF, instruction, or input").
-        size = dist.get_world_size()
-        value = "4" if env == "VIDU_REFINER_TP" and size >= 32 and size % 4 == 0 else "0"
+        # Default: only on the mesh it was measured on, 32 ranks with the backbone at TP 8 x Ulysses 4. There the
+        # Ulysses groups [r, r + 4, ..., r + 28] take one core on each of the 8 devices, a replica-group shape the
+        # LNC=2 runtime accepts (all cores of 1-2 linked devices, or one core a device); other strided layouts are
+        # what use_ulysses_blocks avoids. On 8 ranks (TP 4 x Ulysses 2) an Avatar request fails in the runtime
+        # ("Invalid NEFF, instruction, or input").
+        measured = dist.get_world_size() == 32 and (server_args.tp_size or 1) == 8
+        value = "4" if env == "VIDU_REFINER_TP" and measured else "0"
     degree = int(value)
     if degree <= 0 or not server_args.model_variant.endswith("-mini"):
         return None
@@ -434,6 +494,11 @@ def _install_bf16_tp_attention() -> None:
             dequantize_int8_linears(model, torch.bfloat16)
             if tp.world_size > 1:
                 tp_attention.shard(model, tp)
+                from sglang_neuron.diffusion.models.vidu_s3 import sp_refiner
+
+                if component_name == "transformer_2" and sp_refiner.enabled(
+                        model, server_args.model_variant.endswith("-mini")):
+                    sp_refiner.enable(model, tp)
             from sglang_neuron.diffusion.models.vidu_s3 import flash_attention, graphs
 
             if graphs.installed():
@@ -506,7 +571,7 @@ def _install_refiner_host_noise() -> None:
     from sglang_neuron.diffusion.models.vidu_s3 import interleave
 
     substitutions = _REFINER_NOISE
-    if interleave.enabled():
+    if interleave.refiner_noise_enabled():
         # The frame's noise from the request's single upload (interleave), not one upload a frame.
         module = importlib.import_module(_REFINER_MODULE)
         module._vidu_refiner_noise = interleave.refiner_noise

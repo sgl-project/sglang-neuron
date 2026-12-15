@@ -33,6 +33,18 @@ def enabled() -> bool:
     return os.environ.get("VIDU_INTERLEAVE", "0") == "1"
 
 
+def preupload_enabled() -> bool:
+    """``VIDU_PREUPLOAD`` (default 1; without ``VIDU_INTERLEAVE``): only the single uploads -- every chunk's source slice and
+    initial noise and every refiner frame's noise up front -- with the backbone and the refine loop run as upstream
+    does. Each per-chunk host->device copy drains the queue, so the next step graph's ~11 ms submit ran with the
+    cores idle; with nothing to copy it is submitted while the previous step still runs."""
+    return not enabled() and os.environ.get("VIDU_PREUPLOAD", "1") == "1"
+
+
+def refiner_noise_enabled() -> bool:
+    return enabled() or preupload_enabled()
+
+
 def refiner_noise(noise_seed: int, host_noise: torch.Tensor, device) -> torch.Tensor:
     noise = _REFINER_NOISE.get(noise_seed)
     if noise is None or noise.shape != host_noise.shape:
@@ -43,6 +55,77 @@ def refiner_noise(noise_seed: int, host_noise: torch.Tensor, device) -> torch.Te
 def _refiner_seed(seed: int, frame: int) -> int:
     key = f"astra-windowed-refiner-v1:{seed}:{frame}".encode("ascii")
     return int.from_bytes(hashlib.sha256(key).digest()[:8], "little") % 2**63
+
+
+def _publish_refiner_noise(seed: int, hr: torch.Tensor) -> None:
+    """Each frame's refiner noise as its own device tensor (one device copy each, at the request's start).
+
+    A view ``hr[f]`` of the one upload reaches each window's eager ``0.5 * frame + 0.5 * noise`` as the whole
+    stacked buffer (100 MB at Editing's 128 chunks): 0.34 ms a frame, three a window."""
+    copy = os.environ.get("VIDU_REFINER_NOISE_SPLIT", "1") == "1"
+    for f in range(hr.shape[0]):
+        _REFINER_NOISE[_refiner_seed(seed, f)] = hr[f].clone() if copy else hr[f]
+
+
+class Uploads:
+    """The request's single uploads (as ``LazyWindows`` makes them) for the upstream backbone loop."""
+
+    def __init__(self, model, batch, chunks: int, seed: int):
+        self.batch = batch
+        source = batch.latents  # [1, C, T, h, w]
+        channels, frames, height, width = source.shape[1:]
+        device = model.device
+        self.source = source[0].permute(1, 2, 3, 0).reshape(frames, height * width, channels).to(device, model.dtype)
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+        self.noise = torch.stack([torch.randn((height * width, channels), generator=generator, dtype=torch.float32)
+                                  for _ in range(chunks)]).to(device)
+        _REFINER_NOISE.clear()
+        hr = torch.stack([torch.randn((channels, 2 * height, 2 * width),
+                                      generator=torch.Generator(device="cpu").manual_seed(_refiner_seed(seed, f)),
+                                      dtype=torch.float32) for f in range(chunks)]).to(device)
+        _publish_refiner_noise(seed, hr)
+
+
+def _patch_backbone_uploads(mini) -> None:
+    from sglang_neuron.sglang_patches import source_guard
+
+    mini._vidu_source_slice, mini._vidu_chunk_noise = _source_slice, _chunk_noise
+    cls = mini.ViduS3DenseBackbone
+    cls.infer_editing = source_guard.with_substitutions(cls.infer_editing, [
+        ("source = source[0, :, index].flatten(1).T.to(self.device, self.dtype)",
+         "source = _vidu_source_slice(self, source, index)"),
+        ("video = torch.randn(", "video = _vidu_chunk_noise(self, chunk, torch.randn("),
+        (").to(self.device)\n    video, current = self.editing_denoise(",
+         ")).to(self.device)\n    video, current = self.editing_denoise("),
+    ])
+
+
+def install_preupload() -> None:
+    global _installed
+    if _installed or not preupload_enabled():
+        return
+    import importlib
+
+    stages = importlib.import_module(_STAGES)
+    mini = importlib.import_module(_MINI)
+    _patch_backbone_uploads(mini)
+    backbone = stages.ViduS3BackboneStage
+    forward = backbone.forward
+
+    @functools.wraps(forward)
+    def uploading_forward(self, batch, server_args):
+        if self.avatar or batch.latents.device.type == "cpu" or batch.extra.get("avatar_reference_changes"):
+            return forward(self, batch, server_args)
+        seed = batch.seed[0] if isinstance(batch.seed, list) else batch.seed
+        model = self.model
+        model._vidu_lazy = Uploads(model, batch, batch.latents.size(2), seed)
+        try:
+            return forward(self, batch, server_args)
+        finally:
+            model._vidu_lazy = None
+
+    backbone.forward = uploading_forward
+    _installed = True
 
 
 class LazyWindows:
@@ -66,8 +149,7 @@ class LazyWindows:
         hr = torch.stack([torch.randn((channels, 2 * height, 2 * width),
                                       generator=torch.Generator(device="cpu").manual_seed(_refiner_seed(request.seed, f)),
                                       dtype=torch.float32) for f in range(chunks)]).to(device)
-        for f in range(chunks):
-            _REFINER_NOISE[_refiner_seed(request.seed, f)] = hr[f]
+        _publish_refiner_noise(request.seed, hr)
         model._vidu_lazy = self
 
     def __len__(self) -> int:
@@ -137,15 +219,7 @@ def install() -> None:
     mini = importlib.import_module(_MINI)
 
     # Backbone: the chunk's source slice and noise from the request's single uploads.
-    mini._vidu_source_slice, mini._vidu_chunk_noise = _source_slice, _chunk_noise
-    cls = mini.ViduS3DenseBackbone
-    cls.infer_editing = source_guard.with_substitutions(cls.infer_editing, [
-        ("source = source[0, :, index].flatten(1).T.to(self.device, self.dtype)",
-         "source = _vidu_source_slice(self, source, index)"),
-        ("video = torch.randn(", "video = _vidu_chunk_noise(self, chunk, torch.randn("),
-        (").to(self.device)\n    video, current = self.editing_denoise(",
-         ")).to(self.device)\n    video, current = self.editing_denoise("),
-    ])
+    _patch_backbone_uploads(mini)
 
     # Refine loop: prefetch the next chunk after a window's graphs are queued; keep replay latents on the device.
     stages._vidu_prefetch = _prefetch

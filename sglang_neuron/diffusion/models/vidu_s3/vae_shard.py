@@ -81,6 +81,70 @@ class OneGatherShardContext(SpatialShardContext):
         return self._pad(x, 0, radius, 0, radius)
 
 
+_LINE_GROUPS: dict = {}
+
+
+def _line_groups(n_h: int, n_w: int):
+    """This rank's grid-row group (``n_w`` consecutive ranks) and grid-column group (ranks ``n_w`` apart), every
+    rank creating every group in the same order, each registered for torch-neuronx's collective lowering."""
+    key = (n_h, n_w)
+    if key not in _LINE_GROUPS:
+        import torch.distributed as dist
+
+        from sglang_neuron.diffusion.neuron_api import register_process_group_replica_groups
+
+        rank = dist.get_rank()
+        rows = [list(range(r * n_w, (r + 1) * n_w)) for r in range(n_h)]
+        cols = [list(range(c, n_h * n_w, n_w)) for c in range(n_w)]
+        mine = []
+        for parts in (rows, cols):
+            own = None
+            for ranks in parts:
+                group = dist.new_group(ranks)
+                if rank in ranks:
+                    own = group
+            register_process_group_replica_groups(own.group_name, parts)
+            mine.append(own)
+        _LINE_GROUPS[key] = tuple(mine)
+    return _LINE_GROUPS[key]
+
+
+class LineShardContext(SpatialShardContext):
+    """``SpatialShardContext`` whose halos go over the rank's grid row (width) and grid column (height), not the
+    whole grid: the base all-gather hands every rank all 32 ranks' edges to keep two, ~600 MB of DMA a decoder
+    window at Editing's 8 x 4 grid for ~19 MB of halos. The selection is the base's one-hot over the line's slots,
+    so the values are the same. Needs the two kinds of group to be legal Trn2 replica groups: at ``n_w`` = 4 a row
+    is one device's four cores and a column one core of each of ``n_h`` devices."""
+
+    row_gather = None
+    col_gather = None
+
+    def _line(self, width: bool):
+        return (self.row_gather, self.n_w) if width else (self.col_gather, self.n_h)
+
+    def _line_masks(self, width: bool, device):
+        index, count = self._grid_coord(width), self.n_w if width else self.n_h
+        slots = torch.arange(count, device=device)
+        return (slots == index - 1) & (index > 0), (slots == index + 1) & (index < count - 1)
+
+    def _exchange(self, x, radius, *, dim):
+        size = x.shape[dim]
+        edges = torch.stack([x.narrow(dim, 0, radius), x.narrow(dim, size - radius, radius)])
+        gather, count = self._line(dim == -1)
+        line = gather(edges.unsqueeze(0)).reshape(count, *edges.shape)
+        before, after = self._line_masks(dim == -1, line.device)
+        before = self._masked_select(line[:, 1], before, 0)
+        after = self._masked_select(line[:, 0], after, 0)
+        return torch.cat([before, x, after], dim=dim)
+
+    def _exchange_after(self, x, radius, *, dim):
+        edge = x.narrow(dim, 0, radius)
+        gather, count = self._line(dim == -1)
+        line = gather(edge.unsqueeze(0)).reshape(count, *edge.shape)
+        _, after = self._line_masks(dim == -1, line.device)
+        return torch.cat([x, self._masked_select(line, after, 0)], dim=dim)
+
+
 class IndexShardContext(SpatialShardContext):
     """``SpatialShardContext`` that picks each neighbour's edge out of the gathered tensor with ``index_select`` on a
     rank-derived index (a DMA of the one slot), not a one-hot where/sum over every rank's slot: at the decoder's
@@ -215,22 +279,25 @@ def pick_grid(height: int, width: int, world: int, *, max_waste: float = 0.05):
 
 #: VIDU_CONV_FUSE: none | w | hw | thw -- which of a conv's taps share one matmul (see matmul_conv3d).
 _CONV_FUSE = os.environ.get("VIDU_CONV_FUSE", "none")
-#: VIDU_CONV_ACC=bf16: accumulate taps in BF16 (a timing probe; FP32 is the default).
-_CONV_ACC = os.environ.get("VIDU_CONV_ACC", "fp32")
+#: VIDU_CONV_ACC: fp32in | fp32 | bf16 -- fp32in upcasts the operands, so every product and sum is FP32; fp32 sums
+#: the taps in FP32 but each tap's matmul (FP32 over channels in PSUM) is rounded to BF16 first; bf16 sums in BF16.
+_CONV_ACC = os.environ.get("VIDU_CONV_ACC", "fp32in")
 #: VIDU_CONV_FLAT=1: a stride-1 conv's spatial taps as shifts of the flattened H * W axis (see matmul_conv3d).
 _CONV_FLAT = os.environ.get("VIDU_CONV_FLAT", "0") == "1"
 
 
 def matmul_conv3d(x: torch.Tensor, weight: torch.Tensor, bias, stride=(1, 1, 1)) -> torch.Tensor:
     """An unpadded ``F.conv3d`` (no dilation / groups) as ``kt * kh * kw`` shifted matmuls over channels, accumulated
-    in FP32: in a graph neuronx-cc tiles these where its own convolution fails to fit the state buffer
-    (``NCC_IBIR229``) or runs slower."""
+    as ``VIDU_CONV_ACC`` says (default all FP32): in a graph neuronx-cc tiles these where its own convolution fails
+    to fit the state buffer (``NCC_IBIR229``) or runs slower."""
     kt, kh, kw = weight.shape[2:]
     st, sh, sw = stride
     _, _, t, h, w = x.shape
     t_out, h_out, w_out = (t - kt) // st + 1, (h - kh) // sh + 1, (w - kw) // sw + 1
     xl = x.permute(0, 2, 3, 4, 1)  # [N, T, H, W, Ci]
     wl = weight.permute(2, 3, 4, 1, 0)  # [kt, kh, kw, Ci, Co]
+    if _CONV_ACC == "fp32in":
+        xl, wl = xl.float(), wl.float()
     if _CONV_FUSE != "none":
         # Taps concatenated along channels, so one matmul's PSUM accumulates them (in FP32) instead of the vector
         # engine adding one FP32 product a tap: "w" fuses the kw taps, "hw" kh * kw, "thw" all of them.
@@ -295,8 +362,19 @@ def _conv3d_forward(self, x, cache_x=None, *, residual=None, skip_bias=False):
         pad[4] -= cache_x.shape[2]
     if not self._vidu_valid:
         x = self._vidu_shard.halo(in_frame(self._vidu_shard, x), self._padding[0])
+    if (_LAST_TAP and cache_x is None and x.shape[2] == 1 and pad[5] == 0 and self.weight.dim() == 5
+            and pad[4] == self.weight.shape[2] - 1 > 0 and "_vidu_nki_weight_last" in self.__dict__):
+        # One frame and no cache (the feedback encode of a window's last frame): the causal time padding is zeros,
+        # so every tap but the last multiplies zeros. Run only the last tap (the same sums: the others add +0).
+        out = _conv_core(self, x.to(self.weight.dtype), self.weight[:, :, -1:], self.__dict__["_vidu_nki_weight_last"],
+                         None if skip_bias else self.bias)
+        return out if residual is None else out + residual
     x = F.pad(x, (0, 0, 0, 0, pad[4], pad[5]))
     return self._conv_with_epilogue(x.to(self.weight.dtype), residual, skip_bias)
+
+
+#: VIDU_VAE_LAST_TAP (default 1): a one-frame causal convolution with no cache runs its last time tap only.
+_LAST_TAP = os.environ.get("VIDU_VAE_LAST_TAP", "1") == "1"
 
 
 #: VIDU_CONV_NKI (default 1): stride-1 block convolutions run as one NKI kernel each (nki_conv); 0 = matmul_conv3d.
@@ -341,20 +419,29 @@ def _lay_out_nki_weights(module: torch.nn.Module) -> None:
 
     with torch.no_grad():
         for layer in module.modules():
-            if "_vidu_shard" in layer.__dict__ and "_vidu_nki_weight" not in layer.__dict__:
+            # (the sharded attention blocks and norms carry a _vidu_shard too)
+            if (isinstance(layer, (torch.nn.Conv2d, torch.nn.Conv3d)) and "_vidu_shard" in layer.__dict__
+                    and "_vidu_nki_weight" not in layer.__dict__):
                 w = layer.weight if layer.weight.dim() == 5 else layer.weight.unsqueeze(2)
                 if w.dtype == torch.bfloat16:
                     layer.__dict__["_vidu_nki_weight"] = nki_conv.weight_layout(w)
+                    if w.shape[2] > 1:
+                        layer.__dict__["_vidu_nki_weight_last"] = nki_conv.weight_layout(w[:, :, -1:].contiguous())
 
 
 def _matmul_conv_forward(self, x, weight, bias):
     if self._vidu_shard is None:
         return type(self)._conv_forward(self, x, weight, bias)
+    return _conv_core(self, x, weight, self.__dict__.get("_vidu_nki_weight"), bias)
+
+
+def _conv_core(self, x, weight, nki_weight, bias):
+    """A block convolution of ``x`` by ``weight`` (``nki_weight`` its NKI layout, or None)."""
     norm_g = self.__dict__.get("_vidu_norm_g")
-    if _CONV_NKI and tuple(self.stride) == (1, 1, 1) and _nki_fits(x, weight):
-        out = _nki_conv(self, x, weight, bias, norm_g)
-        if out is not None:
-            return out
+    if _CONV_NKI and nki_weight is not None and tuple(self.stride) == (1, 1, 1) and _nki_fits(x, weight):
+        from sglang_neuron.diffusion.models.vidu_s3 import nki_conv
+
+        return nki_conv.conv3d(x, nki_weight, bias, norm_g)
     if norm_g is not None:  # the input's norm + SiLU (VIDU_CONV_NORM), outside the kernel
         xf = x.float()
         c = x.shape[1]
@@ -373,6 +460,8 @@ def _norm_conv_block_forward(self, x):
     """``residual_block_forward`` with norm1 + SiLU inside conv1 and norm2 + SiLU inside conv2. conv1 adds its own
     bias (no deferral into norm2), so the zeros the convolutions read -- time padding, the out-of-frame halo, the
     causal cache's zero frames -- stay zero through the norm + SiLU, as the original zero padding of the activation."""
+    if self.conv1._vidu_shard is None:
+        return type(self).forward(self, x)
     h = self.conv_shortcut(x)
     x = _cached_conv(self.conv1, x)
     return _cached_conv(self.conv2, x, residual=h)
@@ -424,13 +513,18 @@ def _strided_conv2d_forward(self, x):
 
 
 def frame_mask(ctx: SpatialShardContext, x: torch.Tensor, ring: int) -> torch.Tensor:
-    """``[H, W]`` 0/1 of a block grown by ``ring`` on every side: 0 where the ring lies outside the frame."""
+    """``[H, W]`` 0/1 of a block grown by ``ring`` on every side: 0 where it lies outside the true frame -- the ring
+    beyond the grid's edge and, when the grid pads the frame to whole blocks (``ctx.padded``), the padding too."""
     r = ctx._rank64()
     row, col = torch.div(r, ctx.n_w, rounding_mode="floor"), torch.remainder(r, ctx.n_w)
     h, w = x.shape[-2:]
-    ah, aw = torch.arange(h, device=x.device), torch.arange(w, device=x.device)
-    mh = ~(((ah < ring) & (row == 0)) | ((ah >= h - ring) & (row == ctx.n_h - 1)))
-    mw = ~(((aw < ring) & (col == 0)) | ((aw >= w - ring) & (col == ctx.n_w - 1)))
+    bh, bw = h - 2 * ring, w - 2 * ring
+    true_h, true_w = ctx.true_hw if ctx.padded else (ctx.n_h * ctx.block_hw[0], ctx.n_w * ctx.block_hw[1])
+    scale = bh // ctx.block_hw[0]
+    gh = row * bh - ring + torch.arange(h, device=x.device)
+    gw = col * bw - ring + torch.arange(w, device=x.device)
+    mh = (gh >= 0) & (gh < true_h * scale)
+    mw = (gw >= 0) & (gw < true_w * scale)
     return (mh[:, None] & mw[None, :]).to(x.dtype)
 
 
@@ -459,11 +553,11 @@ def _residual_block_forward(self, x):
     if _NORM_NKI and x.dtype == torch.bfloat16 and isinstance(self.norm1.bias, float) and self.norm1.bias == 0.0:
         from sglang_neuron.diffusion.models.vidu_s3 import nki_norm
 
-        x = nki_norm.norm_act(ctx.halo(x, 2), self.norm1)
+        x = nki_norm.norm_act(ctx.halo(in_frame(ctx, x), 2), self.norm1)
         x = _cached_conv(self.conv1, x, skip_bias=defer_bias)
         x = nki_norm.norm_act(x, self.norm2, self.conv1.bias if defer_bias else None, frame_mask(ctx, x, 1))
         return _cached_conv(self.conv2, x, residual=h)
-    x = self.nonlinearity(self.norm1(ctx.halo(x, 2)))
+    x = self.nonlinearity(self.norm1(ctx.halo(in_frame(ctx, x), 2)))
     x = _cached_conv(self.conv1, x, skip_bias=defer_bias)
     x = self.nonlinearity(self.norm2(x, conv_bias=self.conv1.bias if defer_bias else None))
     x = self.dropout(x) * frame_mask(ctx, x, 1)
@@ -502,16 +596,32 @@ def _mm_norm_forward(self, x, conv_bias=None):
     return y * self.scale * self.gamma + self.bias
 
 
+def _sharded_mm_norm_forward(self, x, conv_bias=None):
+    if self._vidu_shard is None:
+        return type(self).forward(self, x, conv_bias=conv_bias)
+    return _mm_norm_forward(self, x, conv_bias)
+
+
 def install_on_decoder(decoder: torch.nn.Module, ctx: SpatialShardContext) -> int:
     """Point every 3x3 convolution of a Wan decoder at ``ctx``; returns how many."""
     if _CONV_NKI or _NORM_NKI:  # import (and wrap) the kernels here, outside any traced graph
         from sglang_neuron.diffusion.models.vidu_s3 import nki_conv, nki_norm  # noqa: F401
-    from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanCausalConv3d
+    from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanAttentionBlock, WanCausalConv3d
 
     count = 0
     for layer in decoder.modules():
+        if isinstance(layer, WanAttentionBlock):
+            # The mid block's whole-frame attention: on its own block alone each rank would attend over a 32nd of
+            # the frame (upstream's own gather only runs under its height-split decode, world_size > 1).
+            layer._vidu_shard = ctx
+            if "_vidu_unsharded_forward" not in layer.__dict__:
+                layer._vidu_unsharded_forward = layer.forward
+                layer.forward = types.MethodType(_attention_forward, layer)
+            count += 1
         if _NORM_MM != "none" and type(layer).__name__ == "WanRMS_norm" and layer.channel_first:
-            layer.forward = types.MethodType(_mm_norm_forward, layer)
+            # (only inside a sharded call: the same encoder also runs unsharded, on the Editing source video)
+            layer._vidu_shard = ctx
+            layer.forward = types.MethodType(_sharded_mm_norm_forward, layer)
         if isinstance(layer, WanCausalConv3d):
             if layer.dilation != (1, 1, 1) or layer.groups != 1:
                 raise ValueError(f"unsupported conv {layer}")
@@ -534,7 +644,7 @@ def install_on_decoder(decoder: torch.nn.Module, ctx: SpatialShardContext) -> in
     _lay_out_nki_weights(decoder)
     _install_nki_norms(decoder)
     _install_norm_convs(decoder)
-    if os.environ.get("VIDU_VAE_BLOCK_HALO", "0") == "1":
+    if os.environ.get("VIDU_VAE_BLOCK_HALO", "1") == "1":
         from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanCausalConv3d, WanResidualBlock
 
         for block in decoder.modules():
@@ -550,6 +660,8 @@ def install_on_decoder(decoder: torch.nn.Module, ctx: SpatialShardContext) -> in
 def _nki_norm_silu_forward(self, x, conv_bias=None):
     from sglang_neuron.diffusion.models.vidu_s3 import nki_norm
 
+    if self.__dict__.get("_vidu_shard") is None:  # unsharded: the block's SiLU moved in here
+        return self.nonlinearity_fallback(type(self).forward(self, x, conv_bias=conv_bias))
     if x.dtype != torch.bfloat16:
         return self.nonlinearity_fallback(_mm_norm_forward(self, x, conv_bias))
     if os.environ.get("VIDU_CONV_NKI_DEBUG") == "1":
@@ -578,6 +690,7 @@ def _install_nki_norms(module: torch.nn.Module) -> None:
             continue
         for n in norms:
             n.nonlinearity_fallback = block.nonlinearity
+            n.__dict__.setdefault("_vidu_shard", None)  # pointed by _Sharded.use
             n.forward = types.MethodType(_nki_norm_silu_forward, n)
         block.nonlinearity = torch.nn.Identity()
 
@@ -611,7 +724,6 @@ def install_on_encoder(encoder: torch.nn.Module, ctx: SpatialShardContext) -> in
     """Point every boundary-crossing layer of a Wan encoder at ``ctx``; returns how many."""
     if _CONV_NKI:  # (see install_on_decoder)
         from sglang_neuron.diffusion.models.vidu_s3 import nki_conv  # noqa: F401
-    from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanAttentionBlock
 
     count = install_on_decoder(encoder, ctx)
     for layer in encoder.modules():
@@ -623,11 +735,6 @@ def install_on_encoder(encoder: torch.nn.Module, ctx: SpatialShardContext) -> in
                 raise ValueError(f"unsupported sharded pad {layer}")
             layer._vidu_shard = ctx
             layer.forward = types.MethodType(_pad_after_forward, layer)
-            count += 1
-        elif isinstance(layer, WanAttentionBlock):
-            layer._vidu_shard = ctx
-            layer._vidu_unsharded_forward = layer.forward
-            layer.forward = types.MethodType(_attention_forward, layer)
             count += 1
     return count
 
@@ -666,7 +773,7 @@ def local_encode(codec, ctx: SpatialShardContext, pixels: torch.Tensor):
     return z[..., : ctx.true_hw[0], : ctx.true_hw[1]] if ctx.padded else z
 
 
-_HALO_KINDS = {"matmul": MatmulShardContext, "static": StaticShardContext, "index": IndexShardContext, "onegather": OneGatherShardContext, "mask": SpatialShardContext}
+_HALO_KINDS = {"line": LineShardContext, "matmul": MatmulShardContext, "static": StaticShardContext, "index": IndexShardContext, "onegather": OneGatherShardContext, "mask": SpatialShardContext}
 
 
 def context_for(group, height: int, width: int, *, kind: str | None = None) -> SpatialShardContext | None:
@@ -676,7 +783,15 @@ def context_for(group, height: int, width: int, *, kind: str | None = None) -> S
     if grid is None:
         return None
     n_h, n_w, bh, bw = grid
-    ctx = _HALO_KINDS[kind or os.environ.get("VIDU_VAE_HALO", "mask")].for_group(group, n_h, n_w)
+    kind = kind or os.environ.get("VIDU_VAE_HALO", "mask")
+    if kind == "line" and (n_w != 4 or n_h < 2 or dist.get_rank(group) != dist.get_rank()):
+        kind = "mask"  # the line groups are legal Trn2 replica groups at 4 columns only
+    ctx = _HALO_KINDS[kind].for_group(group, n_h, n_w)
+    if kind == "line":
+        from sglang_neuron.diffusion.distributed.autoencoders.wan_spatial_shard import _default_all_gather
+
+        row, col = _line_groups(n_h, n_w)
+        ctx.row_gather, ctx.col_gather = _default_all_gather(row), _default_all_gather(col)
     # The frame in latents, and its blocks' size: blocks past the frame's bottom / right are zero padding.
     ctx.true_hw, ctx.block_hw = (height, width), (bh, bw)
     ctx.padded = (bh * n_h, bw * n_w) != (height, width)
@@ -724,7 +839,7 @@ def sharded_encode(codec, ctx: SpatialShardContext, pixels: torch.Tensor) -> tor
 # -- pipeline integration ---------------------------------------------------------------------------------------------
 
 #: neuronx-cc flags of the sharded VAE graphs (``--model-type=unet-inference`` crashes the compiler on them).
-COMPILER_ARGS = ("--model-type=transformer", "--auto-cast=none", "-O1")
+COMPILER_ARGS = ("--model-type=transformer", "--auto-cast=none", os.environ.get("VIDU_VAE_CC_OPT", "-O1"))
 
 
 class _Sharded:
@@ -760,8 +875,7 @@ class _Sharded:
         if self.installed is None:
             self.install_fn(self.module, ctx)
             self.installed = True
-        else:
-            self._point(ctx)
+        self._point(ctx)  # every override falls back to upstream outside this call (see __exit__)
         self.module.forward = self.graph
         return self
 
@@ -829,7 +943,7 @@ def install() -> None:
             return decode_chunk(self, z, fast=fast)
         decoder = self.fast_decoder if fast else self.decoder
         shard = state(self, "_vidu_fast_shard" if fast else "_vidu_shard", decoder.decoder, install_on_decoder,
-                      os.environ.get("VIDU_VAE_DECODE_HALO", "mask"))
+                      os.environ.get("VIDU_VAE_DECODE_HALO", "line"))
         ctx = shard.context(self.decode_group, z.shape[-2], z.shape[-1], z.device)
         debug("decode", ctx is not None, tuple(z.shape), z.device)
         if ctx is None:
@@ -843,7 +957,7 @@ def install() -> None:
         if pixels.device.type == "cpu" or not image or pixels.size(2) != 1 or h % 16 or w % 16:
             return encode(self, pixels, image=image)
         shard = state(self, "_vidu_encode_shard", self.encoder.encoder, install_on_encoder,
-                      os.environ.get("VIDU_VAE_ENCODE_HALO", "onegather"))
+                      os.environ.get("VIDU_VAE_ENCODE_HALO", "line"))
         ctx = shard.context(self.decode_group, h // 16, w // 16, pixels.device)
         debug("encode-grid", ctx is not None)
         if ctx is None:

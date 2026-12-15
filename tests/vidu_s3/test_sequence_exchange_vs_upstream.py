@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """``sequence_exchange`` against SGLang's ``layers.sequence_to_heads`` / ``heads_to_sequence``, over 4 gloo ranks on the
-host, for even and uneven token counts; the results must be equal element for element.
-
-    TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=<sglang>/python:<sglang-neuron> python tests/vidu_s3/sequence_exchange_vs_upstream.py
-"""
+host, for even and uneven token counts; the results must be equal element for element."""
 
 from __future__ import annotations
 
@@ -16,8 +13,8 @@ import torch.multiprocessing as mp
 WORLD = 4
 
 
-def _run(rank: int) -> None:
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT="29531")
+def _run(rank: int, port: int) -> None:
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     dist.init_process_group("gloo", rank=rank, world_size=WORLD)
     from sglang.multimodal_gen.runtime.models.dits.vidu_s3 import layers
 
@@ -35,10 +32,10 @@ def _run(rank: int) -> None:
         assert torch.equal(back_got, back_want), f"heads_to_sequence {counts}"
         assert torch.equal(back_got, value), f"round trip {counts}"
     dist.barrier()
-    if rank == 0:
-        print("OK")
     dist.destroy_process_group()
 
 
-if __name__ == "__main__":
-    mp.spawn(_run, nprocs=WORLD)
+def test_sequence_exchange_vs_upstream():
+    from conftest import free_port
+
+    mp.spawn(_run, args=(free_port(),), nprocs=WORLD)  # raises if any rank's assert fails

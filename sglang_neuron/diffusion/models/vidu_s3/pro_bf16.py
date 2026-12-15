@@ -13,9 +13,11 @@ parameters:
 
 from __future__ import annotations
 
+import functools
 import importlib
 import inspect
 import json
+import os
 import sys
 import textwrap
 import types
@@ -29,6 +31,7 @@ from torch import Tensor, nn
 from sglang_neuron.diffusion.models.vidu_s3 import moe_kernel
 
 _PRO = "sglang.multimodal_gen.runtime.models.dits.vidu_s3.pro"
+_MINI = "sglang.multimodal_gen.runtime.models.dits.vidu_s3.mini"
 _EXPORT_SLICES = 4
 
 #: Set around ViduS3MoEBackbone.__init__: (rank, world size, full expert width).
@@ -254,16 +257,36 @@ _REFINER_GROUPS_ANY = """    if variant == "mini" or component_name == "transfor
         group = get_sp_group().device_group"""
 
 
+def _mini_bf16_export(root, model_variant) -> Path | None:
+    """Mini's own BF16 export (``backbone/bf16``) with ``VIDU_MINI_BACKBONE=bf16``, else None (SGLang's INT8 one)."""
+    choice = os.environ.get("VIDU_MINI_BACKBONE", "quantized")
+    if choice not in ("quantized", "bf16"):
+        raise ValueError(f"VIDU_MINI_BACKBONE must be 'quantized' or 'bf16', got {choice!r}")
+    if choice == "quantized" or not model_variant.endswith("-mini"):
+        return None
+    weights = importlib.import_module(_WEIGHTS)
+    directory = Path(root) / weights._partition_folder(Path(root), model_variant) / "backbone" / "bf16"
+    if not (directory / "export_manifest.json").is_file():
+        raise FileNotFoundError(f"VIDU_MINI_BACKBONE=bf16: no BF16 export at {directory}")
+    return directory
+
+
 def _install_bf16_export() -> None:
-    """Resolve and accept the BF16 Pro export (``backbone/bf16``) when the W4A8 one is absent."""
+    """Resolve and accept the BF16 exports: Pro's when its W4A8 one is absent, Mini's with ``VIDU_MINI_BACKBONE``.
+
+    SGLang only loads the INT8 (Mini) and W4A8 (Pro) exports, and builds Mini with the INT8 GEMM backend; Mini's
+    BF16 export (the unquantized backbone, ``gemm_backend: bf16``) needs the backbone built with that backend, which
+    ``ViduS3DenseBackbone`` takes but SGLang's loader never passes. The refiner has no BF16 export.
+    """
     weights = importlib.import_module(_WEIGHTS)
     validate = weights._validate_export
 
     def _validate_export(directory, task, kind):
-        if kind == "pro" and json.loads((Path(directory) / "config.json").read_text()).get("gemm_backend") == "bf16":
+        if kind in ("pro", "mini") and json.loads((Path(directory) / "config.json").read_text()).get(
+                "gemm_backend") == "bf16":
             manifest = json.loads((Path(directory) / "export_manifest.json").read_text())
-            if manifest.get("kind") != "pro" or manifest.get("gemm_backend") != "bf16":
-                raise ValueError(f"{directory}: expected a BF16 Pro export")
+            if manifest.get("kind") != kind or manifest.get("gemm_backend") != "bf16" or manifest.get("task") != task:
+                raise ValueError(f"{directory}: expected a BF16 {task} {kind} export")
             for name in weights._export_shards(Path(directory), manifest):
                 if not (Path(directory) / name).is_file():
                     raise FileNotFoundError(Path(directory) / name)
@@ -279,9 +302,28 @@ def _install_bf16_export() -> None:
             folder = weights._partition_folder(Path(root), model_variant) / "backbone"
             if not (Path(root) / folder / "quantized").is_dir():
                 backbone = Path(root) / folder / "bf16"
+        if backbone is None:
+            backbone = _mini_bf16_export(root, model_variant)
         return from_snapshot(cls, root, model_variant, backbone=backbone, refiner=refiner)
 
     checkpoint.from_snapshot = classmethod(_from_snapshot)
+
+    mini = importlib.import_module(_MINI)
+    init = mini.ViduS3DenseBackbone.__init__
+
+    @functools.wraps(init)
+    def __init__(self, *args, gemm_backend=None, path=None, **kwargs):
+        if gemm_backend is None and path is not None:
+            # The export's own backend; an INT8 export says "int8", SGLang's default.
+            gemm_backend = json.loads((Path(path) / "config.json").read_text()).get("gemm_backend")
+        init(self, *args, gemm_backend=gemm_backend, path=path, **kwargs)
+        if (os.environ.get("VIDU_MINI_REUSE_SOURCE_KV") == "1" and kwargs.get("reuse_editing_source_kv")
+                and self.task == "editing" and len(self.timesteps) > 2):
+            # SGLang keeps the Editing source frames' per-layer K/V across a window's steps only with the INT8
+            # backend; those frames attend to themselves at t=0 whatever the weights, so BF16 can keep them too.
+            self.reuse_editing_source_kv = True
+
+    mini.ViduS3DenseBackbone.__init__ = __init__
 
 
 def _install_refiner_groups() -> None:

@@ -82,9 +82,14 @@ def _frame_slab(sample):
     return sample.contiguous(), 0
 
 
-def rgb24(sample):
-    """[3, F, H, W] FP32 device frames -> [F, H, W, 3] uint8 host tensor."""
+def rgb24_device(sample):
+    """[3, F, H, W] FP32 device frames -> [F, H, W, 3] uint8 device tensor (queued, not waited for)."""
     from sglang_neuron.nki import logical_cores
 
     slab, f0 = _frame_slab(sample.float())
-    return _CALLER[logical_cores()](slab, int(f0), int(sample.shape[1])).cpu()
+    return _CALLER[logical_cores()](slab, int(f0), int(sample.shape[1]))
+
+
+def rgb24(sample):
+    """[3, F, H, W] FP32 device frames -> [F, H, W, 3] uint8 host tensor."""
+    return rgb24_device(sample).cpu()

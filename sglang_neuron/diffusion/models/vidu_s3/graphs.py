@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import functools
 import os
+import shlex
 
 import torch
 from torch import Tensor
@@ -28,8 +29,13 @@ from sglang_neuron.sglang_patches import source_guard
 _UPSCALER_FORWARD_MD5 = "3cf95051d7db4aaab942b80fcd0e2969"
 _installed = False
 
-TRANSFORMER_COMPILER_ARGS = ("--model-type=transformer", "--auto-cast=none", os.environ.get("VIDU_CC_OPT", "-O1"),
+TRANSFORMER_COMPILER_ARGS = ("--model-type=transformer", "--auto-cast=none", os.environ.get("VIDU_CC_OPT", "-O3"),
                              "--hbm-scratchpad-page-size=2048")
+#: VIDU_REFINER_CC_EXTRA: extra neuronx-cc flags of the refiner graph only (shell-split), for compiler experiments.
+#: VIDU_REFINER_CC_OPT: the refiner graph's optimization level, when it differs from the other DiT graphs'.
+REFINER_COMPILER_ARGS = tuple(os.environ.get("VIDU_REFINER_CC_OPT", "-O2") if a == TRANSFORMER_COMPILER_ARGS[2] else a
+                              for a in TRANSFORMER_COMPILER_ARGS) + tuple(
+    shlex.split(os.environ.get("VIDU_REFINER_CC_EXTRA", "")))
 
 
 @functools.lru_cache(maxsize=None)
@@ -97,6 +103,42 @@ def _cached_positions(prepare_positions):
     return cached
 
 
+#: VIDU_ABLATE_AFFINE=1 (debug, wrong output): the refiner's affines skip their FP32 RMS norm, to time it.
+_ABLATE_AFFINE = os.environ.get("VIDU_ABLATE_AFFINE") == "1"
+#: VIDU_REFINER_BF16_SQ=1 (experiment): the affines square in BF16 (accumulating the mean in FP32).
+_BF16_NORM_STATS = os.environ.get("VIDU_REFINER_BF16_SQ") == "1"
+
+
+def refiner_affine(x, scale, residual=None, *, selector=None):
+    """``refiner.refiner_affine`` (fba287ba) with a boolean ``selector`` choosing between ``scale``'s two rows by
+    ``torch.where``, not by gathering a ``[rows, hidden]`` FP32 copy of them (``scale[selector.long()]``): the same
+    values, without the rows' gather on the one Ulysses rank whose rows cross the window's last-frame boundary, which
+    every rank then waits for at the next collective."""
+    from sglang_neuron.diffusion.models.vidu_s3 import nki_affine
+
+    if nki_affine.usable(x, scale, residual):
+        out = nki_affine.affine(x, scale, residual, selector=selector)
+        if out is not None:
+            return out
+    if _ABLATE_AFFINE:  # debug only: no FP32 norm (wrong output), to time what the norms cost
+        values = x
+        normalized = x
+    elif _BF16_NORM_STATS:  # experiment: the mean square and rsqrt in BF16, the normalize and scale in FP32
+        values = x.float()
+        inv = torch.rsqrt(x.square().mean(-1, keepdim=True, dtype=torch.float32) + 1e-6)
+        normalized = values * inv
+    else:
+        values = x.float()
+        normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
+    if isinstance(selector, Tensor) and selector.dtype == torch.bool and scale.dim() == 2 and scale.shape[0] == 2:
+        weight = torch.where(selector.unsqueeze(-1), scale[1], scale[0])
+    else:
+        index = selector.long() if isinstance(selector, Tensor) and selector.dtype == torch.bool else selector
+        weight = scale if index is None else scale[index]
+    delta = (normalized * weight.to(normalized.dtype)).to(x.dtype)
+    return delta if residual is None else residual + delta
+
+
 def installed() -> bool:
     """Whether the DiTs run as these graphs (and so take the NKI flash attention, ``flash_attention``)."""
     return _installed
@@ -115,9 +157,11 @@ def install() -> None:
     upscaler_forward = source_guard.with_substitutions(
         upscaler_forward, [("skip = F.interpolate(", "skip = _neuron_bilinear_resize(")])
 
+    from sglang_neuron.diffusion.models.vidu_s3 import sp_refiner
+
     def graph_forward_with_positions(self, state, audio_ref, positions):
-        return _compiled(self, "_neuron_forward_graph", forward_with_positions, TRANSFORMER_COMPILER_ARGS)(
-            state, audio_ref, positions)
+        method = sp_refiner.forward_with_positions if hasattr(self, "_vidu_sp") else forward_with_positions
+        return _compiled(self, "_neuron_forward_graph", method, REFINER_COMPILER_ARGS)(state, audio_ref, positions)
 
     from sglang.multimodal_gen.runtime.models.dits.vidu_s3 import mini
 
@@ -130,6 +174,8 @@ def install() -> None:
     # Avatar: each chunk's caption / audio / reference attention per block, once per chunk.
     mini.DenseBlock.prepare_conditions = _shared_block_graph(mini.DenseBlock.prepare_conditions)
     refiner.ViduS3DenseRefiner.forward_with_positions = graph_forward_with_positions
+    if os.environ.get("VIDU_REFINER_WHERE", "1") == "1":
+        refiner.refiner_affine = refiner_affine
     refiner.ViduS3DenseRefiner.prepare_positions = _cached_positions(refiner.ViduS3DenseRefiner.prepare_positions)
     refiner.LatentUpscaler.forward = upscaler_forward
     from sglang_neuron.diffusion.models.vidu_s3 import whole_step

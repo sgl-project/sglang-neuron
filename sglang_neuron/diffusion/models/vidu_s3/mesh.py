@@ -6,6 +6,7 @@ from __future__ import annotations
 #: TP sizes: the DiTs' 32 heads and T5Gemma's 8 KV heads split evenly.
 TP_SIZES = (1, 2, 4, 8)
 HEADS = 32
+KV_HEADS = 8
 
 
 def validate(server_args, upstream_validate) -> None:
@@ -17,8 +18,16 @@ def validate(server_args, upstream_validate) -> None:
     variant, num_gpus = server_args.model_variant, server_args.num_gpus
     tp = server_args.tp_size or 1
     pro = variant.endswith("-pro")
-    if pro and HEADS % num_gpus:
-        raise ValueError(f"Vidu S3 Pro splits the backbone's {HEADS} heads over every rank; got --num-gpus {num_gpus}")
+    if (getattr(server_args, "dp_size", 1) or 1) > 1:
+        # The look-ahead upscale and the sharded VAE gather over the whole world, not one replica.
+        raise ValueError(f"Vidu S3 runs one replica (--dp-size 1); got --dp-size {server_args.dp_size}")
+    if pro and (num_gpus < 2 or HEADS % num_gpus):
+        # One rank leaves pro_bf16 no head partition to load into.
+        raise ValueError(f"Vidu S3 Pro splits the backbone's {HEADS} heads over 2+ ranks; got --num-gpus {num_gpus}")
+    if tp == 1 and KV_HEADS % num_gpus:
+        # Without TP, T5Gemma folds over the whole replica, so its 8 KV heads must split over every rank.
+        raise ValueError(f"Vidu S3 at --tp-size 1 folds T5Gemma's {KV_HEADS} KV heads over all ranks; "
+                         f"got --num-gpus {num_gpus}")
     ulysses = num_gpus // tp
     if tp not in TP_SIZES or num_gpus % tp or (HEADS // tp) % ulysses:
         raise ValueError(f"Vidu S3 runs --tp-size T in {TP_SIZES} and --num-gpus T x U, U splitting the "

@@ -44,8 +44,30 @@ class HostVideoEncoder(entrypoint_utils.CudaVideoEncoder):
             frames = frames.unsqueeze(1)
         if int(frames.shape[0]) != 3 or tuple(frames.shape[2:]) != (self._height, self._width):
             raise ValueError(f"expected [3, t, {self._height}, {self._width}] frames, got {tuple(frames.shape)}")
-        frames = frames.cpu()
         num_frames = int(frames.shape[1])
+        if frames.device.type == "neuron" and os.environ.get("VIDU_FAST_RGB", "1") != "0":
+            # The conversion as a kernel on the device (``nki_rgb``, the same bytes): a quarter of the FP32 frames'
+            # bytes cross to the host, at ~2 GB/s the bulk of a window's hand-off (25 ms an Editing window).
+            from sglang_neuron.diffusion.models.vidu_s3 import nki_rgb
+
+            rgb = nki_rgb.rgb24_device(frames)  # [t, H, W, 3] uint8, queued on the device
+            if os.environ.get("VIDU_ASYNC_COPY", "1") == "1":
+                # The copy (which waits for the device) on a copy thread, the frames' order kept by its one worker:
+                # this thread goes on queueing the next window's graphs.
+                if getattr(self, "_copier", None) is None:
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    self._copier = ThreadPoolExecutor(1, thread_name_prefix="vidu-d2h")
+                self._put(self._copier.submit(rgb.cpu))
+                self._frames_queued += num_frames
+                return
+            rgb = rgb.cpu()
+            for start in range(0, num_frames, self._chunk_frames):
+                end = min(start + self._chunk_frames, num_frames)
+                self._put(rgb[start:end])
+                self._frames_queued += end - start
+            return
+        frames = frames.cpu()
         for start in range(0, num_frames, self._chunk_frames):
             end = min(start + self._chunk_frames, num_frames)
             self._put(frames[:, start:end])
@@ -63,7 +85,12 @@ class HostVideoEncoder(entrypoint_utils.CudaVideoEncoder):
                 raise RuntimeError("ffmpeg stdin pipe was not created")
             while (chunk := self._queue.get()) is not None:
                 # As CudaVideoEncoder.write converts: scale, clamp, truncate to uint8, [t, H, W, 3].
-                rgb = (chunk.float() * 255).clamp_(0, 255).to(torch.uint8).permute(1, 2, 3, 0).contiguous()
+                if not isinstance(chunk, torch.Tensor):  # a copy thread's future (VIDU_ASYNC_COPY)
+                    chunk = chunk.result()
+                if chunk.dtype == torch.uint8:  # converted on the device (``write``), [t, H, W, 3]
+                    rgb = chunk.contiguous()
+                else:
+                    rgb = (chunk.float() * 255).clamp_(0, 255).to(torch.uint8).permute(1, 2, 3, 0).contiguous()
                 del chunk
                 entrypoint_utils._write_all(stdin.fileno(), memoryview(rgb.numpy()).cast("B"))
         except BaseException as exc:

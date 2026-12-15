@@ -53,10 +53,108 @@ def _mapped(path: str, shape, dtype, shared: bool) -> torch.Tensor:
     return torch.from_file(path, shared=shared, size=count, dtype=dtype).view(shape)
 
 
+def _reserve(path: str, nbytes: int) -> None:
+    """Create ``path`` as a sparse ``nbytes`` file, first checking its filesystem has the room: a write through the
+    mapping past a full ``/dev/shm`` is a SIGBUS, not an exception any rank could report."""
+    stat = os.statvfs(os.path.dirname(path))
+    free = stat.f_bavail * stat.f_frsize
+    if free < nbytes:
+        raise OSError(f"{os.path.dirname(path)} has {free / 2**30:.1f} GiB free, the Editing source needs "
+                      f"{nbytes / 2**30:.1f} GiB")
+    with open(path, "wb") as out:
+        out.truncate(nbytes)
+
+
 def _broadcast(world, value):
     box = [value]
     dist.broadcast_object_list(box, src=world.ranks[0], group=world.cpu_group)
     return box[0]
+
+
+def _split_video(media, world, path, size, limit, source_size):
+    """Every rank decodes the source itself but converts and resizes only its own groups of eight frames.
+
+    FFmpeg's ``select`` keeps a rank's groups after the 24 fps resampling, so each frame is the same decoder output
+    through the same RGB conversion as a full decode (checked frame by frame on the Editing example); only the
+    rank's frames are converted, piped and resized, as they arrive. The decode itself (0.8 s) runs on every rank at
+    once instead of rank 0 decoding and writing all 2 GB of RGB to ``/dev/shm`` (2.4 s) before the resize (0.8 s)."""
+    first = world.rank_in_group == 0
+    width, height = size
+    source_width, source_height = source_size
+    frame_bytes = source_width * source_height * 3
+    padded = max(9, limit)
+    padded += (1 - padded) % 4
+    out_shape = (1, 3, padded, height, width)
+    base = None
+    header = None
+    try:
+        if first:
+            base = f"/dev/shm/sglang-neuron-vidu-{os.getpid()}-{next(_counter)}"
+            try:
+                _reserve(base + ".out", padded * 3 * height * width * 4)
+                header = {"base": base}
+            except BaseException as exc:
+                header = {"error": f"{type(exc).__name__}: {exc}"}
+                _broadcast(world, header)
+                raise
+        header = _broadcast(world, header)
+        if "error" in header:
+            raise RuntimeError(f"rank 0 failed to create the Editing source buffer: {header['error']}")
+        rank, size_ = world.rank_in_group, world.world_size
+        groups = list(range(rank, -(-limit // _GROUP_FRAMES), size_))
+        expected = sum(min(_GROUP_FRAMES, limit - g * _GROUP_FRAMES) for g in groups)
+        failed = 0
+        pixels = None
+        try:  # everything a rank can fail on from here is inside, so every rank reaches the all_reduce
+            pixels = _mapped(header["base"] + ".out", out_shape, torch.float32, True)
+            if groups:
+                select = (f"fps=24:round=up,select=lt(n\\,{limit})*"
+                          f"eq(mod(floor(n/{_GROUP_FRAMES})\\,{size_})\\,{rank})")
+                output = ["-vsync", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24"]
+                pending = b""
+                got = 0
+                for data in media._read_video(path, select, None, output, block_bytes=_GROUP_FRAMES * frame_bytes):
+                    pending += data
+                    while got < expected:
+                        g = groups[got // _GROUP_FRAMES]
+                        count = min(_GROUP_FRAMES, limit - g * _GROUP_FRAMES)
+                        if len(pending) < count * frame_bytes:
+                            break
+                        rgb = torch.frombuffer(bytearray(pending[:count * frame_bytes]), dtype=torch.uint8).view(
+                            count, source_height, source_width, 3)
+                        pending = pending[count * frame_bytes:]
+                        chunk = torch.nn.functional.interpolate(
+                            rgb.permute(0, 3, 1, 2).float(),
+                            size=(height, width), mode="bilinear", align_corners=False, antialias=True)
+                        start = g * _GROUP_FRAMES
+                        pixels[0, :, start:start + count] = chunk.div_(127.5).sub_(1).transpose(0, 1)
+                        got += count
+                if got != expected or pending:
+                    failed = 1
+        except BaseException:
+            failed = 2
+            raise
+        finally:
+            flag = torch.tensor([failed])
+            dist.all_reduce(flag, group=world.cpu_group)
+        if int(flag):
+            raise ValueError(f"Editing source does not have {limit} frames at 24 fps (or a rank failed to decode it)")
+        world.barrier()
+        if first:
+            pixels[:, :, limit:] = pixels[:, :, limit - 1:limit]
+        del pixels
+        world.barrier()
+        return _mapped(header["base"] + ".out", out_shape, torch.float32, False), limit
+    finally:
+        if first and base is not None:
+            if header is not None and "error" not in header:
+                world.barrier()
+            try:
+                os.unlink(base + ".out")
+            except FileNotFoundError:
+                pass
+        elif header is not None and "error" not in header:
+            world.barrier()
 
 
 def shared_video(path, size, limit, source_size=None, device=None):
@@ -65,6 +163,8 @@ def shared_video(path, size, limit, source_size=None, device=None):
     world = _world()
     if device is not None or world is None or world.world_size == 1 or not _on_one_host(world):
         return media._video(path, size, limit, source_size=source_size, device=device)
+    if limit is not None and source_size is not None and os.environ.get("VIDU_MEDIA_SPLIT_DECODE", "1") == "1":
+        return _split_video(media, world, path, size, limit, source_size)
     first = world.rank_in_group == 0
     base = f"/dev/shm/sglang-neuron-vidu-{os.getpid()}-{next(_counter)}" if first else None
     width, height = size
@@ -88,6 +188,9 @@ def shared_video(path, size, limit, source_size=None, device=None):
                         raw.write(data)
                         count += len(data) // frame_bytes
                 media._check_frames(count, limit)
+                padded = max(9, count)
+                padded += (1 - padded) % 4
+                _reserve(base + ".out", padded * 3 * height * width * 4)  # sized before any rank maps it
                 header = {"base": base, "frames": count, "source": [source_height, source_width]}
             except BaseException as exc:
                 header = {"error": f"{type(exc).__name__}: {exc}"}
@@ -100,19 +203,14 @@ def shared_video(path, size, limit, source_size=None, device=None):
         padded = max(9, frames)
         padded += (1 - padded) % 4
         out_shape = (1, 3, padded, height, width)
-        if first:
-            # Size the output file before any rank maps it.
-            with open(base + ".out", "wb") as out:
-                out.truncate(padded * 3 * height * width * 4)
-        world.barrier()
-        rgb = _mapped(base + ".rgb", (frames, source_height, source_width, 3), torch.uint8, False)
-        pixels = _mapped(base + ".out", out_shape, torch.float32, True)
         groups = -(-frames // _GROUP_FRAMES)
         share = -(-groups // world.world_size)
         lo = min(frames, world.rank_in_group * share * _GROUP_FRAMES)
         hi = min(frames, lo + share * _GROUP_FRAMES)
         failed = 0
-        try:
+        try:  # (as in _split_video: every rank reaches the all_reduce)
+            rgb = _mapped(base + ".rgb", (frames, source_height, source_width, 3), torch.uint8, False)
+            pixels = _mapped(base + ".out", out_shape, torch.float32, True)
             for start in range(lo, hi, _GROUP_FRAMES):
                 chunk = torch.nn.functional.interpolate(
                     rgb[start : start + _GROUP_FRAMES].permute(0, 3, 1, 2).float(),
