@@ -83,6 +83,13 @@ def run_experts(self, x: Tensor, weights: Tensor, indices: Tensor) -> Tensor:
     if x.device.type == "cpu":
         return _run_experts_sparse(experts, x, weights, indices)
     affinities = torch.stack([(weights * (indices == experts.start + e)).sum(-1) for e in range(experts.local)], 1)
+    if os.environ.get("VIDU_PRO_MOE") == "dense":  # debug: every local expert over every token, masked
+        out = None
+        for e in range(experts.local):
+            hidden = F.gelu(torch.matmul(x, experts.linear_fc1.weight[e]))
+            value = torch.matmul(hidden, experts.linear_fc2.weight[e]).float() * affinities[:, e:e + 1]
+            out = value if out is None else out + value
+        return out.to(x.dtype)
     if _tracing:
         # In the collective chain: the kernel exchanges its partial sums between the two cores of the logical core,
         # and run beside a collective in flight it corrupts that collective's rows.
@@ -215,7 +222,8 @@ def _install_backbone() -> None:
             _build.clear()
         from sglang_neuron.diffusion.models.vidu_s3 import graphs
 
-        if graphs.installed():
+        # VIDU_PRO_FLASH=0 (debug): the blocks' attention stays on SDPA
+        if graphs.installed() and os.environ.get("VIDU_PRO_FLASH", "1") == "1":
             _use_flash(self)
 
     cls.__init__ = __init__
@@ -404,12 +412,13 @@ def reduce_scatter_sequence(value: Tensor, counts, group) -> Tensor:
     if min(counts) == width:
         _reduce_scatter(output, value.contiguous(), group=group)
         return output
-    padded = value.new_zeros((len(counts), width, *value.shape[1:]))
-    start = 0
-    for rank, count in enumerate(counts):
-        padded[rank, :count] = value[start : start + count]
-        start += count
-    _reduce_scatter(output, padded.flatten(0, 1).contiguous(), group=group)
+    # Out of place: zero rows concatenated after each rank's rows. The in-place form (rows assigned into a zero
+    # buffer, padded[rank, :count] = ...) is compiled wrong by neuronx-cc in the Pro block graph next to the MoE
+    # kernel: every call's output looks right, yet Avatar Pro drifts to 14-16 dB of its eager run from the second
+    # chunk on (visible artifacts); this form gives 24.5 dB, as the dense expert loop does.
+    parts = torch.split(value, list(counts))
+    padded = torch.cat([torch.cat([part, part.new_zeros((width - len(part), *part.shape[1:]))]) for part in parts])
+    _reduce_scatter(output, padded.contiguous(), group=group)
     return output
 
 
@@ -525,7 +534,16 @@ def _padded_avatar(graph, block, video, audio, refs, caption, step, pos, history
     totals = (pos.video.cos.shape[0], pos.audio.cos.shape[0], sum(pos.reference_sizes), pos.caption_tokens)
     padded = [_pad(value, total, group) for value, total in zip((video, audio, refs, caption), totals)]
     *streams, current = graph(block, *padded, step, pos, history, **kwargs)
+    if _KEEP_PADDED:
+        return (*streams, current)
     return (*(_unpad(value, total, group) for value, total in zip(streams, totals)), current)
+
+
+#: VIDU_PRO_KEEP_PADDED (default on): the Avatar blocks hand on their streams at the padded width, so the next block's
+#: pad is a no-op instead of eager cat / zeros / slice dispatches per stream per block on every rank with a short share.
+#: Past the last block only the video stream is read, by the row-wise final layer and ``gather_sequence``, which takes
+#: padded rows and drops the padding.
+_KEEP_PADDED = os.environ.get("VIDU_PRO_KEEP_PADDED", "1") == "1"
 
 
 def _padded_editing(graph, block, video, source, step, conditions, pos, history, cache_sink, **kwargs):
@@ -548,7 +566,12 @@ def _block_graph(method, padded=None):
             _tracing.clear()
             _chain.clear()
 
-    graph = graphs._shared_block_graph(traced)
+    # VIDU_PRO_ISOLATE=file[:line],... (debug): the ops traced from these sources as graphs of their own between the
+    # block's other parts, which the compile_backend debug switches can then run op by op or check, to bisect a
+    # block graph that compiles wrong
+    isolate = os.environ.get("VIDU_PRO_ISOLATE")
+    isolate = tuple(isolate.split(",")) if isolate else None
+    graph = graphs._shared_block_graph(traced, isolate=isolate)
     if padded is None:
         return graph
     return lambda self, *args, **kwargs: padded(graph, self, *args, **kwargs)

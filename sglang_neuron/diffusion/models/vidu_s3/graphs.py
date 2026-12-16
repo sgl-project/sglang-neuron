@@ -71,15 +71,16 @@ def _compiled(module, attr: str, method, compiler_args):
     return graph
 
 
-def _shared_block_graph(method):
+def _shared_block_graph(method, isolate=None):
     """``method`` of a block, one graph per call signature shared by every block: the block comes in as an argument,
-    so its weights are graph inputs (Dynamo's inlined nn.Module), not constants baked into one block's graph."""
+    so its weights are graph inputs (Dynamo's inlined nn.Module), not constants baked into one block's graph.
+    ``isolate``: as ``compile_graph``'s."""
     graph = None
 
     def call(self, *args, **kwargs):
         nonlocal graph
         if graph is None:
-            graph = compile_graph(method, TRANSFORMER_COMPILER_ARGS)
+            graph = compile_graph(method, TRANSFORMER_COMPILER_ARGS, isolate=isolate)
         return graph(self, *args, **kwargs)
 
     call.__wrapped__ = method

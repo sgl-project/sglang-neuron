@@ -27,11 +27,14 @@ from __future__ import annotations
 import functools
 import importlib
 import inspect
+import logging
 import os
 import sys
 import textwrap
 
 from sglang_neuron.sglang_patches import source_guard
+
+logger = logging.getLogger(__name__)
 
 _ROPE_MODULE = "sglang.kernels.ops.attention.vidu_s3_rope"
 _REFINER_MODULE = "sglang.multimodal_gen.runtime.models.dits.vidu_s3.refiner"
@@ -109,6 +112,7 @@ def install() -> None:
     _install_shared_audio_condition()
     _install_raw_frames_in_inference_mode()
     _install_quality_once()
+    _install_gc_freeze()
     _install_realtime_overlap()
     _install_fast_rgb24()
     _install_compiled_mark()
@@ -403,6 +407,52 @@ def _install_realtime_overlap() -> None:
             self._async_output_save = True
 
     worker_module.GPUWorker.__init__ = init
+
+
+def _install_gc_freeze() -> None:
+    """Freeze the heap the first request leaves behind (VIDU_GC_FREEZE=0 keeps upstream's collector as is).
+
+    SGLang disables the collector during a request (``request_gc``) and collects once after warmup; with warmup off it
+    never collects explicitly, so the collector runs on its own thresholds at the next request's allocations. A
+    compiled Vidu server holds millions of long-lived objects (Dynamo's graphs and guards, the per-shape graph
+    modules), and a full collection walks them all: every third Avatar Pro request waited ~15 s between its POST and its
+    first stage. After a worker's first request returns, it collects once and ``gc.freeze``s the survivors, so later
+    collections walk only what later requests allocate. Collections over a second are logged either way."""
+    import gc
+    import time
+
+    started = {}
+
+    def log_slow(phase, info):
+        if phase == "start":
+            started["t"] = time.perf_counter()
+        elif "t" in started:
+            took = time.perf_counter() - started.pop("t")
+            if took > 1.0:
+                logger.warning("vidu_s3: a generation-%s GC took %.1f s (%s collected)", info.get("generation"), took,
+                               info.get("collected"))
+
+    gc.callbacks.append(log_slow)
+    if os.environ.get("VIDU_GC_FREEZE", "1") == "0":
+        return
+    import functools
+
+    worker_module = importlib.import_module("sglang.multimodal_gen.runtime.managers.gpu_worker")
+    forward = worker_module.GPUWorker.execute_forward
+
+    @functools.wraps(forward)
+    def execute_forward(self, batch, *args, **kwargs):
+        result = forward(self, batch, *args, **kwargs)
+        if not self.__dict__.get("_vidu_gc_frozen"):
+            self._vidu_gc_frozen = True
+            t0 = time.perf_counter()
+            gc.collect()
+            gc.freeze()
+            logger.info("vidu_s3: collected and froze %d objects in %.1f s", gc.get_freeze_count(),
+                        time.perf_counter() - t0)
+        return result
+
+    worker_module.GPUWorker.execute_forward = execute_forward
 
 
 def _install_quality_once() -> None:
