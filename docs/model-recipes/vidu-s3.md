@@ -215,8 +215,8 @@ INT8 matmul, and on H200 BF16 Mini is faster than its INT8 default), on the
 |---|---|---|---|
 | editing-mini, 30 s | 28.74 s | 32.70 s | 1.14x |
 | avatar-mini, 10 s | 6.36 s | 9.04 s | 1.42x |
-| editing-pro, 30 s (experimental) | - | 69.49 s | - |
-| avatar-pro, 10 s (experimental) | 10.4 s (cookbook) | 19.39 s | 1.86x |
+| editing-pro, 30 s (experimental) | 53.45 s (W4A8) | 69.49 s | 1.30x |
+| avatar-pro, 10 s (experimental) | 12.01 s (W4A8) | 19.39 s | 1.61x |
 
 (The cookbook's own 4x H200 numbers, warm HTTP at its INT8 default: 29.0 s and 7.1 s. `VIDU_RT_SYNC=1` and
 `VIDU_WINDOW_SYNC=1` print each stage's and each refine window's device time; without them a stage's logged time is
@@ -242,7 +242,8 @@ chunk, 2 chunks/s; 4x H200 2.65 chunks/s), the first chunk 1.3 s after a warm se
 | `VIDU_BACKBONE_TP=4` (stream-only) | 464.5 ms (2.15 chunks/s) | 486.6 ms | 1.30 s falling to 0.9 s |
 | avatar-pro (experimental), defaults | 1064.0 ms (0.94 chunks/s) | 867.2 ms | 1.7 s growing to 8.6 s |
 
-Avatar Pro streams at about half real time (4x H200: 1.85 chunks/s, the cookbook's).
+Avatar Pro streams at about half real time (4x H200 W4A8: 1.85 chunks/s, the cookbook's). SGLang's GPU path runs Pro's
+W4A8 export only, so the Pro rows compare BF16 on Neuron with W4A8 on H200.
 
 Repeated sessions are bit-identical; the two meshes' videos differ by the chunk-to-chunk drift above (the first chunk
 50 dB apart).
@@ -266,7 +267,7 @@ Repeated sessions are bit-identical; the two meshes' videos differ by the chunk-
 - 实时 Avatar：每 chunk 的音频只编码一次（DAC 在第一个 rank、wav2vec2 在第二个 rank 并行，然后广播），每 rank 的 torch 线程限在本机 CPU 的份额内；输出 RGB24 由 NKI kernel 在设备上转换（`nki_rgb.py`，逐字节相同），只把 uint8 拷回 host；backbone 阶段排队图后即返回，下一 chunk 的 host 音频编码和上一 chunk 的 refine 与设备计算重叠（`VIDU_RT_OVERLAP`），参考 latent 与 DAC token 提前上传；
 - 按模式选 mesh：只做流式的服务可设 `VIDU_BACKBONE_TP=4`（backbone 与 refiner 同为 TP4×Ulysses8），实时每 chunk 快 7%；但每 rank 存两倍 backbone，离线 Avatar 在 refine 阶段显存不足、离线 Editing 也更慢（35.01 vs 32.83 s），所以离线保持默认 TP8×Ulysses4。TP2×Ulysses16（16 个 device 各 1 核）在 runtime 报错。
 
-性能（cookbook 输入，插件默认配置，`sglang serve` 三次热 HTTP 请求取中位数，独占整机；H200 为同进程第二次请求，比 HTTP 少约 1 s）：Editing 30 s 源视频 32.70 s（4×H200 BF16 为 28.74 s，1.14×）；Avatar 10 s 音频 9.04 s（4×H200 BF16 为 6.36 s，1.42×）；实验性的 Pro：Editing Pro 69.49 s，Avatar Pro 10 s 19.39 s（cookbook 4×H200 为 10.4 s，1.86×）。实时 Avatar（实时需要每 chunk 500 ms，4×H200 为 2.65 chunk/s）：默认配置 498.7 ms（2.01 chunk/s，按语速送 505.9 ms，画面落后音频稳定在 1.09–1.19 s）；只做流式的服务加 `VIDU_BACKBONE_TP=4` 为 464.5 ms（2.15 chunk/s，按语速送 486.6 ms，落后从 1.30 s 降到 0.9 s）。
+性能（cookbook 输入，插件默认配置，`sglang serve` 三次热 HTTP 请求取中位数，独占整机；H200 为同进程第二次请求，比 HTTP 少约 1 s）：Editing 30 s 源视频 32.70 s（4×H200 BF16 为 28.74 s，1.14×）；Avatar 10 s 音频 9.04 s（4×H200 BF16 为 6.36 s，1.42×）；实验性的 Pro（H200 只能跑 W4A8）：Editing Pro 69.49 s（4×H200 W4A8 53.45 s，1.30×），Avatar Pro 10 s 19.39 s（4×H200 W4A8 12.01 s，1.61×）。实时 Avatar（实时需要每 chunk 500 ms，4×H200 为 2.65 chunk/s）：默认配置 498.7 ms（2.01 chunk/s，按语速送 505.9 ms，画面落后音频稳定在 1.09–1.19 s）；只做流式的服务加 `VIDU_BACKBONE_TP=4` 为 464.5 ms（2.15 chunk/s，按语速送 486.6 ms，落后从 1.30 s 降到 0.9 s）。
 
 实时 Avatar Pro（实验性）1064.0 ms（0.94 chunk/s，按语速送 867.2 ms，画面落后从 1.7 s 增长到 8.6 s），约为实时的一半（4×H200 为 1.85 chunk/s）。
 
