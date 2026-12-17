@@ -66,7 +66,9 @@ def register() -> None:
         original(self, hf_config, server_args, *args, **kwargs)
         if ARCHITECTURE in (getattr(hf_config, "architectures", None) or []):
             self.__class__ = _resizing_subclass(type(self))
-            logger.info("[neuron] Qwen3-VL-MoE: images are resized to %dx%d, the vision graph's size", *served_size())
+            hf = getattr(getattr(self, "_processor", None), "image_processor", None)
+            logger.info("[neuron] Qwen3-VL-MoE: images are resized to %dx%d, the vision graph's size; HF image "
+                        "processor %s (backend %s)", *served_size(), type(hf).__name__, getattr(hf, "backend", "-"))
 
     __init__._neuron_fixed_size = True
     cls.__init__ = __init__
