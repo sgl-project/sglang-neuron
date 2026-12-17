@@ -10,11 +10,14 @@ the HF image processor patches it. An image already at that size passes through 
 are untouched."""
 
 import logging
+import os
 
 logger = logging.getLogger(__name__)
 
 ARCHITECTURE = "Qwen3VLMoeForConditionalGeneration"
 PATCH = 16
+# QWEN3_VL_MM_PROFILE=1: log each image request's tokenizer-side processing time, with cProfile for calls 4 to 6
+MM_PROFILE_ENV = "QWEN3_VL_MM_PROFILE"
 _SUBCLASSES = {}
 
 
@@ -47,6 +50,37 @@ def _resizing_subclass(base):
 
         def decode_media_snapshot(self, snapshot, modality):
             return resized(super().decode_media_snapshot(snapshot, modality), modality)
+
+    if os.environ.get(MM_PROFILE_ENV, "0") == "1":
+        original_process = base.process_mm_data_async
+
+        async def process_mm_data_async(self, *args, **kwargs):
+            # QWEN3_VL_MM_PROFILE=1: time every image request's tokenizer-side processing; cProfile calls 4..6
+            import cProfile
+            import io
+            import pstats
+            import time
+
+            self._mm_calls = getattr(self, "_mm_calls", 0) + 1
+            prof = cProfile.Profile() if 4 <= self._mm_calls <= 6 else None
+            t = time.perf_counter()
+            if prof is not None:
+                prof.enable()
+            try:
+                return await original_process(self, *args, **kwargs)
+            finally:
+                if prof is not None:
+                    prof.disable()
+                ms = (time.perf_counter() - t) * 1e3
+                logger.info("[neuron] MMPROF call %d: %.2f ms", self._mm_calls, ms)
+                if prof is not None:
+                    out = io.StringIO()
+                    pstats.Stats(prof, stream=out).sort_stats("cumulative").print_stats(30)
+                    for line in out.getvalue().splitlines():
+                        if line.strip():
+                            logger.info("[neuron] MMPROF %s", line[:220])
+
+        FixedSizeImageProcessor.process_mm_data_async = process_mm_data_async
 
     FixedSizeImageProcessor.__name__ = base.__name__
     FixedSizeImageProcessor.__qualname__ = base.__qualname__
