@@ -174,7 +174,8 @@ class FusedExpertsMoE(SparseMoE):
             real = torch.ones(x.shape[0], dtype=torch.bool, device=x.device)
         out = moe_experts_hybrid(x, gate_up=self.gate_up_ep, down=self.down_ep,
                                  affinities=affinities, top_k=self.top_k, padding_mask=real)
-        return neuron_collectives.all_reduce(self.attn_tp_group, out)
+        return neuron_collectives.all_reduce_split(self.attn_tp_group, out,
+                                                   int(os.environ.get("SGLANG_NEURON_PREFILL_AR_PIECES", "1")))
 
     def router_logits(self, x):
         return x @ self.router_weight if self.router_t else super().router_logits(x)

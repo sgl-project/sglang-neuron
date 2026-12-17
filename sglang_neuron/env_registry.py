@@ -101,6 +101,8 @@ KNOBS: dict = {
     # (models/kimi_k3/prefill_dump.py) and the logits both roles sample from (models/kimi_k3/logits_dump.py)
     "SGLANG_NEURON_KIMI_K3_TEST_DUMP_DIR": DEBUG,
     "SGLANG_NEURON_KIMI_K3_TEST_DUMP_RID": DEBUG,
+    # the prefill's attention and expert all-reduces as n row blocks (parallel/collectives.all_reduce_split)
+    "SGLANG_NEURON_PREFILL_AR_PIECES": DEBUG,
     "SGLANG_NEURON_PROFILE_DIR": DEBUG,
     "SGLANG_NEURON_PROFILE_RANKS": DEBUG,
     "SGLANG_NEURON_PROFILE_DEVICE_MODE": DEBUG,

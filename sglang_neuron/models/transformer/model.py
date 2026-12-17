@@ -137,7 +137,9 @@ class Attention(nn.Module):
             sink=None,
         )
         out = out.transpose(0, 1).reshape(tokens, -1) @ self.o_weight
-        return neuron_collectives.all_reduce(self.attn_tp_group, out)
+        # SGLANG_NEURON_PREFILL_AR_PIECES=n: the all-reduce as n row blocks (collectives.all_reduce_split)
+        pieces = int(os.environ.get("SGLANG_NEURON_PREFILL_AR_PIECES", "1"))
+        return neuron_collectives.all_reduce_split(self.attn_tp_group, out, pieces)
 
     def decode(self, x, cos, sin, inputs, norm=None):
         """``norm``: the layer's input RMSNorm, applied by the kernel to the raw ``x`` (else ``x`` is already normed)."""
