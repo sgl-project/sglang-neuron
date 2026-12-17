@@ -21,6 +21,7 @@ import copy
 import os
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from sglang_neuron.model_executor.graph_runner import NeuronModelRuntime
@@ -60,6 +61,10 @@ def _checkpoint_key(key: str) -> str:
 SELECTIVE_ENV = "QWEN3_VL_MOE_SELECTIVE_DECODE"
 # opt-in on top of it: the decode's post-attention RMSNorm, router and routed experts in one moe_block_tkg call
 FUSED_ENV = "QWEN3_VL_MOE_FUSED_DECODE"
+# opt-in: the prefill runs whole experts, 128 / TP of them per rank, with the hybrid kernel's loop over only the blocks
+# the routing filled (ops/moe/moe_cte_bf16.moe_experts_hybrid), from a second copy of the experts in that layout
+# (+1/TP of the experts' bytes per rank); the decode keeps its TP-sharded experts
+EP_PREFILL_ENV = "QWEN3_VL_MOE_EP_PREFILL"
 
 
 class FusedExpertsMoE(SparseMoE):
@@ -93,6 +98,9 @@ class FusedExpertsMoE(SparseMoE):
 
         set_weight_loader(self.gate_up_weight, SafetensorsWeightLoader(transform=gate_up))
         set_weight_loader(self.down_weight, SafetensorsWeightLoader(transform=down))
+        self.ep_prefill = os.environ.get(EP_PREFILL_ENV, "0") == "1"
+        if self.ep_prefill:
+            self._init_ep_prefill(hidden=self.gate_up_weight.shape[1], intermediate=intermediate)
         self.router_t = os.environ.get(FUSED_ENV, "0") == "1"
         if self.router_t:
             # the fused decode kernel takes the router as [H, E]: store it so in both graphs (they share one device
@@ -101,10 +109,48 @@ class FusedExpertsMoE(SparseMoE):
             self.router_weight = nn.Parameter(torch.empty(h, e, dtype=self.router_weight.dtype))
             set_weight_loader(self.router_weight, SafetensorsWeightLoader(transform=lambda s, rank: s[0][:].t().contiguous()))
 
+    def _init_ep_prefill(self, *, hidden: int, intermediate: int) -> None:
+        """The prefill's experts: rank r of the attention TP holds experts [r * E / TP, (r + 1) * E / TP) whole.
+        Both graphs declare them, so the decode shares the prefill's device copy (models.host.share_weights)."""
+        tp = self.attn_tp_group.world_size
+        if STATE.ep_degree != 1 or self.num_experts % tp:
+            raise ValueError(f"{EP_PREFILL_ENV}=1 splits the {self.num_experts} experts over the attention TP of {tp} "
+                             f"and needs --ep-size 1 (got {STATE.ep_degree})")
+        self.ep_local = self.num_experts // tp
+        lo = self.attn_tp_group.rank_in_group * self.ep_local
+        mine = slice(lo, lo + self.ep_local)
+        self.gate_up_ep = nn.Parameter(torch.empty(self.ep_local, hidden, 2, intermediate, dtype=DTYPE))
+        self.down_ep = nn.Parameter(torch.empty(self.ep_local, intermediate, hidden, dtype=DTYPE))
+        # [E, H, 2I] -> [E / TP, H, 2, I]; [E, I, H] -> [E / TP, I, H]
+        set_weight_loader(self.gate_up_ep, SafetensorsWeightLoader(transform=lambda sl, rank: torch.stack(
+            [sl[0][mine, :, :intermediate], sl[0][mine, :, intermediate:]], dim=2)))
+        set_weight_loader(self.down_ep, SafetensorsWeightLoader(transform=lambda sl, rank: sl[0][mine]))
+
+    def _ep_prefill_forward(self, x, real):
+        from sglang_neuron.ops.moe.moe_cte_bf16 import moe_experts_hybrid
+        from sglang_neuron.parallel import collectives as neuron_collectives
+
+        probs = F.softmax(self.router_logits(x).float(), dim=-1)
+        weights, experts = torch.topk(probs, self.top_k, dim=-1)
+        if self.norm_topk_prob:
+            weights = weights / weights.sum(dim=-1, keepdim=True)
+        affinities = torch.zeros(x.shape[0], self.num_experts, dtype=torch.float32, device=x.device)
+        affinities = affinities.scatter(1, experts, weights.to(x.dtype).float())
+        # this rank's experts' columns, offset by the rank tensor so that every rank traces one graph
+        local = (torch.arange(self.ep_local, device=x.device, dtype=torch.int32)
+                 + self.attn_tp_group.rank_in_group_tensor.reshape(1).to(torch.int32) * self.ep_local)
+        if real is None:
+            real = torch.ones(x.shape[0], dtype=torch.bool, device=x.device)
+        out = moe_experts_hybrid(x, gate_up=self.gate_up_ep, down=self.down_ep,
+                                 affinities=affinities.index_select(1, local), top_k=self.top_k, padding_mask=real)
+        return neuron_collectives.all_reduce(self.attn_tp_group, out)
+
     def router_logits(self, x):
         return x @ self.router_weight if self.router_t else super().router_logits(x)
 
     def forward(self, x, real=None):
+        if self.prefill and self.ep_prefill:
+            return self._ep_prefill_forward(x, real)
         if not self.selective:
             return super().forward(x, real=real)
         from sglang_neuron.models.qwen3_vl_moe import selective
@@ -122,6 +168,8 @@ class FusedExpertsMoE(SparseMoE):
             f"{dst}.router_weight": f"{src}.mlp.gate.weight",
             f"{dst}.gate_up_weight": [f"{src}.mlp.experts.gate_up_proj"],
             f"{dst}.down_weight": f"{src}.mlp.experts.down_proj",
+            **({f"{dst}.gate_up_ep": [f"{src}.mlp.experts.gate_up_proj"],
+                f"{dst}.down_ep": f"{src}.mlp.experts.down_proj"} if self.ep_prefill else {}),
         }
 
 

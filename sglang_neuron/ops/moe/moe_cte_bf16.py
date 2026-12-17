@@ -3,7 +3,12 @@
 expert's MLP (SiLU, or GPT-OSS's clamped SwiGLU with biases) on blocks of the tokens routed to it, the token-to-block
 mapping from build_blockwise_mapping, so an expert's weights are read once per block of its own tokens. The kernel has
 no dynamic loop: it runs every block the routing could fill (every token's top-k on this rank), the ones no token
-filled included, each at a full block's cost. On a CPU the torch path computes the same blocks."""
+filled included, each at a full block's cost. On a CPU the torch path computes the same blocks.
+
+moe_experts_hybrid runs the kernel library's shard-on-I hybrid kernel instead, with no static blocks: a hardware loop
+over only the blocks the routing filled (the mapping puts them first and counts them in its conditions), on
+HYBRID_BLOCK-token blocks, each expert's intermediate split over the two cores of the logical NeuronCore. It suits a
+rank of few whole experts (expert parallelism), where most of the static kernel's blocks are empty."""
 
 from typing import Optional
 
@@ -20,6 +25,7 @@ from nkilib.core.moe.moe_cte.moe_cte import (
     SkipMode,
 )
 from nkilib.core.moe.moe_cte.moe_cte import moe_cte as _nki_moe_cte
+from nkilib.core.moe.moe_cte.bwmm_shard_on_I import blockwise_mm_baseline_shard_intermediate_hybrid as _nki_hybrid
 from torch import Tensor
 
 from sglang_neuron.backend.stack import wrap_nki
@@ -81,6 +87,47 @@ def moe_experts_blockwise(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affi
         block_to_expert.reshape(-1, 1))
     # [T, 2, H]: the two cores' partial sums, which the kernel reduces into the first
     return out[:, 0]
+
+
+# the hybrid kernel's block: it takes multiples of 256 tokens
+HYBRID_BLOCK = 256
+
+
+@nki.jit(mode="trace")
+def _moe_hybrid_bf16(conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
+                     token_position_to_id, block_to_expert):
+    return _nki_hybrid(
+        conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
+        block_size=HYBRID_BLOCK, token_position_to_id=token_position_to_id, block_to_expert=block_to_expert,
+        # every block in the dynamic loop: a chunk's real tokens may fill fewer than the static count (N - E)
+        num_static_block=0,
+        # the kernel skips an empty slot's token load; it does not support skipping weight loads
+        skip_dma=SkipMode(skip_token=True, skip_weight=False),
+        is_tensor_update_accumulating=True,
+        expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
+    )
+
+
+def moe_experts_hybrid(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affinities: Tensor, top_k: int,
+                       padding_mask: Tensor) -> Tensor:
+    """moe_experts_blockwise's result from the hybrid kernel, which runs only the blocks the routing filled. Same
+    arguments; the experts' sums accumulate in another order, so the bf16 result differs by rounding (rel. RMS about
+    0.4% against moe_experts_blockwise on random routing)."""
+    if not can_run_kernel(hidden):
+        # the torch path's blocks are BLOCK_SIZE rows
+        return moe_experts_blockwise(hidden, gate_up=gate_up, down=down, affinities=affinities, top_k=top_k,
+                                     padding_mask=padding_mask)
+    tokens = hidden.shape[0]
+    token_position_to_id, block_to_expert, conditions = build_blockwise_mapping(
+        affinities, num_local_experts=gate_up.shape[0], num_experts_per_token=top_k, block_size=HYBRID_BLOCK,
+        moe_group=None, tp_degree=1, padding_mask=padding_mask)
+    _check_validated(tokens, gate_up.shape[-1])
+    # [N + 1]: the loop runs to the count of filled blocks; the last entry stays 0
+    conditions = torch.cat([conditions, conditions.new_zeros(1)])
+    out = wrap_nki(_moe_hybrid_bf16)[get_logical_nc_config()](
+        conditions, hidden, affinities.to(hidden.dtype).reshape(-1, 1), gate_up, down, token_position_to_id,
+        block_to_expert.reshape(-1, 1))
+    return out[:, 0] if out.dim() == 3 else out
 
 
 def _check_validated(tokens: int, intermediate: int) -> None:
