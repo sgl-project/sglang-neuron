@@ -74,6 +74,9 @@ HOST_SLOTS_ENV = "SGLANG_NEURON_KIMI_PROMPT_HOST_SLOTS"
 HOST_STATE_SLOTS_ENV = "SGLANG_NEURON_KIMI_PROMPT_HOST_STATE_SLOTS"
 """The host state slots of each rank (default: a twentieth of the page slots, at least 1 with a host tier). A slot
 holds this rank's KDA state of one entry."""
+REMOTE_ENV = "SGLANG_NEURON_KIMI_PROMPT_REMOTE"
+"""The remote tier below the host tier (unset: none), JSON: ``servers`` (lease servers, ip:port), ``page_slots`` and
+``state_slots`` of each rank, ``auth``/``tls_ca`` as the remote DRAM backend's (``kimi_prompt_remote.DEFAULTS``)."""
 KEEP_PREVIOUS_ENV = "SGLANG_NEURON_KIMI_PROMPT_KEEP_PREVIOUS"
 CHUNK_ENDS_ENV = "SGLANG_NEURON_KIMI_PROMPT_CHUNK_ENDS"
 """``1`` (the default): keep the KDA state at each chunk end of a running request as a chunk-end entry. ``0``: END
@@ -230,7 +233,8 @@ class KimiPromptBackend(BasePrefixCache):
 
     def __init__(self, params: Any, *, keep_previous: bool = True, chunk_ends: bool = True, host_slots: int = 0,
                  host_state_slots: int = 0, page_copies: Optional[PageCopies] = None,
-                 host_copies: Optional[HostCopies] = None) -> None:
+                 host_copies: Optional[HostCopies] = None, remote: Optional[dict] = None,
+                 remote_copies: Any = None) -> None:
         from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
         from sglang_neuron.mem_cache.state_pool import state_pool_of
@@ -253,7 +257,12 @@ class KimiPromptBackend(BasePrefixCache):
         # {owner name of an entry's slot: the state slot}, and the slot that the next keep adopts
         self._owned: Dict[str, int] = {}
         self._adopting: Optional[int] = None
-        host = HostTier(int(host_slots), int(host_state_slots)) if host_slots else None
+        lower = HostTier(int(remote["page_slots"]), int(remote["state_slots"])) if host_slots and remote else None
+        host = HostTier(int(host_slots), int(host_state_slots), remote=lower) if host_slots else None
+        # the remote tier's verdicts are agreed over the stage's TP group and down and up the pipeline
+        self._tp_group, self._pp_group = getattr(params, "tp_cache_group", None), getattr(params, "pp_cache_group", None)
+        self._pp_rank, self._pp_size = int(getattr(params, "pp_rank", 0)), int(getattr(params, "pp_size", 1))
+        self._pp_sends: list = []
         self.core = KimiPromptCache(page_tokens=self.page_size, keep_previous=keep_previous, host=host,
                                     resources=Resources(free_pages=self._free_pages, adopt_slot=self._adopt_slot,
                                                         free_slot=self._free_owned_slot))
@@ -265,6 +274,10 @@ class KimiPromptBackend(BasePrefixCache):
                                                 int(host_slots), int(host_state_slots))
             logger.info("%s the host tier holds %d page slots and %d state slots on this rank (%.2f GiB)", _LOG,
                         int(host_slots), int(host_state_slots), self.host_copies.bytes / (1 << 30))
+        self.remote_copies = remote_copies
+        if lower is not None and remote_copies is None:
+            self.remote_copies = self._nixl_remote(remote)
+        self.remote_hits = self.remote_misses = 0  # promotes that every rank verified, and those rolled back
         self.restores_refused = 0  # requests that found a host entry but had no device room to restore it
         self.tail_in_place = self.tail_copies = 0  # hits inside a page: the page extended in place, or copied
         self.chunk_end_reclaims = 0  # older chunk-end entries of running requests that gave their state slot back
@@ -303,12 +316,69 @@ class KimiPromptBackend(BasePrefixCache):
                                "Admit fewer requests at once, or give the prefill more KV pages.")
         return [int(s) // self.page_size for s in slots[::self.page_size].tolist()]
 
+    def _nixl_remote(self, cfg: dict) -> Any:
+        """The remote tier's copies over NIXL leases, on this rank's host-tier regions."""
+        import torch.distributed as dist
+
+        from sglang_neuron.mem_cache.kimi_prompt_remote import nixl_channels
+
+        def views(tensors):
+            return [t.view(t.shape[0], -1).view(torch.uint8).numpy() for t in tensors]
+
+        tp_rank = dist.get_rank(group=self._tp_group) if self._tp_group is not None else 0
+        tp_size = dist.get_world_size(group=self._tp_group) if self._tp_group is not None else 1
+        copies = nixl_channels(cfg, views(self.host_copies.host_pages), views(self.host_copies.host_states),
+                               f"pp{self._pp_rank}-tp{tp_rank}", self._pp_rank * tp_size + tp_rank)
+        logger.info("%s the remote tier holds %d page slots and %d state slots on this rank, on %s", _LOG,
+                    int(cfg["page_slots"]), int(cfg["state_slots"]), cfg["servers"])
+        return copies
+
+    def _run_ops(self, ops) -> bool:
+        """Run host and remote copies in the cache's order; False when a remote read failed."""
+        from sglang_neuron.mem_cache.kimi_prompt_cache import RemoteOp
+        from sglang_neuron.mem_cache.kimi_prompt_remote import split_ops
+
+        ok = True
+        for part in split_ops(ops):
+            if isinstance(part[0], RemoteOp):
+                ok = self.remote_copies.run(part) and ok
+            else:
+                self.host_copies.run(part)
+        return ok
+
     def _run_host_ops(self) -> None:
         ops = self.core.take_host_ops()
         if ops:
             if self.host_copies is None:
                 raise RuntimeError(f"{_LOG} The host tier made {len(ops)} copies, but no device side runs them.")
-            self.host_copies.run(ops)
+            if not self._run_ops(ops):  # reads come from match_prefix's promote, which checks them
+                raise RuntimeError(f"{_LOG} A remote read failed outside a promote.")
+
+    def _promote(self, found: Any) -> Any:
+        """A remote entry made a host entry, read and verified on every rank, or None (rolled back everywhere)."""
+        from sglang_neuron.mem_cache.kimi_prompt_remote import agree
+
+        from sglang_neuron.mem_cache.kimi_prompt_cache import RemoteOp
+
+        entry, ops = self.core.promote_remote(found.key)
+        ok = entry is not None and self._run_ops(ops)
+        reads = [op for op in ops if isinstance(op, RemoteOp) and not op.spill]
+
+        def retry():
+            return any(self.remote_copies.run(reads) for _ in range(3))
+
+        for work in self._pp_sends:  # the previous verdicts' sends completed before a new one goes down
+            work.wait()
+        self._pp_sends.clear()
+        if agree(ok, self._tp_group, self._pp_group, self._pp_rank, self._pp_size, self._pp_sends,
+                 retry if entry is not None else None):
+            self.remote_hits += 1
+            return entry
+        self.core.rollback_promote(found.key)
+        self.remote_misses += 1
+        logger.info("%s the remote entry of %d tokens did not read back on every rank: a miss (%d remote hits, %d "
+                    "misses).", _LOG, found.num_tokens, self.remote_hits, self.remote_misses)
+        return None
 
     # -- state slots --------------------------------------------------------------------------------------------------
 
@@ -389,6 +459,8 @@ class KimiPromptBackend(BasePrefixCache):
         length, handle = (entry.num_tokens, _Handle(entry.key)) if entry is not None else (0, self.root_node)
         if self.core.host is not None:
             found = self.core.lookup_host(rid, tokens, salt, length, max_tokens=limit)
+            if found is not None and self.core.host.get(found.key) is None:  # a remote entry
+                found = self._promote(found) if req is not None and self._restore_fits(found) else None
             if found is not None and self._restore_fits(found):
                 length, handle = found.num_tokens, _Handle(found.key, host=True)
             elif found is not None and req is not None:
@@ -731,6 +803,13 @@ def build(ctx: Any) -> KimiPromptBackend:
         raise ValueError(f"--radix-cache-backend {BACKEND} with the radix cache disabled: the backend is a prefix "
                          "cache, and the launch asks for none. Remove --disable-radix-cache.")
     host_slots, host_state_slots = host_slots_of()
+    remote = None
+    if os.environ.get(REMOTE_ENV):
+        from sglang_neuron.mem_cache.kimi_prompt_remote import parse_config
+
+        remote = parse_config(os.environ[REMOTE_ENV])
+        if not host_slots:
+            raise ValueError(f"{_LOG} {REMOTE_ENV} sets a remote tier below the host tier; set {HOST_SLOTS_ENV} too.")
     keep_previous = os.environ.get(KEEP_PREVIOUS_ENV, "1") != "0"
     chunk_ends = os.environ.get(CHUNK_ENDS_ENV, "1") != "0"
     page = int(ctx.params.token_to_kv_pool_allocator.page_size)
@@ -738,7 +817,7 @@ def build(ctx: Any) -> KimiPromptBackend:
                 "page slots %d, host state slots %d)", _LOG, page, keep_previous, chunk_ends, host_slots,
                 host_state_slots)
     return KimiPromptBackend(ctx.params, keep_previous=keep_previous, chunk_ends=chunk_ends, host_slots=host_slots,
-                             host_state_slots=host_state_slots)
+                             host_state_slots=host_state_slots, remote=remote)
 
 
 def register_backend() -> None:
