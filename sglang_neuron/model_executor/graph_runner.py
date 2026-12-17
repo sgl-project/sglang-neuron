@@ -1221,7 +1221,8 @@ class NeuronModelRuntime:
         """The serving device-profile window (SGLANG_NEURON_PROFILE_SERVE_*) a decode dispatch counts against, or None.
         Every decode dispatch counts, an idle DP rank's dummy and a non-last PP stage's too: the window's entry and exit
         are barriers every rank of the (stage's) TP group must reach on the same step."""
-        if phase != "decode" or not self._profile_serve:
+        # SGLANG_NEURON_PROFILE_SERVE_PHASE=prefill counts prefill dispatches instead (every rank runs each prefill)
+        if phase != os.environ.get("SGLANG_NEURON_PROFILE_SERVE_PHASE", "decode") or not self._profile_serve:
             return None
         if not hasattr(self, "_serving_capture"):
             from sglang_neuron.model_executor.profiling import ServingCapture, serve_label
