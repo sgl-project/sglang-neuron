@@ -134,15 +134,17 @@ class FusedExpertsMoE(SparseMoE):
         weights, experts = torch.topk(probs, self.top_k, dim=-1)
         if self.norm_topk_prob:
             weights = weights / weights.sum(dim=-1, keepdim=True)
-        affinities = torch.zeros(x.shape[0], self.num_experts, dtype=torch.float32, device=x.device)
-        affinities = affinities.scatter(1, experts, weights.to(x.dtype).float())
-        # this rank's experts' columns, offset by the rank tensor so that every rank traces one graph
+        # this rank's experts, offset by the rank tensor so that every rank traces one graph
         local = (torch.arange(self.ep_local, device=x.device, dtype=torch.int32)
                  + self.attn_tp_group.rank_in_group_tensor.reshape(1).to(torch.int32) * self.ep_local)
+        # [T, ep_local] affinities of this rank's experts by compare and multiply: a scatter into [T, E] lowers to
+        # per-element indirect DMAs (~200 us a layer at 2048 tokens). Exact: one top-k slot at most matches an expert
+        hit = experts.to(torch.int32).unsqueeze(-1) == local.view(1, 1, -1)  # [T, K, ep_local]
+        affinities = (hit.to(torch.float32) * weights.to(x.dtype).float().unsqueeze(-1)).sum(dim=1)
         if real is None:
             real = torch.ones(x.shape[0], dtype=torch.bool, device=x.device)
         out = moe_experts_hybrid(x, gate_up=self.gate_up_ep, down=self.down_ep,
-                                 affinities=affinities.index_select(1, local), top_k=self.top_k, padding_mask=real)
+                                 affinities=affinities, top_k=self.top_k, padding_mask=real)
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
 
     def router_logits(self, x):
