@@ -103,6 +103,9 @@ KNOBS: dict = {
     "SGLANG_NEURON_KIMI_K3_TEST_DUMP_RID": DEBUG,
     # the prefill's attention and expert all-reduces as n row blocks (parallel/collectives.all_reduce_split)
     "SGLANG_NEURON_PREFILL_AR_PIECES": DEBUG,
+    # extra neuronx-cc arguments appended to one graph family's list (graph_runner._compile_options)
+    "SGLANG_NEURON_CC_EXTRA_PREFILL": DEBUG,
+    "SGLANG_NEURON_CC_EXTRA_DECODE": DEBUG,
     "SGLANG_NEURON_PROFILE_DIR": DEBUG,
     "SGLANG_NEURON_PROFILE_RANKS": DEBUG,
     "SGLANG_NEURON_PROFILE_DEVICE_MODE": DEBUG,

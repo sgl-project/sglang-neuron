@@ -619,6 +619,11 @@ class NeuronModelRuntime:
         customize = getattr(self.sgl_model, "neuron_compiler_args", None)
         if customize is not None:
             compiler_args = customize(self.graphs, compiler_args)
+        # opt-in: extra neuronx-cc arguments for this family (e.g. a tensorizer option), part of the NEFF cache key
+        extra = os.environ.get(f"SGLANG_NEURON_CC_EXTRA_{str(self.graphs).upper()}", "")
+        if extra:
+            import shlex
+            compiler_args = list(compiler_args) + shlex.split(extra)
         return {"compiler_args": compiler_args}
 
     def build_compiled(self):
