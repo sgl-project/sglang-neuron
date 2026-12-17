@@ -56,6 +56,8 @@ KNOBS: dict = {
     "SGLANG_NEURON_PP_PREFILL_INFLIGHT_WAIT_PASSES": CONFIG,
     # one K3STEP log line for each harvested Kimi-K3 verify step (models/kimi_k3/decode/spec_worker.step_log_line)
     "SGLANG_NEURON_KIMI_K3_STEP_LOG": DEBUG,
+    # Hy4-Flash (models/hy_v4_flash): the context rungs of its graphs (runtime.py)
+    "SGLANG_NEURON_HY4F_CONTEXTS": CONFIG,
     # opt-in hybrid SWA memory under the radix cache (mem_cache.hybrid_swa)
     "SGLANG_NEURON_HYBRID_SWA_RADIX": CONFIG,
     # Qwen3.5's packed checkpoint directory (models/qwen35/weights.py), the PD decode role's KV context-parallel
