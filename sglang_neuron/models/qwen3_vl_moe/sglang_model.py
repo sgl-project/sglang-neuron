@@ -67,6 +67,30 @@ FUSED_ENV = "QWEN3_VL_MOE_FUSED_DECODE"
 EP_PREFILL_ENV = "QWEN3_VL_MOE_EP_PREFILL"
 
 
+# QWEN3_VL_VISION_TP=<n>: the vision tower runs tensor-parallel over groups of n consecutive ranks (n = 4: the four
+# logical cores of one trn3 device, so the tower's all-reduces stay on the device), each group computing the image
+# whole; unset: over the whole attention TP group
+VISION_TP_ENV = "QWEN3_VL_VISION_TP"
+
+
+def vision_group(full):
+    import torch.distributed as dist
+
+    n = int(os.environ.get(VISION_TP_ENV, "0") or 0)
+    if not n or not dist.is_initialized():
+        return full
+    ranks = dist.get_process_group_ranks(full)
+    if n >= len(ranks) or len(ranks) % n:
+        raise ValueError(f"{VISION_TP_ENV}={n} must divide the attention TP size {len(ranks)} and be smaller")
+    mine = None
+    for g in range(len(ranks) // n):
+        # every rank creates every group, in the same order
+        pg = dist.new_group(ranks=ranks[g * n:(g + 1) * n])
+        if dist.get_rank() in ranks[g * n:(g + 1) * n]:
+            mine = pg
+    return mine
+
+
 class FusedExpertsMoE(SparseMoE):
     """Qwen3-MoE's block, its expert weights read from the fused checkpoint tensors; with QWEN3_VL_MOE_SELECTIVE_DECODE=1
     the decode reads only each token's top-k experts."""
@@ -376,7 +400,7 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3MoeForCausalLM):
         if self.serves_images:
             from sglang_neuron.models.qwen3_vl_moe.vision import VisionEncoder
 
-            self.vision = VisionEncoder(config, groups.get_neuron_attn_tp_group().device_group)
+            self.vision = VisionEncoder(config, vision_group(groups.get_neuron_attn_tp_group().device_group))
 
     @property
     def runtime_class(self):
