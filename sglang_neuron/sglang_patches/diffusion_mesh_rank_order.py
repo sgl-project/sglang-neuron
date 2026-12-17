@@ -79,12 +79,18 @@ def permutation_for(generator) -> list[int] | None:
     if (
         generator.order != SGLANG_RANK_ORDER
         or generator.pp != 1
-        or generator.dp != 1
+        or (generator.dp != 1 and not _ulysses_blocks)
         or generator.rank_offset
     ):
         return None
     if _ulysses_blocks:
-        return ulysses_block_permutation(generator.tp, generator.sp, generator.cfg)
+        # dp > 1 (Vidu S3's stage_split, one mesh a half): each replica is a block of consecutive ranks (dp is the
+        # outermost axis), laid out as one replica is.
+        block = ulysses_block_permutation(generator.tp, generator.sp, generator.cfg)
+        if block is None or generator.dp == 1:
+            return block
+        size = len(block)
+        return [replica * size + r for replica in range(generator.dp) for r in block]
     return mesh_rank_permutation(generator.tp, generator.sp, generator.cfg)
 
 

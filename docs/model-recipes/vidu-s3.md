@@ -185,6 +185,18 @@ session's reference latent and the chunk's DAC tokens are uploaded next to the b
 than behind its graphs, the frames are converted to RGB24 on the device, and the GPU worker's async output copy, CUDA-only
 upstream, runs on Neuron too.
 
+Realtime Avatar Pro can take the whole trn2.48xlarge as a two-stage pipeline (`stage_split.py`, `VIDU_RT_STAGES=1`
+with `--num-gpus 64 --tp-size 8 --sp-degree 8 --ulysses-degree 8`; off by default). Pro's backbone splits its 32 heads
+over at most 32 ranks, so on 32 cores a chunk is the backbone then the refine and decode, one after the other. Here
+each half of the world builds the 32-rank mesh (SGLang's groups as if `--dp-size 2`) and every rank gets every
+request: ranks 0-31 run the backbone and hand each window to ranks 32-63 (rank `r` to the same core of a directly
+linked device, a two-rank `all_reduce`), which refine, decode and send the RGB24 frames to rank 0 over gloo; chunk
+`k + 1`'s backbone runs while chunk `k` is refined. Nothing in a chunk may hold one half to the other: the requests
+reach the back half from a rank-0 thread, each half encodes its own audio, the back half copies its frames to the host
+before it queues the next handoff (a copy waits for all that is queued), and a session keeps 3 chunks in flight
+(`VIDU_RT_INFLIGHT`, SGLang's 2 left the pipeline waiting on round trips). `VIDU_STAGES_TRACE=1` prints both halves'
+per-chunk host timeline. Offline requests run whole on each half.
+
 ### Pro (experimental)
 
 `editing-pro` and `avatar-pro` load the BF16 export (`pro_bf16.py`; SGLang runs Pro's W4A8 export only, with CUDA
@@ -241,9 +253,13 @@ chunk, 2 chunks/s; 4x H200 2.65 chunks/s), the first chunk 1.3 s after a warm se
 | defaults (TP 8 x Ulysses 4 backbone) | 498.7 ms (2.01 chunks/s) | 505.9 ms | 1.09-1.19 s, flat |
 | `VIDU_BACKBONE_TP=4` (stream-only) | 464.5 ms (2.15 chunks/s) | 486.6 ms | 1.30 s falling to 0.9 s |
 | avatar-pro (experimental), defaults | 1064.0 ms (0.94 chunks/s) | 867.2 ms | 1.7 s growing to 8.6 s |
+| avatar-pro, 64 NeuronCores, `VIDU_RT_STAGES=1` | 543.6 ms (1.84 chunks/s) | 541.8 ms | 1.9 s growing to 2.5 s |
 
-Avatar Pro streams at about half real time (4x H200 W4A8: 1.85 chunks/s, the cookbook's). SGLang's GPU path runs Pro's
-W4A8 export only, so the Pro rows compare BF16 on Neuron with W4A8 on H200.
+Avatar Pro streams at about half real time on 32 cores, and as fast as 4x H200 W4A8 (1.85 chunks/s, the cookbook's)
+on the whole host's 64, which is twice the hardware of four H200s (half a p5en); there the front half's backbone
+(~550 ms a chunk) is what is left. The 64-core frames are 90 dB from the 32-core ones on average (55.9 dB at the
+worst frame, 94 of 241 frames bit-identical): the halves' collectives reduce in another order. SGLang's GPU path
+runs Pro's W4A8 export only, so the Pro rows compare BF16 on Neuron with W4A8 on H200.
 
 Repeated sessions are bit-identical; the two meshes' videos differ by the chunk-to-chunk drift above (the first chunk
 50 dB apart).
@@ -267,7 +283,7 @@ Repeated sessions are bit-identical; the two meshes' videos differ by the chunk-
 - 实时 Avatar：每 chunk 的音频只编码一次（DAC 在第一个 rank、wav2vec2 在第二个 rank 并行，然后广播），每 rank 的 torch 线程限在本机 CPU 的份额内；输出 RGB24 由 NKI kernel 在设备上转换（`nki_rgb.py`，逐字节相同），只把 uint8 拷回 host；backbone 阶段排队图后即返回，下一 chunk 的 host 音频编码和上一 chunk 的 refine 与设备计算重叠（`VIDU_RT_OVERLAP`），参考 latent 与 DAC token 提前上传；
 - 按模式选 mesh：只做流式的服务可设 `VIDU_BACKBONE_TP=4`（backbone 与 refiner 同为 TP4×Ulysses8），实时每 chunk 快 7%；但每 rank 存两倍 backbone，离线 Avatar 在 refine 阶段显存不足、离线 Editing 也更慢（35.01 vs 32.83 s），所以离线保持默认 TP8×Ulysses4。TP2×Ulysses16（16 个 device 各 1 核）在 runtime 报错。
 
-性能（cookbook 输入，插件默认配置，`sglang serve` 三次热 HTTP 请求取中位数，独占整机；H200 为同进程第二次请求，比 HTTP 少约 1 s）：Editing 30 s 源视频 32.70 s（4×H200 BF16 为 28.74 s，1.14×）；Avatar 10 s 音频 9.04 s（4×H200 BF16 为 6.36 s，1.42×）；实验性的 Pro（H200 只能跑 W4A8）：Editing Pro 69.49 s（4×H200 W4A8 53.45 s，1.30×），Avatar Pro 10 s 19.39 s（4×H200 W4A8 12.01 s，1.61×）。实时 Avatar（实时需要每 chunk 500 ms，4×H200 为 2.65 chunk/s）：默认配置 498.7 ms（2.01 chunk/s，按语速送 505.9 ms，画面落后音频稳定在 1.09–1.19 s）；只做流式的服务加 `VIDU_BACKBONE_TP=4` 为 464.5 ms（2.15 chunk/s，按语速送 486.6 ms，落后从 1.30 s 降到 0.9 s）。
+性能（cookbook 输入，插件默认配置，`sglang serve` 三次热 HTTP 请求取中位数，独占整机；H200 为同进程第二次请求，比 HTTP 少约 1 s）：Editing 30 s 源视频 32.70 s（4×H200 BF16 为 28.74 s，1.14×）；Avatar 10 s 音频 9.04 s（4×H200 BF16 为 6.36 s，1.42×）；实验性的 Pro（H200 只能跑 W4A8）：Editing Pro 69.49 s（4×H200 W4A8 53.45 s，1.30×），Avatar Pro 10 s 19.39 s（4×H200 W4A8 12.01 s，1.61×）。实时 Avatar（实时需要每 chunk 500 ms，4×H200 为 2.65 chunk/s）：默认配置 498.7 ms（2.01 chunk/s，按语速送 505.9 ms，画面落后音频稳定在 1.09–1.19 s）；只做流式的服务加 `VIDU_BACKBONE_TP=4` 为 464.5 ms（2.15 chunk/s，按语速送 486.6 ms，落后从 1.30 s 降到 0.9 s）。实时 Avatar Pro：32 核为 1064.0 ms（按语速送 867.2 ms，落后从 1.7 s 涨到 8.6 s）；整机 64 核两段流水（`VIDU_RT_STAGES=1`，前 32 核跑 backbone、后 32 核跑 refine+decode，相邻 chunk 重叠）为 543.6 ms（按语速送 541.8 ms，落后从 1.9 s 涨到 2.5 s），与 4×H200 W4A8 的 1.85 chunk/s 持平（注意 64 核是整台 trn2，4×H200 是半台 p5en），画面与 32 核平均 PSNR 90 dB。
 
 实时 Avatar Pro（实验性）1064.0 ms（0.94 chunk/s，按语速送 867.2 ms，画面落后从 1.7 s 增长到 8.6 s），约为实时的一半（4×H200 为 1.85 chunk/s）。
 

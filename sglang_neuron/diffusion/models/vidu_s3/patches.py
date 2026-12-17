@@ -114,6 +114,10 @@ def install() -> None:
     _install_quality_once()
     _install_gc_freeze()
     _install_realtime_overlap()
+    from sglang_neuron.diffusion.models.vidu_s3 import stage_split
+
+    stage_split.install_early()
+    stage_split.install()  # after the realtime overlap, which rebuilds the stages' realtime forwards
     _install_fast_rgb24()
     _install_compiled_mark()
 
@@ -224,8 +228,12 @@ def _install_shared_audio_condition() -> None:
             raise RuntimeError(f"Avatar audio encoders must both produce {tokens} tokens")
         return out.float().cpu().contiguous()
 
+    from sglang_neuron.diffusion.models.vidu_s3 import stage_split
+
     def shared_condition(dac, speech, wave, previous):
-        world = _world()
+        # Each half of a stage_split world encodes for itself: a broadcast over the world would hold the front half's
+        # next chunk to the back half's progress.
+        world = stage_split.half_group() if stage_split.enabled() else _world()
         if world is None or world.world_size == 1:
             return condition(dac, speech, wave, previous)
         rank = dist.get_rank()

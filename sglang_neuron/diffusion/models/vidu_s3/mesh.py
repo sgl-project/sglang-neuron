@@ -15,6 +15,24 @@ def validate(server_args, upstream_validate) -> None:
     TP shards the DiTs (and folds T5Gemma, whose 8 KV heads bound it); the rest of the world is SGLang's Ulysses group,
     which splits each TP rank's heads. ``upstream_validate`` (SGLang's check, fba287ba) then runs on a 4-GPU view.
     """
+    from sglang_neuron.diffusion.models.vidu_s3 import stage_split
+
+    if not stage_split.enabled():
+        return _validate(server_args, upstream_validate)
+    # Each half of the world builds the mesh (stage_split): check one half's, at its SP degree.
+    num_gpus, sp, ulysses = server_args.num_gpus, server_args.sp_degree, server_args.ulysses_degree
+    if num_gpus % 2 or not server_args.model_variant.endswith("-pro"):
+        raise ValueError(f"{stage_split.ENV}=1 splits Avatar Pro over the world's halves; got --num-gpus {num_gpus} "
+                         f"--model-variant {server_args.model_variant}")
+    server_args.num_gpus = num_gpus // 2
+    server_args.sp_degree = server_args.ulysses_degree = server_args.num_gpus // (server_args.tp_size or 1)
+    try:
+        _validate(server_args, upstream_validate)
+    finally:
+        server_args.num_gpus, server_args.sp_degree, server_args.ulysses_degree = num_gpus, sp, ulysses
+
+
+def _validate(server_args, upstream_validate) -> None:
     variant, num_gpus = server_args.model_variant, server_args.num_gpus
     tp = server_args.tp_size or 1
     pro = variant.endswith("-pro")

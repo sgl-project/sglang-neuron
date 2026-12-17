@@ -129,10 +129,11 @@ class SpatialShardContext:
         import torch.distributed as dist
 
         global_world = dist.get_world_size()
-        if global_world != n_h * n_w:
+        if global_world != n_h * n_w and _grid_blocks(group, n_h * n_w) is None:
             raise ValueError(
                 f"a spatially-sharded VAE needs the world to be its {n_h}x{n_w} grid "
-                f"({n_h * n_w} ranks); the world has {global_world} ranks"
+                f"({n_h * n_w} ranks), or a block of consecutive ranks of a world of such blocks; "
+                f"the world has {global_world} ranks"
             )
         world = dist.get_world_size(group)
         if world != n_h * n_w:
@@ -376,7 +377,21 @@ def register_shard_replica_groups(ctx: SpatialShardContext, group) -> None:
     """
     from sglang_neuron.diffusion.neuron_api import register_process_group_replica_groups
 
-    register_process_group_replica_groups(group.group_name, [list(range(ctx.world))])
+    register_process_group_replica_groups(
+        group.group_name, _grid_blocks(group, ctx.world) or [list(range(ctx.world))]
+    )
+
+
+def _grid_blocks(group, size: int) -> list[list[int]] | None:
+    """The world's blocks of ``size`` consecutive ranks when ``group`` is one of them and the world has several
+    (a pipeline with one grid per block); otherwise None."""
+    import torch.distributed as dist
+
+    world = dist.get_world_size()
+    ranks = sorted(dist.get_process_group_ranks(group))
+    if world == size or world % size or ranks != list(range(ranks[0], ranks[0] + size)) or ranks[0] % size:
+        return None
+    return [list(range(start, start + size)) for start in range(0, world, size)]
 
 
 class ShardedWanDecoderFrame(torch.nn.Module):
