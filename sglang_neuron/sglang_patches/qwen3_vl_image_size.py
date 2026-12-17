@@ -2,11 +2,11 @@
 """Qwen3-VL-MoE image input on Neuron: every image is resized to the one size the vision graph is compiled for.
 
 The vision tower runs as one static graph per image grid (models/qwen3_vl_moe/vision.py, QWEN3_VL_VISION_GRID), so a
-server serves one image size. SGLang's Qwen-VL processor (multimodal/processors/qwen_vl.QwenVLImageProcessor) loads
-each image in its tokenizer-side IO pool through the class method ``_load_single_item``, or through ``decode_media_snapshot`` on its media-artifact path; for a Qwen3-VL-MoE checkpoint
-served with images, the processor here is a subclass whose two decoders resize each decoded image to the grid's pixel size
-(16-pixel patches; 832x480 by default), bicubic, before the HF image processor patches it. An image already at that
-size passes through unchanged. Other models' processors are untouched."""
+server serves one image size. SGLang's Qwen-VL processor (multimodal/processors/qwen_vl.QwenVLImageProcessor) decodes
+each image in its tokenizer-side IO pool, through the class method ``_load_single_item`` or, on its media-artifact
+path, ``decode_media_snapshot``. For a Qwen3-VL-MoE checkpoint served with images, the processor here is a subclass
+whose two decoders resize each image to the grid's pixel size (16-pixel patches; 832x480 by default), bicubic, before
+the HF image processor patches it. An image already at that size passes through unchanged. Other models' processors are untouched."""
 
 import logging
 
