@@ -35,10 +35,11 @@ _PSUM_BANKS, _BANK_COLS, _TILE, _ROW_BUFFERS = 8, 512, 128, 3
 
 
 def enabled(model: nn.Module | None = None, mini: bool = False) -> bool:
-    """``VIDU_REFINER_SP`` (default on for the Mini refiner, Editing and Avatar, both measured; off for Pro)."""
+    """``VIDU_REFINER_SP`` (default on for Editing and Avatar, Mini and Pro: the Pro variants run the Mini refiner too;
+    Avatar Pro's refiner 227.1 -> 201.9 ms a window)."""
     value = os.environ.get("VIDU_REFINER_SP")
     if value is None:
-        return mini and model is not None and getattr(model, "task", None) in ("editing", "avatar")
+        return model is not None and getattr(model, "task", None) in ("editing", "avatar")
     return value == "1"
 
 

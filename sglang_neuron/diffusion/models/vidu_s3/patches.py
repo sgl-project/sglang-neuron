@@ -640,7 +640,7 @@ _REFINER_GROUPS = {}
 
 
 def _refiner_groups(server_args, env="VIDU_REFINER_TP"):
-    """``VIDU_REFINER_TP=<n>`` (default 4 on 32+ ranks, 0 = the backbone's groups): the Mini refiner's own
+    """``VIDU_REFINER_TP=<n>`` (default 4 on 32+ ranks, 0 = the backbone's groups): the refiner's own
     (TP, Ulysses) groups, TP ``n`` over consecutive ranks (one
     device's cores at ``n`` = 4) and Ulysses over the world / ``n`` ranks a stride ``n`` apart (one core a device).
 
@@ -661,7 +661,10 @@ def _refiner_groups(server_args, env="VIDU_REFINER_TP"):
         measured = dist.get_world_size() == 32 and (server_args.tp_size or 1) == 8
         value = "4" if env == "VIDU_REFINER_TP" and measured else "0"
     degree = int(value)
-    if degree <= 0 or not server_args.model_variant.endswith("-mini"):
+    # The Pro variants run the Mini refiner too: on the Pro backbone's groups (TP 8 = one core on each of 8 devices) an
+    # Avatar refiner window's four SP gathers / reduce-scatters a block take 0.65 ms each (202 ms a window, 72 ms of it
+    # collectives), on these 0.06-0.11 ms (the Mini refiner: 168 ms, 26 ms).
+    if degree <= 0 or (env != "VIDU_REFINER_TP" and not server_args.model_variant.endswith("-mini")):
         return None
     if degree not in _REFINER_GROUPS:
         from sglang.multimodal_gen.runtime.distributed import get_world_group

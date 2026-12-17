@@ -15,6 +15,7 @@ three, so the fc1 weight [E, H, I] goes in as a [E, H, 1, I] view, with no copy 
 """
 
 import inspect
+import os
 
 import nki
 import nki.language as nl
@@ -38,8 +39,11 @@ from sglang_neuron.utils.hardware_config import get_logical_nc_config
 
 # tokens per block: the hybrid kernel takes multiples of 256
 BLOCK = 256
-# blocks of the static loop; the dynamic loop runs the rest
-STATIC_BLOCKS = 1
+# blocks of the static loop; the dynamic loop runs the rest. A static block is ~30 us cheaper on the device, but its
+# weight loads are static DMAs on the call's inputs, and the blocks share one graph over 29 blocks' weights, so the
+# runtime rebuilds those IO rings on every call: at 8 static blocks 0.94 -> 2.59 ms of host time a call
+# (build_static_io_rings), and the backbone waits on the host (block-to-block gaps 0.007 -> 1.97 ms).
+STATIC_BLOCKS = int(os.environ.get("VIDU_MOE_STATIC_BLOCKS", "1"))
 # slots per row of indexed_flatten: divides BLOCK, and a token count padded to BLOCK splits into a multiple of 16 rows
 _ROW = 16
 
@@ -115,7 +119,8 @@ def _experts(conditions, hidden, affinities, gate_up, down, token_position_to_id
                         shard_on_I=ShardOnIConfig(num_static_block=STATIC_BLOCKS)),
         conditions=conditions,
         activation_function=ActFnType.GELU,
-        skip_dma=SkipMode(),
+        # an empty slot (-1) skips its token's loads and stores, so the tokens and the output need no zero row
+        skip_dma=SkipMode(skip_token=True),
         compute_dtype=nl.bfloat16,
         is_tensor_update_accumulating=True,
         expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
@@ -142,16 +147,13 @@ def routed_experts(x: Tensor, affinities: Tensor, fc1: Tensor, fc2: Tensor) -> T
     padded = (tokens + BLOCK - 1) // BLOCK * BLOCK
     # every route in full blocks, plus a partial block for every expert but one
     blocks = (tokens * local + BLOCK - 1) // BLOCK + local - 1
-    affinities = F.pad(affinities, (0, 0, 0, padded - tokens))
-    selected = (affinities != 0).to(torch.float32)
+    selected = (F.pad(affinities, (0, 0, 0, padded - tokens)) != 0).to(torch.float32)
     token_position_to_id, block_to_expert = _mapping_by_kernels(
         selected, local, local, False, blocks, BLOCK, padded, padded, _ROW, None)
-    # an empty slot reads the zero row past the tokens
-    token_position_to_id = torch.where(token_position_to_id < 0, padded, token_position_to_id).to(torch.int32)
     used = _cumsum(torch.floor((selected.sum(0) + BLOCK - 1) / BLOCK).unsqueeze(1))[-1]
     conditions = (torch.arange(blocks + 1, device=x.device, dtype=torch.float32) < used).to(torch.int32)
-    hidden = F.pad(x, (0, 0, 0, padded + 1 - tokens))
-    weights = F.pad(affinities, (0, 0, 0, 1)).to(x.dtype).reshape(-1, 1)
-    out = wrap_nki(_experts)[get_logical_nc_config()](
-        conditions, hidden, weights, fc1.unsqueeze(2), fc2, token_position_to_id, block_to_expert.to(torch.int32).reshape(-1, 1))
-    return out[:tokens]
+    # unpadded tokens and output (empty slots stay -1 and are skipped): no [T, H] pad or slice copies, 0.25 ms a call
+    weights = affinities.to(x.dtype).reshape(-1, 1)
+    return wrap_nki(_experts)[get_logical_nc_config()](
+        conditions, x, weights, fc1.unsqueeze(2), fc2, token_position_to_id.to(torch.int32),
+        block_to_expert.to(torch.int32).reshape(-1, 1))
