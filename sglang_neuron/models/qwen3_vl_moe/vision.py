@@ -25,6 +25,8 @@ DEFAULT_GRID = (1, 30, 52)
 CACHE_ENTRIES = 8
 # QWEN3_VL_VISION_TIMING=1: wait for each tower call and log its time (a device sync before the prefill)
 TIMING_ENV = "QWEN3_VL_VISION_TIMING"
+# QWEN3_VL_VISION_PROFILE=1: cProfile the host side of tower calls 4 to 6 (no device sync added)
+PROFILE_ENV = "QWEN3_VL_VISION_PROFILE"
 
 
 def served_grid() -> tuple:
@@ -122,10 +124,27 @@ class VisionEncoder:
                              f"{(self.patches, self.patch_width)} patches")
         import time
 
+        self._calls = getattr(self, "_calls", 0) + 1
+        prof = None
+        if os.environ.get(PROFILE_ENV, "0") == "1" and 4 <= self._calls <= 6:
+            import cProfile
+
+            prof = cProfile.Profile()
+            prof.enable()
         t0 = time.perf_counter()
         pv = pixel_values.to("cpu", self.dtype).to(self.device)
+        t1 = time.perf_counter()
         with torch.no_grad():
             out = self.compiled(pv, *self._inputs())
+        if prof is not None:
+            import io
+            import pstats
+
+            prof.disable()
+            buf = io.StringIO()
+            pstats.Stats(prof, stream=buf).sort_stats("cumulative").print_stats(30)
+            logger.info("[neuron] Qwen3-VL vision call %d host: upload %.2f ms, graph call %.2f ms\n%s", self._calls,
+                        (t1 - t0) * 1e3, (time.perf_counter() - t1) * 1e3, buf.getvalue())
         if os.environ.get(TIMING_ENV, "0") == "1":
             # waits for the tower on the device: the time from the pixels on the host to the rows on the device
             out[-1, :1].cpu()
