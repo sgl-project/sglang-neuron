@@ -71,6 +71,8 @@ EP_PREFILL_ENV = "QWEN3_VL_MOE_EP_PREFILL"
 # logical cores of one trn3 device, so the tower's all-reduces stay on the device), each group computing the image
 # whole; unset: over the whole attention TP group
 VISION_TP_ENV = "QWEN3_VL_VISION_TP"
+# QWEN3_VL_SPLICE_MATMUL=0: the prefill takes its image rows by index_select (the gather) instead of a one-hot matmul
+SPLICE_MATMUL_ENV = "QWEN3_VL_SPLICE_MATMUL"
 
 
 def vision_group(full):
@@ -303,7 +305,14 @@ class Qwen3VLMoeTextGraph(Qwen3MoeGraph):
         real = torch.arange(positions.shape[0], device=positions.device) <= torch.argmax(positions)
         hidden = self.embed_tokens(input_ids, scatter_tokens=False, rank=rank)
         width = hidden.shape[-1]
-        image = vision_rows.index_select(0, vision_index.to(torch.int64)).to(hidden.dtype)  # [T, width * 4]
+        if os.environ.get(SPLICE_MATMUL_ENV, "1") == "1":
+            # a one-hot [T, rows + 1] matmul instead of a row gather (one indirect DMA per row, ~2.5 ms at 2048
+            # tokens); exact: one 1.0 per row, fp32 accumulation
+            onehot = (vision_index.to(torch.int32).unsqueeze(-1) == torch.arange(
+                vision_rows.shape[0], device=vision_index.device, dtype=torch.int32).unsqueeze(0)).to(vision_rows.dtype)
+            image = (onehot @ vision_rows).to(hidden.dtype)  # [T, width * 4]
+        else:
+            image = vision_rows.index_select(0, vision_index.to(torch.int64)).to(hidden.dtype)  # [T, width * 4]
         is_image = (vision_index < vision_rows.shape[0] - 1).unsqueeze(-1)
         hidden = torch.where(is_image, image[:, :width], hidden)
         cos, sin = self.rotary_emb.forward_mrope(mrope_positions)
