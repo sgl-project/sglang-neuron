@@ -256,7 +256,20 @@ def check_launch() -> None:
                            "installs its hooks only under it: launch with SGLANG_PLATFORM=neuron")
 
 
+# Architectures served text only whose SGLang tree does not list them for --language-model-only: the Neuron graphs
+# build their language model alone (models/qwen3_vl_moe), so the flag refuses media input as it does for Muse-Glimmer.
+_LANGUAGE_MODEL_ONLY = ("Qwen3VLMoeForConditionalGeneration",)
+
+
+def _allow_language_model_only() -> None:
+    from sglang.srt.server_args import ServerArgs
+
+    listed = tuple(ServerArgs.LANGUAGE_MODEL_ONLY_ARCHITECTURES)
+    ServerArgs.LANGUAGE_MODEL_ONLY_ARCHITECTURES = listed + tuple(a for a in _LANGUAGE_MODEL_ONLY if a not in listed)
+
+
 def _register_launch_hooks() -> None:
+    _allow_language_model_only()
     from sglang_neuron.managers.logprob_errors import convert_logprob_style
     from sglang_neuron.sglang_patches import (bootstrap_listen_backlog, crash_diagnostics_platform,
                                               decode_radix_prefill_chunks, detokenizer_sender, gpt_oss_backend_check,

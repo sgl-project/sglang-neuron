@@ -63,14 +63,29 @@ def paged_decode_inputs(block_table: Tensor, slots: Tensor, positions: Tensor, *
 @nki.jit
 def _attention_block_tkg(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table, K_cache,
                          V_cache, attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale,
-                         W_out):
+                         W_out, rms_gamma=None, rms_eps=None):
+    import sys
+
     qk_norm = q_norm is not None
+    from sglang_neuron.ops.attention import attn_hwdge
+
+    print(f"KMM attention trace: fused input norm={int(rms_gamma is not None)} hwdge={int(attn_hwdge.enabled())}",
+          file=sys.stderr, flush=True)
+    with attn_hwdge.maybe():
+        return _attention_block_tkg_call(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table,
+                                         K_cache, V_cache, attention_mask, kv_cache_update_idx, pos_ids,
+                                         max_context_len, softmax_scale, W_out, rms_gamma, rms_eps, qk_norm)
+
+
+def _attention_block_tkg_call(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table, K_cache,
+                              V_cache, attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale,
+                              W_out, rms_gamma, rms_eps, qk_norm):
     return attention_block_tkg(
         X=X,
         X_hidden_dim_actual=None,
-        rmsnorm_X_enabled=False,
-        rmsnorm_X_eps=None,
-        rmsnorm_X_gamma=None,
+        rmsnorm_X_enabled=rms_gamma is not None,
+        rmsnorm_X_eps=rms_eps,
+        rmsnorm_X_gamma=rms_gamma,
         W_qkv=W_qkv,
         bias_qkv=bias_qkv,
         quantization_type_qkv=QuantizationType.NONE,
@@ -110,7 +125,8 @@ def _attention_block_tkg(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin,
 
 def attention_decode_paged(x: Tensor, *, w_qkv: Tensor, bias_qkv: Tensor | None, q_norm: Tensor | None,
                            k_norm: Tensor | None, norm_eps: float, cos: Tensor, sin: Tensor, k_cache: Tensor,
-                           v_cache: Tensor, inputs: PagedDecodeInputs, softmax_scale: float, w_out: Tensor) -> Tensor:
+                           v_cache: Tensor, inputs: PagedDecodeInputs, softmax_scale: float, w_out: Tensor,
+                           rms_gamma: Tensor | None = None, rms_eps: float | None = None) -> Tensor:
     """One decode attention layer of x [B, 1, H] (already normed): returns [B, H], this rank's partial of the output
     projection. ``w_qkv`` [H, (q + 2 kv) * d] packs Q, K and V on its output dim, ``bias_qkv`` [1, (q + 2 kv) * d],
     ``q_norm``/``k_norm`` [1, d] the per-head RMSNorm gammas (None for a model without QK norm), cos/sin [d / 2, B, 1]
@@ -120,6 +136,12 @@ def attention_decode_paged(x: Tensor, *, w_qkv: Tensor, bias_qkv: Tensor | None,
                 active_blocks_table=inputs.table, K_cache=k_cache, V_cache=v_cache,
                 attention_mask=inputs.active_mask, kv_cache_update_idx=inputs.update_idx, pos_ids=inputs.pos_ids,
                 max_context_len=inputs.max_context, softmax_scale=softmax_scale, W_out=w_out)
+    if rms_gamma is not None:
+        # x is the raw residual stream: the kernel applies the layer's input RMSNorm ([1, H] gamma) first
+        if not can_run_kernel(x):
+            x = _rms(x, rms_gamma, rms_eps)
+        else:
+            args.update(rms_gamma=rms_gamma, rms_eps=rms_eps)
     if not can_run_kernel(x):
         return _torch_attention_decode_paged(x, **args)
     out, _, _ = wrap_nki(_attention_block_tkg)[get_logical_nc_config()](x, **args)

@@ -7,6 +7,8 @@ the request's prior and the chunk. A decode runs one fused attention_block_tkg k
 row's K/V itself. The attention and the MLP each all-reduce their output over the attention TP; the embedding and the
 LM head are sharded by vocabulary, and the device sampler reads each rank's shard of the logits."""
 
+import os
+
 import torch
 import torch.nn.functional as F
 from sglang.srt.distributed.parallel_state import get_attn_tp_group
@@ -24,6 +26,10 @@ from sglang_neuron.parallel import collectives as neuron_collectives
 from sglang_neuron.parallel import groups
 from sglang_neuron.utils.checkpoints import SafetensorsCheckpoint
 from sglang_neuron.utils.weight_loader import set_weight_loader
+
+
+# QWEN3_VL_MOE_ATTN_FUSED_NORM=1: decode attention applies the input RMSNorm inside its kernel (no torch norm first)
+ATTN_FUSED_NORM_ENV = "QWEN3_VL_MOE_ATTN_FUSED_NORM"
 
 
 class RMSNorm(nn.Module):
@@ -133,9 +139,12 @@ class Attention(nn.Module):
         out = out.transpose(0, 1).reshape(tokens, -1) @ self.o_weight
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
 
-    def decode(self, x, cos, sin, inputs):
+    def decode(self, x, cos, sin, inputs, norm=None):
+        """``norm``: the layer's input RMSNorm, applied by the kernel to the raw ``x`` (else ``x`` is already normed)."""
         out = attention_decode_paged(
             x.unsqueeze(1),
+            rms_gamma=None if norm is None else norm.weight.reshape(1, -1),
+            rms_eps=None if norm is None else norm.eps,
             w_qkv=self.qkv_weight,
             bias_qkv=None if self.qkv_bias is None else self.qkv_bias.unsqueeze(0),
             q_norm=None if self.q_norm is None else self.q_norm.weight.unsqueeze(0),
@@ -186,7 +195,11 @@ class DecoderLayer(nn.Module):
 
     def forward(self, x, attention):
         """``attention(normed)`` is this layer's attention on its phase's inputs."""
-        h = attention(self.input_layernorm(x))
+        if getattr(attention, "fused_norm", False):
+            # the decode attention kernel applies the input RMSNorm itself (QWEN3_VL_MOE_ATTN_FUSED_NORM)
+            h = attention(x, self.input_layernorm)
+        else:
+            h = attention(self.input_layernorm(x))
         if self.post_self_attn_layernorm is not None:
             h = self.post_self_attn_layernorm(h)
         x = x + h
@@ -242,8 +255,17 @@ class TransformerForCausalLM(nn.Module):
             inputs = paged_decode_inputs(first["block_table_tensor"], first["slot_mapping"], positions,
                                          kv_heads=attn.num_kv_heads, q_heads=attn.num_heads,
                                          page=first["block_size"])
+            fused_norm = os.environ.get(ATTN_FUSED_NORM_ENV, "0") == "1"
             for layer in self.layers:
-                hidden = layer(hidden, lambda x, a=layer.self_attn: a.decode(x, cos, sin, inputs))
+                if fused_norm:
+                    def attend(x, norm, a=layer.self_attn):
+                        return a.decode(x, cos, sin, inputs, norm=norm)
+
+                    attend.fused_norm = True
+                else:
+                    def attend(x, a=layer.self_attn):
+                        return a.decode(x, cos, sin, inputs)
+                hidden = layer(hidden, attend)
         else:
             for layer in self.layers:
                 md = attn_metadata[layer.self_attn.name]
