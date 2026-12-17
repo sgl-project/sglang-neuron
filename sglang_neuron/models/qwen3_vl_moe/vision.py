@@ -150,7 +150,13 @@ class VisionEncoder:
         if grid != self.grid:
             raise ValueError(f"an image of grid {grid} (t, h, w patches): this server's vision graph serves "
                              f"{self.grid} only ({GRID_ENV}); resize images to {self.grid[2] * 16}x{self.grid[1] * 16}")
+        # the serve profile window over vision tower runs (SGLANG_NEURON_PROFILE_SERVE_PHASE=vision; the runtime sets it)
+        capture = getattr(self, "serving_capture", None)
+        if capture is not None:
+            capture.before()
         out = self.run(item.feature)
+        if capture is not None:
+            capture.after(out)
         if key is not None:
             self._cache[key] = out
             while len(self._cache) > CACHE_ENTRIES:

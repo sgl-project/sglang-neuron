@@ -305,6 +305,8 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         from sglang_neuron.models.qwen3_vl_moe import vision
 
         n = int(md.num_tokens)
+        if not hasattr(self.sgl_model.vision, "serving_capture"):
+            self.sgl_model.vision.serving_capture = self._decode_serving_capture("vision")
         mm = (getattr(fb, "mm_inputs", None) or [None])[0]
         md.vl_rows, md.vl_index = vision.chunk_vision_inputs(self.sgl_model.vision, mm,
                                                              md.positions[:n].to("cpu", torch.long))
