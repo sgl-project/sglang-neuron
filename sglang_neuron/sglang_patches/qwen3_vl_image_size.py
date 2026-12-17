@@ -3,8 +3,8 @@
 
 The vision tower runs as one static graph per image grid (models/qwen3_vl_moe/vision.py, QWEN3_VL_VISION_GRID), so a
 server serves one image size. SGLang's Qwen-VL processor (multimodal/processors/qwen_vl.QwenVLImageProcessor) loads
-each image in its tokenizer-side IO pool through the class method ``_load_single_item``; for a Qwen3-VL-MoE checkpoint
-served with images, the processor here is a subclass whose loader resizes each decoded image to the grid's pixel size
+each image in its tokenizer-side IO pool through the class method ``_load_single_item``, or through ``decode_media_snapshot`` on its media-artifact path; for a Qwen3-VL-MoE checkpoint
+served with images, the processor here is a subclass whose two decoders resize each decoded image to the grid's pixel size
 (16-pixel patches; 832x480 by default), bicubic, before the HF image processor patches it. An image already at that
 size passes through unchanged. Other models' processors are untouched."""
 
@@ -30,15 +30,22 @@ def _resizing_subclass(base):
         return _SUBCLASSES[base]
     size = served_size()
 
+    def resized(image, modality):
+        from PIL import Image
+
+        if getattr(modality, "name", "") == "IMAGE" and isinstance(image, Image.Image) and image.size != size:
+            return image.resize(size, Image.Resampling.BICUBIC)
+        return image
+
     class FixedSizeImageProcessor(base):
+        # the two places SGLang decodes an image: the per-request loader, and the media-artifact path (the processor's
+        # preprocessed-image cache, which SGLang's own startup warm-up image takes)
         @classmethod
         def _load_single_item(cls, data, modality, *args, **kwargs):
-            out = super()._load_single_item(data, modality, *args, **kwargs)
-            from PIL import Image
+            return resized(super()._load_single_item(data, modality, *args, **kwargs), modality)
 
-            if getattr(modality, "name", "") == "IMAGE" and isinstance(out, Image.Image) and out.size != size:
-                out = out.resize(size, Image.Resampling.BICUBIC)
-            return out
+        def decode_media_snapshot(self, snapshot, modality):
+            return resized(super().decode_media_snapshot(snapshot, modality), modality)
 
     FixedSizeImageProcessor.__name__ = base.__name__
     FixedSizeImageProcessor.__qualname__ = base.__qualname__
