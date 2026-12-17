@@ -73,6 +73,9 @@ EP_PREFILL_ENV = "QWEN3_VL_MOE_EP_PREFILL"
 VISION_TP_ENV = "QWEN3_VL_VISION_TP"
 # QWEN3_VL_SPLICE_MATMUL=0: the prefill takes its image rows by index_select (the gather) instead of a one-hot matmul
 SPLICE_MATMUL_ENV = "QWEN3_VL_SPLICE_MATMUL"
+# QWEN3_VL_PREFILL_NORM_RES=1: the image prefill's norms and residual adds in nkilib's rmsnorm_residual_prefill (one
+# rounding of the norm instead of two; not bit-identical)
+NORM_RES_ENV = "QWEN3_VL_PREFILL_NORM_RES"
 
 
 def vision_group(full):
@@ -316,6 +319,9 @@ class Qwen3VLMoeTextGraph(Qwen3MoeGraph):
         is_image = (vision_index < vision_rows.shape[0] - 1).unsqueeze(-1)
         hidden = torch.where(is_image, image[:, :width], hidden)
         cos, sin = self.rotary_emb.forward_mrope(mrope_positions)
+        if os.environ.get(NORM_RES_ENV, "0") == "1":
+            hidden = self._prefill_layers_norm_res(hidden, image, width, cos, sin, attn_metadata, real)
+            return self.lm_head(self.norm(hidden.index_select(0, sampling_positions)))
         for i, layer in enumerate(self.layers):
             md = attn_metadata[layer.self_attn.name]
             h = layer.self_attn.prefill(layer.input_layernorm(hidden), cos, sin, md)
@@ -327,6 +333,32 @@ class Qwen3VLMoeTextGraph(Qwen3MoeGraph):
                 hidden = hidden + image[:, width * (i + 1):width * (i + 2)]
         hidden = self.norm(hidden.index_select(0, sampling_positions))
         return self.lm_head(hidden)
+
+
+    def _prefill_layers_norm_res(self, hidden, image, width, cos, sin, attn_metadata, real):
+        """The decoder layers with nkilib's rmsnorm_residual_prefill: each residual add happens as the next norm loads
+        its input, which returns the norm and the sum. The deepstack layers keep their separate adds (the image
+        feature is added after the layer's sum), and a plain norm follows them."""
+        from sglang_neuron.ops.rmsnorm_residual_prefill import rmsnorm_residual_prefill as norm_res
+
+        def nr(x, residual, ln):
+            return norm_res(x, gamma=ln.weight, residual=residual, eps=ln.eps, unpadded_hidden_size=width)
+
+        n = len(self.layers)
+        residual = hidden
+        xn, _ = nr(hidden, None, self.layers[0].input_layernorm)
+        for i, layer in enumerate(self.layers):
+            h = layer.self_attn.prefill(xn, cos, sin, attn_metadata[layer.self_attn.name])
+            xn, residual = nr(h, residual, layer.post_attention_layernorm)
+            h = layer.mlp(xn, real=real)
+            if i < DEEPSTACK_LAYERS:
+                residual = residual + h + image[:, width * (i + 1):width * (i + 2)]
+                xn, _ = nr(residual, None, self.layers[i + 1].input_layernorm)
+            elif i + 1 < n:
+                xn, residual = nr(h, residual, self.layers[i + 1].input_layernorm)
+            else:
+                residual = residual + h
+        return residual
 
 
 class Qwen3VLRuntime(NeuronModelRuntime):
