@@ -148,8 +148,8 @@ class VisionEncoder:
             thw = (getattr(item, "model_specific_data", None) or {}).get("image_grid_thw")
         grid = tuple(int(x) for x in torch.as_tensor(thw).reshape(-1).tolist())
         if grid != self.grid:
-            raise ValueError(f"an image of grid {grid} (t, h, w patches): this server's vision graph serves {self.grid} "
-                             f"only ({GRID_ENV}); resize images to {self.grid[2] * 16}x{self.grid[1] * 16}")
+            raise ValueError(f"an image of grid {grid} (t, h, w patches): this server's vision graph serves "
+                             f"{self.grid} only ({GRID_ENV}); resize images to {self.grid[2] * 16}x{self.grid[1] * 16}")
         out = self.run(item.feature)
         if key is not None:
             self._cache[key] = out

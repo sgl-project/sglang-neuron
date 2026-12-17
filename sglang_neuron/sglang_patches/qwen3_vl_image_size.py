@@ -6,7 +6,8 @@ server serves one image size. SGLang's Qwen-VL processor (multimodal/processors/
 each image in its tokenizer-side IO pool, through the class method ``_load_single_item`` or, on its media-artifact
 path, ``decode_media_snapshot``. For a Qwen3-VL-MoE checkpoint served with images, the processor here is a subclass
 whose two decoders resize each image to the grid's pixel size (16-pixel patches; 832x480 by default), bicubic, before
-the HF image processor patches it. An image already at that size passes through unchanged. Other models' processors are untouched."""
+the HF image processor patches it. An image already at that size passes through unchanged. Other models' processors
+are untouched."""
 
 import logging
 
