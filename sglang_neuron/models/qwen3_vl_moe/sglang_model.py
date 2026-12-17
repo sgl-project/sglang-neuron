@@ -8,7 +8,14 @@ Two things differ in the checkpoint:
 - its keys sit under ``model.language_model.`` (``lm_head.weight`` stays at the top);
 - each layer stores its experts fused: ``mlp.experts.gate_up_proj`` [E, H, 2I] (gate columns first) and
   ``mlp.experts.down_proj`` [E, I, H], against Qwen3-MoE's per-expert ``[I, H]`` / ``[H, I]`` linears.
-The RoPE is an interleaved M-RoPE; for text the three position ids are equal, so it is plain RoPE at rope_theta."""
+The RoPE is an interleaved M-RoPE; for text the three position ids are equal, so it is plain RoPE at rope_theta.
+
+Image input (a launch without --language-model-only): SGLang's Qwen3-VL processor turns each image into patches and
+its prompt's image tokens into hash pad values, and computes the 3-axis M-RoPE positions. Here a vision graph of its
+own (vision.py) turns the image into its token rows and three deepstack features; the prefill graph embeds the chunk's
+text tokens, takes the image rows at the image tokens, rotates by the M-RoPE positions, and adds deepstack feature i
+after decoder layer i (i < 3), as SGLang's Qwen3-VL-MoE does. A decode rotates each row by its position plus the
+request's M-RoPE delta (equal on the three axes, so plain RoPE at the shifted position) and keeps the KV positions."""
 
 import copy
 import os
@@ -16,9 +23,11 @@ import os
 import torch
 from torch import nn
 
+from sglang_neuron.model_executor.graph_runner import NeuronModelRuntime
 from sglang_neuron.models.qwen3_moe.moe import SparseMoE
 from sglang_neuron.models.qwen3_moe.sglang_model import Qwen3MoeForCausalLM, Qwen3MoeGraph, qwen3_moe_config
-from sglang_neuron.models.transformer.config import TransformerConfig
+from sglang_neuron.models.transformer.config import DTYPE, TransformerConfig
+from sglang_neuron.models.transformer.model import RotaryEmbedding, TransformerForCausalLM
 from sglang_neuron.parallel import groups
 from sglang_neuron.parallel.state import STATE
 from sglang_neuron.utils.weight_loader import SafetensorsWeightLoader, set_weight_loader
@@ -144,9 +153,53 @@ class FusedBlockMoE(FusedExpertsMoE):
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
 
 
+class MRotaryEmbedding(RotaryEmbedding):
+    """Interleaved M-RoPE: frequency j of the rotary half rotates by the height position when j % 3 == 1 and
+    j < 3 * section[1], by the width position when j % 3 == 2 and j < 3 * section[2], else by the time position
+    (SGLang's apply_interleaved_rope; Qwen3-VL's mrope_section is [24, 20, 20] over 64 frequencies)."""
+
+    def __init__(self, config: TransformerConfig, section):
+        super().__init__(config)
+        half = self.inv_freq.shape[0]
+        if self.pass_through or sum(section) != half:
+            raise ValueError(f"mrope_section {list(section)} does not cover the {half} rotary frequencies")
+        axis = torch.zeros(half, dtype=torch.long)
+        axis[1:section[1] * 3:3] = 1
+        axis[2:section[2] * 3:3] = 2
+        self.register_buffer("axis", axis, persistent=False)
+
+    def forward_mrope(self, positions3):
+        """positions3 [3, T] -> [T, head_dim / 2] cos and sin in DTYPE."""
+        angles = positions3.float().index_select(0, self.axis).t() * self.inv_freq[None, :]
+        return angles.cos().to(DTYPE), angles.sin().to(DTYPE)
+
+
+def mrope_section(hf_config):
+    """The checkpoint's interleaved M-RoPE section (text_config.rope_scaling or rope_parameters)."""
+    text = getattr(hf_config, "text_config", hf_config)
+    scaling = getattr(text, "rope_scaling", None) or getattr(text, "rope_parameters", None) or {}
+    section = scaling.get("mrope_section")
+    if not section:
+        raise ValueError("Qwen3-VL-MoE image input: the checkpoint's text config has no mrope_section")
+    if not scaling.get("mrope_interleaved", False):
+        raise ValueError("Qwen3-VL-MoE image input: the graphs rotate by the interleaved M-RoPE; this checkpoint's "
+                         "mrope_interleaved is not set")
+    return [int(x) for x in section]
+
+
+# deepstack feature i is added after decoder layer i (SGLang's Qwen3-VL-MoE deepstack_embed_to_decoder_layer)
+DEEPSTACK_LAYERS = 3
+
+
 class Qwen3VLMoeTextGraph(Qwen3MoeGraph):
-    def __init__(self, config, moe, phase):
+    # set by the host for an image-serving launch: the prefill takes the M-RoPE positions and the image rows
+    vision = False
+
+    def __init__(self, config, moe, phase, section=None):
         super().__init__(config, moe, phase)
+        if section is not None:
+            self.vision = True
+            self.rotary_emb = MRotaryEmbedding(config, section)
         if phase != "prefill" and os.environ.get(FUSED_ENV, "0") == "1":
             if os.environ.get(SELECTIVE_ENV, "0") != "1":
                 raise ValueError(f"{FUSED_ENV}=1 runs the selective kernel: set {SELECTIVE_ENV}=1 and --ep-size 1")
@@ -164,17 +217,137 @@ class Qwen3VLMoeTextGraph(Qwen3MoeGraph):
         return {dst: [_checkpoint_key(k) for k in src] if isinstance(src, list) else _checkpoint_key(src)
                 for dst, src in super().hf_weight_mappings().items()}
 
+    @torch.no_grad()
+    def forward(self, input_ids, positions, attn_metadata, sampling_positions, rank, rope_positions=None,
+                mrope_positions=None, vision_rows=None, vision_index=None):
+        if not self.vision:
+            return super().forward(input_ids, positions, attn_metadata, sampling_positions, rank)
+        if self.phase != "prefill":
+            return TransformerForCausalLM.forward(self, input_ids, positions, attn_metadata, sampling_positions, rank,
+                                                  rope_positions=rope_positions)
+        # Qwen3MoeGraph's prefill, with the image splice, the M-RoPE and the deepstack adds
+        real = torch.arange(positions.shape[0], device=positions.device) <= torch.argmax(positions)
+        hidden = self.embed_tokens(input_ids, scatter_tokens=False, rank=rank)
+        width = hidden.shape[-1]
+        image = vision_rows.index_select(0, vision_index.to(torch.int64)).to(hidden.dtype)  # [T, width * 4]
+        is_image = (vision_index < vision_rows.shape[0] - 1).unsqueeze(-1)
+        hidden = torch.where(is_image, image[:, :width], hidden)
+        cos, sin = self.rotary_emb.forward_mrope(mrope_positions)
+        for i, layer in enumerate(self.layers):
+            md = attn_metadata[layer.self_attn.name]
+            h = layer.self_attn.prefill(layer.input_layernorm(hidden), cos, sin, md)
+            hidden = hidden + h
+            h = layer.mlp(layer.post_attention_layernorm(hidden), real=real)
+            hidden = hidden + h
+            if i < DEEPSTACK_LAYERS:
+                # zero at text rows (their index reads the zero row)
+                hidden = hidden + image[:, width * (i + 1):width * (i + 2)]
+        hidden = self.norm(hidden.index_select(0, sampling_positions))
+        return self.lm_head(hidden)
+
+
+class Qwen3VLRuntime(NeuronModelRuntime):
+    """The platform runtime of an image-serving launch: a prefill first runs the request's image through the vision
+    graph (once per image; a later chunk of the prompt reuses its rows) and adds the chunk's M-RoPE positions and image
+    row index; a decode adds each row's RoPE position (SGLang's M-RoPE decode position)."""
+
+    def run_prefill(self, fb, md, bucket=None, pp_proxy=None):
+        from sglang_neuron.models.qwen3_vl_moe import vision
+
+        n = int(md.num_tokens)
+        mm = (getattr(fb, "mm_inputs", None) or [None])[0]
+        md.vl_rows, md.vl_index = vision.chunk_vision_inputs(self.sgl_model.vision, mm,
+                                                             md.positions[:n].to("cpu", torch.long))
+        mrope = getattr(fb, "mrope_positions", None)
+        md.vl_mrope = (mrope.to("cpu", torch.long)[:, :n] if mrope is not None
+                       else md.positions[:n].to("cpu", torch.long).unsqueeze(0).expand(3, -1))
+        return super().run_prefill(fb, md, bucket, pp_proxy=pp_proxy)
+
+    def run_decode(self, fb, md, bucket, context=None, pp_proxy=None):
+        mrope = getattr(fb, "mrope_positions", None)
+        n = int(md.batch_size)
+        md.vl_rope = mrope[0].to("cpu", torch.long)[:n] if mrope is not None else None
+        return super().run_decode(fb, md, bucket, context, pp_proxy=pp_proxy)
+
+    def build_model_inputs(self, md, token_ids, bucket, temperatures=None, token_plan=None, seeds=None, filters=None,
+                           *, context=None) -> dict:
+        from sglang_neuron.backend.device_io import upload_many
+        from sglang_neuron.model_executor.runtime_init import neuron_device
+
+        # an image token's id is SGLang's hash pad value, past the vocabulary: embed id 0 (the graph replaces its row)
+        vocab = self.sgl_model.model_graph.config.vocab_size
+        token_ids = torch.where((token_ids < 0) | (token_ids >= vocab), torch.zeros_like(token_ids), token_ids)
+        out = super().build_model_inputs(md, token_ids, bucket, temperatures, token_plan, seeds, filters,
+                                         context=context)
+        n = int(md.num_tokens) if md.is_prefill else int(md.batch_size)
+        positions = md.positions[:n].to("cpu", torch.long)
+        encoder = self.sgl_model.vision
+        if md.is_prefill:
+            T = bucket
+            mrope = getattr(md, "vl_mrope", None)
+            if mrope is None:  # warm-up or an idle rank: text positions
+                mrope = positions.unsqueeze(0).expand(3, -1)
+            mrope_t = torch.empty((3, T), dtype=torch.long)
+            mrope_t[:, :n] = mrope
+            mrope_t[:, n:] = mrope[:, n - 1:n] if n else 0
+            index = torch.full((T,), encoder.rows, dtype=torch.int32)
+            chunk_index = getattr(md, "vl_index", None)
+            if chunk_index is not None:
+                index[:n] = chunk_index
+            rows = getattr(md, "vl_rows", None)
+            mrope_d, index_d = upload_many([mrope_t, index], neuron_device())
+            out.update(mrope_positions=mrope_d, vision_rows=encoder.zeros() if rows is None else rows,
+                       vision_index=index_d)
+        else:
+            rope = torch.zeros(bucket, dtype=torch.long)
+            shifted = getattr(md, "vl_rope", None)
+            rope[:n] = positions if shifted is None else shifted
+            (out["rope_positions"],) = upload_many([rope], neuron_device())
+        return out
+
+    def warmup_all(self):
+        super().warmup_all()
+        if self.graphs == "prefill":
+            self.sgl_model.vision.compile(self.compiler_args)
+
 
 class Qwen3VLMoeForConditionalGeneration(Qwen3MoeForCausalLM):
     name = "Qwen3-VL-MoE"
 
     def __init__(self, config, quant_config=None, prefix: str = "", **kwargs):
-        if not getattr(config, "language_model_only", False):
-            raise ValueError(f"{ARCHITECTURE} on Neuron serves text only: launch with --language-model-only")
+        # --language-model-only: the text graphs alone; otherwise the vision graph and the image-taking prefill too
+        self.serves_images = not getattr(config, "language_model_only", False)
+        self._section = mrope_section(config) if self.serves_images else None
+        self._full_config = config
         super().__init__(decoder_config(config), quant_config, prefix, **kwargs)
+        self.vision = None
+        if self.serves_images:
+            from sglang_neuron.models.qwen3_vl_moe.vision import VisionEncoder
+
+            self.vision = VisionEncoder(config, groups.get_neuron_attn_tp_group().device_group)
+
+    @property
+    def runtime_class(self):
+        return Qwen3VLRuntime if self.serves_images else None
 
     def build_graph(self, phase: str, config) -> nn.Module:
-        return Qwen3VLMoeTextGraph(*qwen3_moe_config(config), phase)
+        return Qwen3VLMoeTextGraph(*qwen3_moe_config(config), phase, section=self._section)
+
+    def load_weights(self, weights):
+        super().load_weights(weights)
+        if self.vision is not None:
+            from sglang_neuron.model_executor.runtime_init import neuron_device
+
+            self.vision.load(self.hf_config._name_or_path, neuron_device())
+
+    def pad_input_ids(self, input_ids, mm_inputs):
+        """SGLang's Qwen3-VL padding: each image's tokens become its hash pad value (the radix tree keys images by
+        content), which the runtime embeds as id 0 and the prefill graph replaces with the image's rows."""
+        from sglang.srt.managers.mm_utils import pad_mm_tokens
+
+        if mm_inputs and mm_inputs.mm_items and not self.serves_images:
+            raise ValueError(f"{ARCHITECTURE} was launched with --language-model-only and takes no image input")
+        return pad_mm_tokens(input_ids, mm_inputs)
 
 
 EntryClass = [Qwen3VLMoeForConditionalGeneration]

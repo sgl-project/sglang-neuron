@@ -246,9 +246,11 @@ class TransformerForCausalLM(nn.Module):
         return MLP(config, self.fused_gate_up)
 
     @torch.no_grad()
-    def forward(self, input_ids, positions, attn_metadata, sampling_positions, rank):
+    def forward(self, input_ids, positions, attn_metadata, sampling_positions, rank, rope_positions=None):
+        """``rope_positions``: the positions the RoPE rotates by when they differ from the KV positions (a multimodal
+        decode's M-RoPE shift); None: ``positions``."""
         hidden = self.embed_tokens(input_ids, scatter_tokens=False, rank=rank)
-        cos, sin = self.rotary_emb(positions)
+        cos, sin = self.rotary_emb(positions if rope_positions is None else rope_positions)
         first = attn_metadata[self.layers[0].self_attn.name]
         if self.phase == "decode":
             attn = self.layers[0].self_attn

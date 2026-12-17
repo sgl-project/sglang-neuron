@@ -207,7 +207,8 @@ MODELS = {
     "Glm4ForCausalLM": ModelSpec(package="sglang_neuron.models.glm4", kv_cache_dtypes=("auto", "bf16", "bfloat16")),
     "Qwen3MoeForCausalLM": ModelSpec(package="sglang_neuron.models.qwen3_moe",
                                      kv_cache_dtypes=("auto", "bf16", "bfloat16")),
-    # text only (--language-model-only): Qwen3-MoE's graphs over the checkpoint's language model
+    # Qwen3-MoE's graphs over the checkpoint's language model; without --language-model-only also its vision tower
+    # (models/qwen3_vl_moe/vision.py) and the image-taking prefill
     "Qwen3VLMoeForConditionalGeneration": ModelSpec(package="sglang_neuron.models.qwen3_vl_moe",
                                                     kv_cache_dtypes=("auto", "bf16", "bfloat16")),
     # the paged giga prefill writes each forward's final GDN state into SGLang's tracking slot, so the chunk-keyed tree
