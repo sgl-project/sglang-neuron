@@ -87,11 +87,12 @@ def build(upscaler, resize):
     graph = upscaler.__dict__.get("_vidu_up_graph")
     if graph is None:
         from sglang_neuron.diffusion.compile_backend import compile_graph
-        from sglang_neuron.diffusion.models.vidu_s3.vae_shard import COMPILER_ARGS
+        from sglang_neuron.diffusion.models.vidu_s3.vae_shard import _opt_args
 
         lay_out(upscaler)
+        # VIDU_VAE_CC_OPT_UPSCALER (default VIDU_VAE_CC_OPT): the VAE graphs' flags at their own level.
         graph = upscaler.__dict__["_vidu_up_graph"] = compile_graph(lambda x: _forward(upscaler, x, resize),
-                                                                    COMPILER_ARGS)
+                                                                    _opt_args("UPSCALER"))
     return graph
 
 

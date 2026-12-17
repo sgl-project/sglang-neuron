@@ -65,6 +65,7 @@ class _SP:
 
     def __init__(self, tp):
         self.size, self.rank = tp.world_size, tp.rank_in_group
+        self.compiler = True  # the projections' kernels (set each forward, ``_compiler``)
         ranks, world = list(tp.ranks), dist.get_world_size()
         if ranks == list(range(ranks[0], ranks[0] + self.size)) and ranks[0] % self.size == 0:
             # the refiner's TP groups (patches._refiner_groups) and the backbone's: consecutive ranks
@@ -88,12 +89,22 @@ def _kernel(name):
     return wrap_nki(getattr(fgcc, name))[_LNC]
 
 
-def _compiler() -> bool:
-    """``VIDU_REFINER_SP_KERNEL`` (default ``compiler``): the projections as the compiler's matmuls and plain
-    all-gather / reduce-scatter collectives; ``fgcc`` for the FGCC kernels. Editing Mini, 32 ranks: the refiner
-    65 -> 58 ms a window (the AdaLN / norm elementwise on a quarter of the rows), 37.74 -> 35.30 s, the MP4 at the
-    same PSNR to H200 (36.19 dB); the FGCC kernels' matmuls are slower than the compiler's at these rows."""
-    return os.environ.get("VIDU_REFINER_SP_KERNEL", "compiler") == "compiler"
+_FGCC_MAX_ROWS = int(os.environ.get("VIDU_REFINER_FGCC_MAX_ROWS", "1536"))
+
+
+def _compiler(rows: int) -> bool:
+    """``VIDU_REFINER_SP_KERNEL``: ``compiler`` for the projections as the compiler's matmuls and plain all-gather /
+    reduce-scatter collectives, ``fgcc`` for the FGCC kernels. Unset, ``fgcc`` on up to 8 ranks with at most
+    ``VIDU_REFINER_FGCC_MAX_ROWS`` video rows a rank, else ``compiler``; one choice for all of a forward's
+    projections (Avatar with fgcc for its few audio rows and compiler for the video: 788 ms a window). A window:
+    - 8 ranks, Editing Mini 832x1248 (~1k rows a rank): compiler 203 -> fgcc 171 ms, the request 6.02 -> 5.58 s;
+    - 8 ranks, Avatar Mini 768x1376 (~2k rows a rank): compiler 580, fgcc 640 ms;
+    - 32 ranks, Editing Mini: the FGCC matmuls slower than the compiler's; the SP blocks themselves (compiler)
+      took the window 65 -> 58 ms and the request 37.74 -> 35.30 s."""
+    kernel = os.environ.get("VIDU_REFINER_SP_KERNEL")
+    if kernel is None:
+        return not (dist.get_world_size() <= 8 and rows <= _FGCC_MAX_ROWS)
+    return kernel == "compiler"
 
 
 def _gather_rows(sp: _SP, x: Tensor) -> Tensor:
@@ -106,14 +117,14 @@ def _gather_rows(sp: _SP, x: Tensor) -> Tensor:
 
 def _gather_matmul(sp: _SP, x: Tensor, weight: Tensor) -> Tensor:
     """[1, m, K] rows -> [TP * m, N]: the TP group's rows times this rank's ``weight`` [K, N]."""
-    if _compiler():
+    if sp.compiler:
         return _gather_rows(sp, x) @ weight
     return _kernel("allgather_matmul")(x.reshape(x.shape[-2], x.shape[-1]), weight, groups=sp.groups)
 
 
 def _matmul_scatter(sp: _SP, a: Tensor, weight: Tensor, m: int) -> Tensor:
     """[S, K] rank-partial rows (S <= TP * m) -> [1, m, N]: this rank's rows of the group's sum of ``a @ weight``."""
-    if _compiler():
+    if sp.compiler:
         partial = a @ weight
         if partial.shape[0] < sp.size * m:
             partial = torch.cat((partial, partial.new_zeros((sp.size * m - partial.shape[0], partial.shape[1]))))
@@ -154,7 +165,7 @@ class SPGatedMLP(nn.Module):
         sp = self._sp
         m = x.shape[-2]
         rows = x.reshape(m, x.shape[-1])
-        if _compiler():
+        if sp.compiler:
             gathered = _gather_rows(sp, rows)
             hidden = [torch.nn.functional.silu(gathered @ g) * (gathered @ u) for g, u in zip(self.gates, self.ups)]
             hidden = hidden[0] if len(hidden) == 1 else torch.cat(hidden, dim=-1)
@@ -241,6 +252,7 @@ def forward_with_positions(self, state: Tensor, audio_ref: Tensor | None, positi
     video = self.patch_embed(split_sequence(video, self.cp_group).transpose(0, 1))
     count = video.shape[1]
     video = _enter(sp, video)
+    sp.compiler = _compiler(video.shape[1])  # one choice a forward, by the video rows (Avatar's audio rows are few)
     if isinstance(selector, Tensor):
         selector = _enter(sp, selector[None])[0]
     audio = None

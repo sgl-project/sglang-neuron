@@ -19,6 +19,42 @@ import os
 
 _installed = False
 _DEBUG = os.environ.get("VIDU_STEP_DEBUG") == "1"
+#: VIDU_WHOLE_STEP_ALL=1: also run the chunks before the rolling window fills as whole-step graphs, one per cache
+#: length (a short request never fills it: the cookbook's 49-frame Avatar has 4 chunks against a window of 7 cached
+#: chunks). Off: at the cookbook's 832x1248 Editing (1014 tokens a chunk) these graphs ran slower than the per-block
+#: ones, 7.52 vs 6.89 s a request on 8 ranks, and every cache length is a compile.
+_ALL = os.environ.get("VIDU_WHOLE_STEP_ALL", "0") == "1"
+
+
+def _debug(message):
+    import torch.distributed as dist
+
+    if not dist.is_initialized() or dist.get_rank() == 0:
+        print(message, flush=True)
+
+
+def _fresh(fn):
+    """``fn`` with a code object of its own: each cache length's graph keeps its own Dynamo cache (one code object's
+    recompiles past ``cache_size_limit`` would fall back to eager)."""
+    import types
+
+    copy = types.FunctionType(fn.__code__.replace(), fn.__globals__, fn.__name__, fn.__defaults__, fn.__closure__)
+    copy.__kwdefaults__, copy.__qualname__ = fn.__kwdefaults__, fn.__qualname__
+    return copy
+
+
+def _graph_for(self, attr, cache, fn):
+    """The whole-step graph of ``fn`` (bound to ``self``) for this cache length, compiled on first use."""
+    from sglang_neuron.diffusion.compile_backend import compile_graph
+    from sglang_neuron.diffusion.models.vidu_s3.graphs import TRANSFORMER_COMPILER_ARGS
+
+    graphs = self.__dict__.setdefault(attr, {})
+    key = len(cache)
+    graph = graphs.get(key)
+    if graph is None:
+        graph = graphs[key] = compile_graph(functools.partial(_fresh(fn) if graphs else fn, self),
+                                            TRANSFORMER_COMPILER_ARGS)
+    return graph
 
 
 def install_backbone_without_ulysses() -> None:
@@ -59,16 +95,24 @@ def install() -> None:
         raise RuntimeError("whole_step.install must run after graphs.install")
 
     def steady(self, cache) -> bool:
-        return len(cache) == self.sink_chunks + self.window_chunks
+        return _ALL or len(cache) == self.sink_chunks + self.window_chunks
 
     def whole_step(self, video, source, step, pos, cache, *, cache_sink, write, source_cache, step_kv=None):
         if video.device.type == "cpu" or not steady(self, cache):
-            return editing_step(self, video, source, step, pos, cache, cache_sink=cache_sink, write=write,
-                                source_cache=source_cache, step_kv=step_kv)
-        graph = self.__dict__.get("_vidu_whole_step")
-        if graph is None:
-            graph = self.__dict__["_vidu_whole_step"] = compile_graph(
-                functools.partial(editing_step, self), TRANSFORMER_COMPILER_ARGS)
+            if not _DEBUG or video.device.type == "cpu":
+                return editing_step(self, video, source, step, pos, cache, cache_sink=cache_sink, write=write,
+                                    source_cache=source_cache, step_kv=step_kv)
+            import time
+            video.reshape(-1)[:1].cpu()
+            t0 = time.perf_counter()
+            out = editing_step(self, video, source, step, pos, cache, cache_sink=cache_sink, write=write,
+                               source_cache=source_cache, step_kv=step_kv)
+            t1 = time.perf_counter()
+            out[0].reshape(-1)[:1].cpu()
+            _debug(f"STEPDBG blocks len={len(cache)} step={step} launch {1e3 * (t1 - t0):.1f} "
+                   f"wait {1e3 * (time.perf_counter() - t1):.1f} ms")
+            return out
+        graph = _graph_for(self, "_vidu_whole_step", cache, editing_step)
         # Inside the step graph the blocks run their own code, not their per-block graphs.
         mini.DenseBlock.forward_editing = block_eager
         try:
@@ -76,18 +120,59 @@ def install() -> None:
                 return graph(video, source, step, pos, cache, cache_sink=cache_sink, write=write,
                              source_cache=source_cache, step_kv=step_kv)
             import time
+            video.reshape(-1)[:1].cpu()
             t0 = time.perf_counter()
             out = graph(video, source, step, pos, cache, cache_sink=cache_sink, write=write,
                         source_cache=source_cache, step_kv=step_kv)
             t1 = time.perf_counter()
             out[0].reshape(-1)[:1].cpu()
             t2 = time.perf_counter()
-            print(f"STEPDBG launch {1e3 * (t1 - t0):.1f} wait {1e3 * (t2 - t1):.1f} ms", flush=True)
+            _debug(f"STEPDBG whole len={len(cache)} step={step} launch {1e3 * (t1 - t0):.1f} "
+                   f"wait {1e3 * (t2 - t1):.1f} ms")
             return out
         finally:
             mini.DenseBlock.forward_editing = block_graph
 
     cls.editing_step = whole_step
+    if _DEBUG:
+        infer_editing = cls.infer_editing
+
+        @functools.wraps(infer_editing)
+        def timed_infer_editing(self, request, **kwargs):
+            import time
+
+            import torch
+
+            torch.ones(1, device="neuron").add_(1).item()
+            t0 = time.perf_counter()
+            out = infer_editing(self, request, **kwargs)
+            t1 = time.perf_counter()
+            out.reshape(-1)[:1].cpu()
+            _debug(f"STEPDBG chunk mode={request.mode} index={self.chunk_index - 1} host {1e3 * (t1 - t0):.1f} "
+                   f"total {1e3 * (time.perf_counter() - t0):.1f} ms")
+            return out
+
+        cls.infer_editing = timed_infer_editing
+        infer = cls.infer
+
+        @functools.wraps(infer)
+        def timed_infer(self, request, **kwargs):
+            if self.task == "editing":
+                return infer(self, request, **kwargs)
+            import time
+
+            import torch
+
+            torch.ones(1, device="neuron").add_(1).item()
+            t0 = time.perf_counter()
+            out = infer(self, request, **kwargs)
+            t1 = time.perf_counter()
+            out.reshape(-1)[:1].cpu()
+            _debug(f"STEPDBG avatar chunk mode={request.mode} index={self.chunk_index - 1} host {1e3 * (t1 - t0):.1f} "
+                   f"total {1e3 * (time.perf_counter() - t0):.1f} ms")
+            return out
+
+        cls.infer = timed_infer
     if os.environ.get("VIDU_WHOLE_STEP_AVATAR", "1") != "0":
         _install_avatar(cls, steady)
     _installed = True
@@ -110,12 +195,20 @@ def _install_avatar(cls, steady) -> None:
 
     def whole_avatar_step(self, video, step, conditions, cache, video_rope, history_rope, *, write, step_kv=None):
         if self.task == "editing" or video.device.type == "cpu" or not steady(self, cache):
-            return forward(self, video, step, conditions, cache, video_rope, history_rope, write=write,
-                           step_kv=step_kv)
-        graph = self.__dict__.get("_vidu_whole_avatar_step")
-        if graph is None:
-            graph = self.__dict__["_vidu_whole_avatar_step"] = compile_graph(
-                functools.partial(forward, self), TRANSFORMER_COMPILER_ARGS)
+            if not _DEBUG or self.task == "editing" or video.device.type == "cpu":
+                return forward(self, video, step, conditions, cache, video_rope, history_rope, write=write,
+                               step_kv=step_kv)
+            import time
+            video.reshape(-1)[:1].cpu()
+            t0 = time.perf_counter()
+            out = forward(self, video, step, conditions, cache, video_rope, history_rope, write=write,
+                          step_kv=step_kv)
+            t1 = time.perf_counter()
+            out[0].reshape(-1)[:1].cpu()
+            _debug(f"STEPDBG avatar blocks len={len(cache)} step={step} write={write} launch {1e3 * (t1 - t0):.1f} "
+                   f"wait {1e3 * (time.perf_counter() - t1):.1f} ms")
+            return out
+        graph = _graph_for(self, "_vidu_whole_avatar_step", cache, forward)
         mini.DenseBlock.forward_avatar = block_eager
         try:
             if not _DEBUG:
@@ -157,15 +250,9 @@ def avatar_prepare_all(self, cache, caption_tokens, audio_tokens, reference_toke
     from sglang.multimodal_gen.runtime.models.dits.vidu_s3 import mini
 
     if (os.environ.get("VIDU_AVATAR_PREPARE_GRAPH", "1") != "1" or audio_tokens.device.type == "cpu"
-            or len(cache) != self.sink_chunks + self.window_chunks):
+            or not (_ALL or len(cache) == self.sink_chunks + self.window_chunks)):
         return None
-    graph = self.__dict__.get("_vidu_prepare_graph")
-    if graph is None:
-        from sglang_neuron.diffusion.compile_backend import compile_graph
-        from sglang_neuron.diffusion.models.vidu_s3.graphs import TRANSFORMER_COMPILER_ARGS
-
-        graph = self.__dict__["_vidu_prepare_graph"] = compile_graph(
-            functools.partial(_prepare_all_eager, self), TRANSFORMER_COMPILER_ARGS)
+    graph = _graph_for(self, "_vidu_prepare_graph", cache, _prepare_all_eager)
     block_graph = mini.DenseBlock.prepare_conditions
     block_eager = getattr(block_graph, "__wrapped__", None)
     if block_eager is None:

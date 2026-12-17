@@ -174,6 +174,10 @@ def install() -> None:
     mini.DenseBlock.forward_avatar = _shared_block_graph(mini.DenseBlock.forward_avatar)
     # Avatar: each chunk's caption / audio / reference attention per block, once per chunk.
     mini.DenseBlock.prepare_conditions = _shared_block_graph(mini.DenseBlock.prepare_conditions)
+    # Editing: the request's reference + caption prefill through each block, once per request. Eager it was 1.2 s of
+    # the cookbook's 832x1248 Editing backbone (2.9 s, 8 ranks), the first chunk's two steps included.
+    if os.environ.get("VIDU_EDITING_PREFILL_GRAPH", "1") == "1":
+        mini.DenseBlock.prefill_editing = _shared_block_graph(mini.DenseBlock.prefill_editing)
     refiner.ViduS3DenseRefiner.forward_with_positions = graph_forward_with_positions
     if os.environ.get("VIDU_REFINER_WHERE", "1") == "1":
         refiner.refiner_affine = refiner_affine

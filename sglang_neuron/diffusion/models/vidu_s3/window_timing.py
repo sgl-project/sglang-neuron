@@ -41,6 +41,25 @@ def _timed(name, fn):
     return call
 
 
+def timed_call(name, fn):
+    """``fn`` waited for before and after each call, its time summed under ``name`` (any arguments)."""
+
+    @functools.wraps(fn)
+    def call(*args, **kwargs):
+        _sync()
+        t0 = time.perf_counter()
+        out = fn(*args, **kwargs)
+        t1 = time.perf_counter()
+        _sync()
+        s = _SUMS.setdefault(name, [0, 0.0, 0.0])
+        s[0] += 1
+        s[1] += t1 - t0
+        s[2] += time.perf_counter() - t0
+        return out
+
+    return call
+
+
 def install() -> None:
     if os.environ.get("VIDU_WINDOW_SYNC") != "1":
         return
@@ -53,13 +72,51 @@ def install() -> None:
     ViduS3DenseRefiner.infer = _timed("refiner", ViduS3DenseRefiner.infer)
     ViduS3VideoCodec.decode_chunk = _timed("decode", ViduS3VideoCodec.decode_chunk)
     ViduS3VideoCodec.encode = _timed("encode", ViduS3VideoCodec.encode)
+    # Each sharded VAE graph call (one latent frame of the decoder, or the encoder), by graph and first-chunk flag.
+    from sglang.multimodal_gen.runtime.models.vaes import wanvae
+    from sglang_neuron.diffusion.models.vidu_s3 import vae_shard
+
+    use = vae_shard._Sharded.use
+
+    def timed_use(self, ctx):
+        out = use(self, ctx)
+        graph = self.module.forward
+
+        def call(*args, **kwargs):
+            first = wanvae.first_chunk.get() if hasattr(wanvae.first_chunk, "get") else None
+            name = f"{type(self.module).__name__}:first={first}"
+            _sync()
+            t0 = time.perf_counter()
+            result = graph(*args, **kwargs)
+            t1 = time.perf_counter()
+            _sync()
+            s = _SUMS.setdefault(name, [0, 0.0, 0.0])
+            s[0] += 1
+            s[1] += t1 - t0
+            s[2] += time.perf_counter() - t0
+            return result
+
+        self.module.forward = call
+        return out
+
+    vae_shard._Sharded.use = timed_use
     stages = importlib.import_module(
         "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3")
     cls = stages.ViduS3RefineDecodeStage
     forward = cls.forward
 
+    late = []
+
     @functools.wraps(forward)
     def timed_forward(self, batch, server_args):
+        if not late:
+            # After graphs.install (which runs after the patches): the refiner's upscaler and transformer, timed apart.
+            from sglang.multimodal_gen.runtime.models.dits.vidu_s3 import refiner
+
+            late.append(True)
+            refiner.LatentUpscaler.forward = _timed("upscaler", refiner.LatentUpscaler.forward)
+            refiner.ViduS3DenseRefiner.forward_with_positions = _timed(
+                "refiner_dit", refiner.ViduS3DenseRefiner.forward_with_positions)
         _SUMS.clear()
         _sync()
         t0 = time.perf_counter()

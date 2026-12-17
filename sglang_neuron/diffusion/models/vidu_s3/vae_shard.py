@@ -253,6 +253,10 @@ class MatmulShardContext(SpatialShardContext):
         return torch.cat([prior, x, after], dim=dim)
 
 
+#: VIDU_VAE_MAX_WASTE (default 0.05): the most of a frame the shard grid may pad (0 = only grids that tile it exactly).
+_MAX_WASTE = float(os.environ.get("VIDU_VAE_MAX_WASTE", "0.05"))
+
+
 def pick_grid(height: int, width: int, world: int, *, max_waste: float = 0.05):
     """``(n_h, n_w, block_h, block_w)``: the ``n_h x n_w = world`` grid over ``height x width`` latents padded up to
     whole blocks (at most ``max_waste`` of the frame padded) with the least halo per block, then the least padding:
@@ -402,6 +406,39 @@ def _nki_fits(x, weight) -> bool:
     return ok
 
 
+#: VIDU_CONV_NKI_CHUNK (default 1): a stride-1 block convolution whose input block does not fit the kernel's SBUF
+#: budget runs as several kernel calls over (output frame, output row band) pieces instead of ``matmul_conv3d``.
+#: The cookbook's 8-rank Mini frames: the decoder's last up block and conv_out (96 channels at full resolution) fell
+#: back to the per-tap FP32 matmuls (1376x768 Avatar: 33 + 31 ms a latent frame); as NKI pieces the decode of a
+#: request 1.24 -> 0.70 s (Avatar, 49 frames) and 1.10 -> 0.72 s (Editing, 48 frames), at 39-40 dB PSNR to before
+#: (BF16 operands as the other block convolutions, where the fallback upcast them to FP32).
+_CONV_NKI_CHUNK = os.environ.get("VIDU_CONV_NKI_CHUNK", "1") == "1"
+
+
+def _nki_conv_chunked(x, weight, nki_weight, bias, norm_g):
+    """``nki_conv.conv3d`` of ``x`` [1, Ci, T, H, W] as pieces that each fit (``_nki_fits``), or None."""
+    from sglang_neuron.diffusion.models.vidu_s3 import nki_conv
+
+    co, ci, kt, kh, kw = weight.shape
+    _, _, t, h, w = x.shape
+    if not _CONV_NKI_CHUNK or x.shape[0] != 1 or x.dtype != torch.bfloat16 or w - kw + 1 > 512:
+        return None
+    tiles = -(-ci // 128)
+    budget = _NKI_SBUF_BUDGET // 2 // tiles - kt * kh * kw * min(co, 128)  # elements a partition for the block
+    t_out, h_out = t - kt + 1, h - kh + 1
+    rows = budget // (kt * w) - kh + 1  # output rows of one output frame that fit
+    if rows < 1:
+        return None
+    bands = -(-h_out // rows)
+    bounds = [h_out * i // bands for i in range(bands + 1)]
+    frames = []
+    for f in range(t_out):
+        pieces = [nki_conv.conv3d(x[:, :, f:f + kt, y0:y1 + kh - 1].contiguous(), nki_weight, bias, norm_g)
+                  for y0, y1 in zip(bounds[:-1], bounds[1:])]
+        frames.append(pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=3))
+    return frames[0] if len(frames) == 1 else torch.cat(frames, dim=2)
+
+
 def _nki_conv(layer, x, weight, bias, norm_g=None):
     from sglang_neuron.diffusion.models.vidu_s3 import nki_conv
 
@@ -438,10 +475,14 @@ def _matmul_conv_forward(self, x, weight, bias):
 def _conv_core(self, x, weight, nki_weight, bias):
     """A block convolution of ``x`` by ``weight`` (``nki_weight`` its NKI layout, or None)."""
     norm_g = self.__dict__.get("_vidu_norm_g")
-    if _CONV_NKI and nki_weight is not None and tuple(self.stride) == (1, 1, 1) and _nki_fits(x, weight):
+    if _CONV_NKI and nki_weight is not None and tuple(self.stride) == (1, 1, 1):
         from sglang_neuron.diffusion.models.vidu_s3 import nki_conv
 
-        return nki_conv.conv3d(x, nki_weight, bias, norm_g)
+        if _nki_fits(x, weight):
+            return nki_conv.conv3d(x, nki_weight, bias, norm_g)
+        out = _nki_conv_chunked(x, weight, nki_weight, bias, norm_g)
+        if out is not None:
+            return out
     if norm_g is not None:  # the input's norm + SiLU (VIDU_CONV_NORM), outside the kernel
         xf = x.float()
         c = x.shape[1]
@@ -779,7 +820,15 @@ _HALO_KINDS = {"line": LineShardContext, "matmul": MatmulShardContext, "static":
 def context_for(group, height: int, width: int, *, kind: str | None = None) -> SpatialShardContext | None:
     import torch.distributed as dist
 
-    grid = pick_grid(height, width, dist.get_world_size(group))
+    grid = pick_grid(height, width, dist.get_world_size(group), max_waste=_MAX_WASTE)
+    # VIDU_VAE_GRID="HxW=n_h,n_w,block_h,block_w[;...]": the grid of H x W latents, e.g. "86x48=2,4,43,12"
+    forced = os.environ.get("VIDU_VAE_GRID")
+    for item in (forced or "").split(";"):
+        size, _, value = item.partition("=")
+        if value and size == f"{height}x{width}":
+            grid = tuple(int(v) for v in value.split(","))
+    if os.environ.get("VIDU_VAE_DEBUG"):
+        print("VIDU_VAE grid", (height, width), grid, flush=True)
     if grid is None:
         return None
     n_h, n_w, bh, bw = grid
@@ -842,15 +891,60 @@ def sharded_encode(codec, ctx: SpatialShardContext, pixels: torch.Tensor) -> tor
 COMPILER_ARGS = ("--model-type=transformer", "--auto-cast=none", os.environ.get("VIDU_VAE_CC_OPT", "-O1"))
 
 
+def _opt_args(role: str) -> tuple:
+    """``COMPILER_ARGS`` at ``VIDU_VAE_CC_OPT_<ROLE>`` (``DECODE`` / ``ENCODE`` / ``UPSCALER``, the refiner's latent
+    upscaler), default ``VIDU_VAE_CC_OPT``."""
+    level = os.environ.get(f"VIDU_VAE_CC_OPT_{role}")
+    return COMPILER_ARGS if level is None else (*COMPILER_ARGS[:-1], level)
+
+
+def _decoder_in(self, x):
+    """``WanDecoder3d.forward``'s ``conv_in`` (upstream at fba287ba, without its own parallel decode)."""
+    from sglang.multimodal_gen.runtime.models.vaes.wanvae import _run_cached_causal_conv, feat_cache, feat_idx
+
+    _feat_cache, _feat_idx = feat_cache.get(), feat_idx.get()
+    if _feat_cache is None:
+        return self.conv_in(x)
+    x = _run_cached_causal_conv(self.conv_in, x, _feat_cache, _feat_idx)
+    feat_cache.set(_feat_cache)
+    feat_idx.set(_feat_idx + 1)
+    return x
+
+
+def _decoder_out(self, x):
+    """``WanDecoder3d.forward``'s head: ``norm_out``, the nonlinearity and ``conv_out``."""
+    from sglang.multimodal_gen.runtime.models.vaes.wanvae import _run_cached_causal_conv, feat_cache, feat_idx
+
+    x = self.nonlinearity(self.norm_out(x))
+    _feat_cache, _feat_idx = feat_cache.get(), feat_idx.get()
+    if _feat_cache is None:
+        return self.conv_out(x)
+    x = _run_cached_causal_conv(self.conv_out, x, _feat_cache, _feat_idx)
+    feat_cache.set(_feat_cache)
+    feat_idx.set(_feat_idx + 1)
+    return x
+
+
+def _decoder_groups(ctx) -> str | None:
+    """``VIDU_VAE_GROUPS`` (unset or ``0``: the decoder as one graph): the decoder's stage groups, see
+    ``_Sharded._split_forward``. Measured on the cookbook's 8-rank Mini frames, one graph is the faster: 1376x768
+    Avatar 50 ms a latent frame vs 57 ms as 7 -O2 graphs, 832x1248 Editing 50 vs 63 ms. (Before the oversize
+    convolutions ran as NKI pieces, ``_nki_conv_chunked``, the one -O1 Avatar graph failed with NCC_ITRF902 and the
+    7 -O2 graphs were the way round it.)"""
+    spec = os.environ.get("VIDU_VAE_GROUPS")
+    return None if spec in (None, "", "0") else spec
+
+
 class _Sharded:
-    """One codec module's sharded state: its context per latent size, and its compiled graph."""
+    """One codec module's sharded state: its context per latent size, and its compiled graph(s)."""
 
     def __init__(self, module: torch.nn.Module, install_fn, kind: str):
         from sglang_neuron.diffusion.compile_backend import compile_graph
 
         self.module, self.install_fn, self.kind = module, install_fn, kind
         self.unsharded_forward = module.forward
-        self.graph = compile_graph(module.forward, COMPILER_ARGS)
+        role = "ENCODE" if install_fn is install_on_encoder else "DECODE"
+        self.graph = compile_graph(module.forward, _opt_args(role))
         self.contexts: dict = {}
         self.installed = None
 
@@ -871,10 +965,66 @@ class _Sharded:
             if "_vidu_shard" in layer.__dict__:
                 layer._vidu_shard = ctx
 
+    def _split_forward(self, spec: str):
+        """``VIDU_VAE_GROUPS`` (decoder; e.g. ``IN+MID+UP0+UP1+UP2:-O2,UP3:-O2,OUT:-O1``): the decoder's forward as
+        consecutive graphs over its stages ``IN`` (conv_in), ``MID``, ``UP0``..``UP3``, ``OUT`` (norm, SiLU, conv_out),
+        each group at its own neuronx-cc level (default: the decoder's). For when the one graph fails to compile at a
+        level, or runs slower there: one -O2 graph of the 1376x768 Avatar decoder took 318 ms a frame, its stages as
+        7 -O2 graphs ~93 ms (with the then per-tap FP32 convolutions)."""
+        forwards = self.__dict__.setdefault("_vidu_split_forwards", {})
+        if spec in forwards:
+            return forwards[spec]
+        import types
+
+        from sglang_neuron.diffusion.compile_backend import compile_graph
+
+        module = self.module
+        stages = {"IN": lambda x: _decoder_in(module, x), "MID": lambda x: module.mid_block(x),
+                  "OUT": lambda x: _decoder_out(module, x)}
+        for i, block in enumerate(module.up_blocks):
+            stages[f"UP{i}"] = (lambda b: lambda x: b(x))(block)
+        graphs = []
+        for group in spec.split(","):
+            names, _, level = group.partition(":")
+            names = names.split("+")
+            unknown = [n for n in names if n not in stages]
+            if unknown:
+                raise ValueError(f"VIDU_VAE_GROUPS: unknown decoder stage(s) {unknown}; stages are {list(stages)}")
+
+            def run(x, _fns=tuple(stages[n] for n in names)):
+                for fn in _fns:
+                    x = fn(x)
+                return x
+
+            # A code object of its own per group: one shared code object's Dynamo cache would hold every group's
+            # graphs (and their first-chunk variants) and fall back to eager past cache_size_limit.
+            run = types.FunctionType(run.__code__.replace(), run.__globals__, run.__name__, run.__defaults__)
+
+            args = _opt_args("DECODE") if not level else (*COMPILER_ARGS[:-1], level)
+            graph = compile_graph(run, args)
+            if os.environ.get("VIDU_WINDOW_SYNC") == "1":
+                from sglang_neuron.diffusion.models.vidu_s3 import window_timing
+
+                graph = window_timing.timed_call(f"group:{'+'.join(names)}", graph)
+            graphs.append(graph)
+
+        def split_forward(x):
+            for graph in graphs:
+                x = graph(x)
+            return x
+
+        forwards[spec] = split_forward
+        return split_forward
+
     def use(self, ctx):
         if self.installed is None:
             self.install_fn(self.module, ctx)
             self.installed = True
+        spec = _decoder_groups(ctx) if self.install_fn is install_on_decoder else None
+        if spec:
+            self._point(ctx)
+            self.module.forward = self._split_forward(spec)
+            return self
         self._point(ctx)  # every override falls back to upstream outside this call (see __exit__)
         self.module.forward = self.graph
         return self
