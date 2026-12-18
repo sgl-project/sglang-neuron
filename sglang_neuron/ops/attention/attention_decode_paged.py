@@ -125,8 +125,8 @@ def _residual_in_sbuf(X, H):
     xsb = nl.ndarray((P, B, nc * h2), dtype=X.dtype, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=xsb.reshape((P, B, nc, h2)), data1=xa, data2=ha, op=nl.add)
     xs = nl.ndarray((B, Hd), dtype=X.dtype, buffer=nl.shared_hbm)
-    nisa.dma_copy(dst=xs.reshape((B, nc, P, h2)).select(dim=1, index=s).permute((1, 0, 2)), src=xsb[:, :, s * h2:(s + 1) * h2],
-                  dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
+    mine = xs.reshape((B, nc, P, h2)).select(dim=1, index=s).permute((1, 0, 2))
+    nisa.dma_copy(dst=mine, src=xsb[:, :, s * h2:(s + 1) * h2], dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
     return xsb, xs
 
 
