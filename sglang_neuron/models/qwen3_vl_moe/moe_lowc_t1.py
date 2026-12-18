@@ -70,6 +70,13 @@ LGP = os.environ.get("QWEN3_VL_LOWC_T1_LGP", "0") == "1"
 OUT16 = os.environ.get("QWEN3_VL_MOE_T1_OUT_BF16", "0") == "1"
 
 
+def resid_enabled() -> bool:
+    """QWEN3_VL_MOE_T1_RESID=1: the kernel takes the residual stream and the all-reduced attention output and adds them
+    itself (bf16 round of the fp32 sum, as the graph's add), returning that sum too for the layer's second residual add,
+    so the decode graph has no add (a DMA and a core barrier) between the attention all-reduce and this kernel."""
+    return os.environ.get("QWEN3_VL_MOE_T1_RESID", "0") == "1"
+
+
 def _wdma(dst, src, q):
     kw = dict(oob_mode=nisa.oob_mode.skip) if OOB else {}
     if q == "p":
@@ -80,9 +87,10 @@ def _wdma(dst, src, q):
 
 
 @nki.jit
-def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
+def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None):
     """x [1, H] bf16 (pre-norm), gamma [1, H], router_w [H, E] bf16, w_all [E, 128, H / 128 * 2I + H / 2] bf16
-    (pack_expert_weights). Returns the fp32 partial [1, H] (x's dtype with QWEN3_VL_MOE_T1_OUT_BF16=1 at LNC2)."""
+    (pack_expert_weights). Returns the fp32 partial [1, H] (x's dtype with QWEN3_VL_MOE_T1_OUT_BF16=1 at LNC2). With
+    ``h`` [1, H] (resid_enabled): the block's input is x + h, and the kernel returns (partial, x + h)."""
     T, H = x.shape
     E = router_w.shape[1]
     H1 = H // P
@@ -97,12 +105,27 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
 
     # loads: x and gamma as [16, 128] rows (h = h1 * 128 + p after the transpose), the router weights
     x16 = nl.ndarray((H1, P), dtype=x.dtype, buffer=nl.sbuf)
-    nisa.dma_copy(dst=x16, src=x.reshape((H1, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+    xo = None
+    if h is None:
+        nisa.dma_copy(dst=x16, src=x.reshape((H1, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+    else:
+        # the residual add: both operands at once on the two hardware queues, summed on Vector, the sum stored for
+        # the layer's second residual add (each core its 8 rows), off the critical path
+        xr16 = nl.ndarray((H1, P), dtype=x.dtype, buffer=nl.sbuf)
+        h16 = nl.ndarray((H1, P), dtype=h.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=xr16, src=x.reshape((H1, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+        nisa.dma_copy(dst=h16, src=h.reshape((H1, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
+        nisa.tensor_tensor(dst=x16, data1=xr16, data2=h16, op=nl.add)
+        xo = nl.ndarray((T, H), dtype=x.dtype, buffer=nl.shared_hbm)
     g16 = nl.ndarray((H1, P), dtype=gamma.dtype, buffer=nl.sbuf)
     nisa.dma_copy(dst=g16, src=gamma.reshape((H1, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
     rw = nl.ndarray((P, H1, E), dtype=router_w.dtype, buffer=nl.sbuf)  # rw[p, h1] = router_w[h1 * 128 + p]
     nisa.dma_copy(dst=rw, src=router_w.ap(pattern=[[E, P], [P * E, H1], [1, E]], offset=0),
                   dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+    if xo is not None:
+        hr = H1 // nc  # issued behind the gamma and router loads
+        nisa.dma_copy(dst=xo.reshape((H1, P))[s * hr : (s + 1) * hr, :], src=x16[s * hr : (s + 1) * hr, :],
+                      dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
 
     # constants (no inputs)
     ones = nl.ndarray((P, P), dtype=nl.float32, buffer=nl.sbuf)
@@ -312,7 +335,7 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
     if nc == 1:
         store(0)
         store(1)
-        return out
+        return out if xo is None else (out, xo)
     recv = nl.ndarray((R, NB * OCH), dtype=nl.float32, buffer=nl.sbuf)
     if Q4:
         # send the 33 rows of the other core's half, receive this core's half's rows from it; store mine + theirs
@@ -327,11 +350,11 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
                                    data2=recv[r : r + 1, c0 : c0 + wd], op=nl.add)
                 nisa.dma_copy(dst=out[:, hc : hc + wd], src=ysb[r : r + 1, 0:wd], dge_mode=nisa.dge_mode.hwdge,
                               engine=nisa.engine.sync)
-            return out
+            return out if xo is None else (out, xo)
         for r, c0, hc, wd in rows(s):
             nisa.dma_compute(dst=out[:, hc : hc + wd], srcs=[accs[r : r + 1, c0 : c0 + wd], recv[r : r + 1, c0 : c0 + wd]],
                              scales=[1.0, 1.0], reduce_op=nl.add)
-        return out
+        return out if xo is None else (out, xo)
     gp = XMODE.endswith("gp")
     if XR:
         # both rows of every block: the other core's half sits in the same row there
@@ -351,4 +374,4 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
             pipe += 1
     nisa.tensor_tensor(dst=accs, data1=accs, data2=recv, op=nl.add)
     store(s)
-    return out
+    return out if xo is None else (out, xo)

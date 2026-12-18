@@ -247,6 +247,24 @@ class FusedBlockMoE(FusedExpertsMoE):
 
     norm: _NormedInput = None
 
+    def fuses_residual(self, x) -> bool:
+        """Whether this (traced) bucket's kernel also does the layer's residual add (QWEN3_VL_MOE_T1_RESID=1)."""
+        from sglang_neuron.models.qwen3_vl_moe.moe_lowc_t1 import resid_enabled
+
+        return (resid_enabled() and self.lowc and x.shape[0] == 1 and os.environ.get(LOWC_T1_ENV, "0") == "1"
+                and int(os.environ.get(LOWC_MIN_ENV, "8")) <= 1 and self.top_k == 8 and self.norm_topk_prob)
+
+    def residual_forward(self, x, h):
+        """(all-reduced block output, x + h): the kernel adds the residual h itself (fuses_residual)."""
+        from sglang_neuron.backend.stack import wrap_nki
+        from sglang_neuron.models.qwen3_vl_moe.moe_lowc_t1 import moe_lowc_t1
+        from sglang_neuron.parallel import collectives as neuron_collectives
+        from sglang_neuron.utils.hardware_config import get_logical_nc_config
+
+        out, xs = wrap_nki(moe_lowc_t1)[get_logical_nc_config()](
+            x, self.norm.weight.reshape(1, -1), self.router_weight, self.lowc_weight, eps=self.norm.eps, h=h)
+        return neuron_collectives.all_reduce(self.attn_tp_group, out.to(x.dtype)), xs
+
     def forward(self, x, real=None):
         from sglang_neuron.models.qwen3_vl_moe import selective
         from sglang_neuron.parallel import collectives as neuron_collectives
