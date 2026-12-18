@@ -21,27 +21,89 @@ MM_PROFILE_ENV = "QWEN3_VL_MM_PROFILE"
 # QWEN3_VL_PIXELS_BF16=1: the tokenizer process casts pixel_values to bf16 (the tower's dtype), so the scheduler's
 # vision call uploads them without a host cast and the IPC carries half the bytes (the same cast, so exact)
 PIXELS_BF16_ENV = "QWEN3_VL_PIXELS_BF16"
-# QWEN3_VL_FAST_PNG=1: decode base64 PNG data URLs with pyspng (libspng) when it is installed, PIL otherwise; PNG is
-# lossless, so the RGB pixels are identical (exact)
+# QWEN3_VL_FAST_PNG=1: decode PNG images with imagecodecs (libpng on zlib-ng) or pyspng (libspng), whichever is
+# installed, PIL otherwise; PNG is lossless, so the RGB pixels are identical (exact). It covers both decoders: the
+# per-request loader (base64 data URLs) and the media-artifact path (the snapshot's raw bytes), which is the one a
+# request takes when SGLang's preprocessed-image cache is on (the default). The 832x480 gate image: PIL 11.5 ms,
+# pyspng 7.6, imagecodecs 5.9
 FAST_PNG_ENV = "QWEN3_VL_FAST_PNG"
+# QWEN3_VL_PIXELS_U8=1: an image's feature leaves the tokenizer as its uint8 pixels in the HF processor's patch order,
+# [patches, channels, 16, 16] (1.2 MB for 832x480, against 9.6 MB of fp32 patches); each scheduler rank rescales,
+# normalizes and repeats the frame for its own rows only (vision.py, bit-identical to the processor's fp32 values)
+PIXELS_U8_ENV = "QWEN3_VL_PIXELS_U8"
 _PNG_PREFIX = "data:image/png;base64,"
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _SUBCLASSES = {}
 
 
-def _fast_png(data: str):
-    """An RGB PIL image of a base64 PNG data URL decoded by pyspng, or None (pyspng missing, or not 8-bit RGB/RGBA)."""
+def _png_decoder():
+    """The fastest installed PNG decoder, ``bytes -> ndarray``, or None."""
     try:
-        import base64
+        import imagecodecs
 
-        import numpy as np
+        if imagecodecs.PNG.available:
+            return imagecodecs.png_decode
+    except (ImportError, AttributeError):
+        pass
+    try:
         import pyspng
-        from PIL import Image
+
+        return pyspng.load
     except ImportError:
         return None
-    arr = pyspng.load(base64.b64decode(data[len(_PNG_PREFIX):]))
+
+
+def _fast_png(data):
+    """An RGB PIL image of a PNG (a base64 data URL or the file's bytes), or None (no fast decoder installed, not a
+    PNG, or not 8-bit RGB/RGBA: PIL decodes those)."""
+    import base64
+
+    if isinstance(data, str):
+        if not data.startswith(_PNG_PREFIX):
+            return None
+        data = base64.b64decode(data[len(_PNG_PREFIX):])
+    if not isinstance(data, (bytes, bytearray, memoryview)) or bytes(data[:8]) != _PNG_SIGNATURE:
+        return None
+    decode = _png_decoder()
+    if decode is None:
+        return None
+    import numpy as np
+    from PIL import Image
+
+    arr = decode(bytes(data))
     if arr.dtype != np.uint8 or arr.ndim != 3 or arr.shape[2] not in (3, 4):
         return None
     return Image.fromarray(np.ascontiguousarray(arr[:, :, :3]), "RGB")
+
+
+def u8_patches(image, grid, patch: int = PATCH, merge: int = 2):
+    """An RGB image's pixels as ``[t * h * w, 3, patch, patch]`` uint8 in the HF Qwen2-VL processor's patch order (the
+    2x2 merge blocks row-major, each block's patches row-major), or None when the image does not match ``grid``
+    (t, h, w in patches; t must be 1: an image's one frame, which the processor repeats over the temporal patch)."""
+    import numpy as np
+    import torch
+
+    t, h, w = (int(x) for x in grid)
+    arr = np.asarray(image)
+    if t != 1 or arr.dtype != np.uint8 or arr.shape != (h * patch, w * patch, 3) or h % merge or w % merge:
+        return None
+    a = torch.from_numpy(np.array(arr, dtype=np.uint8, copy=True)).permute(2, 0, 1)
+    a = a.reshape(3, h // merge, merge, patch, w // merge, merge, patch).permute(1, 4, 2, 5, 0, 3, 6)
+    return a.reshape(h * w, 3, patch, patch).contiguous()
+
+
+def _u8_normalization_matches(hf) -> bool:
+    """Whether the HF image processor rescales by 1/255 and normalizes by the mean and std the vision tower's uint8
+    path applies (vision.U8_NORM)."""
+    from sglang_neuron.models.qwen3_vl_moe.vision import U8_NORM
+
+    if hf is None:
+        return False
+    mean, std = U8_NORM
+    return (bool(getattr(hf, "do_rescale", True)) and bool(getattr(hf, "do_normalize", True))
+            and abs(float(getattr(hf, "rescale_factor", 0.0)) - 1 / 255) < 1e-12
+            and [float(x) for x in getattr(hf, "image_mean", ())] == [mean] * 3
+            and [float(x) for x in getattr(hf, "image_std", ())] == [std] * 3)
 
 
 def served_size() -> tuple:
@@ -77,7 +139,29 @@ def _resizing_subclass(base):
             return resized(super()._load_single_item(data, modality, *args, **kwargs), modality)
 
         def decode_media_snapshot(self, snapshot, modality):
+            if os.environ.get(FAST_PNG_ENV, "0") == "1" and getattr(modality, "name", "") == "IMAGE":
+                image = _fast_png(getattr(snapshot, "data", None))
+                if image is not None:
+                    return resized(image, modality)
             return resized(super().decode_media_snapshot(snapshot, modality), modality)
+
+    if os.environ.get(PIXELS_U8_ENV, "0") == "1" and hasattr(base, "prepare_artifact_batch"):
+        import dataclasses
+
+        def prepare_artifact_batch(self, entries, *args, **kwargs):
+            artifacts = base.prepare_artifact_batch(self, entries, *args, **kwargs)
+            if not _u8_normalization_matches(getattr(getattr(self, "_processor", None), "image_processor", None)):
+                return artifacts
+            out = []
+            for artifact, entry in zip(artifacts, entries):
+                grid = (artifact.model_specific_data or {}).get("image_grid_thw")
+                u8 = None
+                if grid is not None and getattr(artifact, "feature", None) is not None:
+                    u8 = u8_patches(entry.media, grid.reshape(-1).tolist())
+                out.append(artifact if u8 is None else dataclasses.replace(artifact, feature=u8))
+            return out
+
+        FixedSizeImageProcessor.prepare_artifact_batch = prepare_artifact_batch
 
     if os.environ.get(MM_PROFILE_ENV, "0") == "1":
         original_process = base.process_mm_data_async

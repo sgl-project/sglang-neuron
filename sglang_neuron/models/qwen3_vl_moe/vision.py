@@ -32,6 +32,9 @@ PROFILE_ENV = "QWEN3_VL_VISION_PROFILE"
 # (one collective a layer instead of two all-reduces), the attention runs in torch (fp32 softmax), and the merged rows
 # are all-gathered once at the end. The host uploads only the rank's rows.
 SP_ENV = "QWEN3_VL_VISION_SP"
+# the image processor's normalization (Qwen3-VL's preprocessor_config: image_mean = image_std = 0.5 per channel), for
+# uint8 features (sglang_patches/qwen3_vl_image_size.py, QWEN3_VL_PIXELS_U8)
+U8_NORM = (0.5, 0.5)
 
 
 def served_grid() -> tuple:
@@ -194,10 +197,32 @@ class VisionEncoder:
         logger.info("Qwen3-VL vision tower compiled and warmed in %.1fs: output %s", time.time() - t0,
                     tuple(out.shape))
 
+    def _u8_rows(self, pixels: torch.Tensor) -> torch.Tensor:
+        """The tower's input rows of uint8 patches ``[patches, C, P, P]`` (QWEN3_VL_PIXELS_U8): this rank's rows only
+        under QWEN3_VL_VISION_SP, rescaled and normalized as the HF processor does, bit for bit in fp32 ((x - 255 *
+        mean) / (255 * std), x in 0..255; mean = std = 0.5 for Qwen3-VL), each frame repeated over the temporal patch,
+        then cast to the tower's dtype. Padded rows are zeros, as the fp32 path's."""
+        vc = self.vision_config
+        lo, n = (self.sp_rank * self.sp_rows, self.sp_rows) if self.sp else (0, self.patches)
+        part = pixels[lo:lo + n]
+        mean, std = U8_NORM
+        x = (part.to(torch.float32) - 255.0 * mean) / (255.0 * std)
+        x = x.unsqueeze(2).expand(-1, -1, vc.temporal_patch_size, -1, -1).reshape(part.shape[0], -1).to(self.dtype)
+        if x.shape[0] < n:
+            x = torch.cat([x, x.new_zeros(n - x.shape[0], x.shape[1])], dim=0)
+        return x
+
     def run(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        vc = self.vision_config
+        if pixel_values.dtype == torch.uint8 and tuple(pixel_values.shape) == (
+                self.patches, vc.in_channels, vc.patch_size, vc.patch_size):
+            return self._run(pixel_values, u8=True)
         if tuple(pixel_values.shape) != (self.patches, self.patch_width):
             raise ValueError(f"pixel_values {tuple(pixel_values.shape)}: the vision graph takes one image of "
                              f"{(self.patches, self.patch_width)} patches")
+        return self._run(pixel_values, u8=False)
+
+    def _run(self, pixel_values: torch.Tensor, u8: bool) -> torch.Tensor:
         import time
 
         self._calls = getattr(self, "_calls", 0) + 1
@@ -208,9 +233,12 @@ class VisionEncoder:
             prof = cProfile.Profile()
             prof.enable()
         t0 = time.perf_counter()
-        pv = pixel_values.to("cpu", self.dtype)
-        if self.sp:
-            pv = self._rows(pv, self.sp_rank * self.sp_rows, self.sp_rows, dim=0)
+        if u8:
+            pv = self._u8_rows(pixel_values)
+        else:
+            pv = pixel_values.to("cpu", self.dtype)
+            if self.sp:
+                pv = self._rows(pv, self.sp_rank * self.sp_rows, self.sp_rows, dim=0)
         pv = pv.to(self.device)
         t1 = time.perf_counter()
         with torch.no_grad():
