@@ -360,12 +360,16 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None):
         # send the 33 rows of the other core's half, receive this core's half's rows from it; store mine + theirs
         h0 = 2 * CW * (1 - s)
         h1_ = 2 * CW * s
-        nisa.sendrecv(src=accs[h0 : h0 + CW + 1], dst=recv[h1_ : h1_ + CW + 1], send_to_rank=1 - s,
-                      recv_from_rank=1 - s, pipe_id=0)
+        if AR:
+            # every row both ways: each core sums the whole [1, H] (the collective's source is one shared tensor)
+            nisa.sendrecv(src=accs, dst=recv, send_to_rank=1 - s, recv_from_rank=1 - s, pipe_id=0)
+        else:
+            nisa.sendrecv(src=accs[h0 : h0 + CW + 1], dst=recv[h1_ : h1_ + CW + 1], send_to_rank=1 - s,
+                          recv_from_rank=1 - s, pipe_id=0)
         if O16:
             ysb = nl.ndarray((R, OCH), dtype=out.dtype, buffer=nl.sbuf)
             if AR:
-                return _ar_tail(out, x16, ysb, accs, recv, rows(s), s, ar_mesh)
+                return _ar_tail(out, x16, ysb, accs, recv, rows(0) + rows(1), s, ar_mesh)
             if TAIL in ("1", "split"):
                 rs_ = rows(s)
                 qs = (nisa.engine.sync, nisa.engine.scalar)
@@ -414,17 +418,20 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None):
     return out if xo is None else (out, xo)
 
 
-def _ar_tail(out, x16, ysb, accs, recv, my_rows, s, ar_mesh):
-    """This core's H half: its two partials summed (bf16), all-reduced over the TP group (nki.collectives work on
-    named internal HBM tensors), plus the residual (x16's rows of this half), stored to out."""
+def _ar_tail(out, x16, ysb, accs, recv, all_rows, s, ar_mesh):
+    """The block output summed over the two cores (bf16, the whole [1, H] on each core: both write the same values),
+    all-reduced over the TP group from one shared HBM tensor (as nkilib's LNC2 kernels: a collective on private HBM
+    runs on the first core only, the second core's result stays unwritten), plus the residual (x16's rows of this
+    core's half), stored to out."""
     H1 = x16.shape[0]
-    NR = H1 // 2  # rows of [16, 128] in this half
-    src = nl.ndarray((1, NR * P), dtype=out.dtype, buffer=nl.private_hbm, name="t1ar_src")
+    NR = H1 // 2  # rows of [16, 128] in this core's half
+    H = H1 * P
+    src = nl.ndarray((1, H), dtype=out.dtype, buffer=nl.shared_hbm, name="t1ar_src")
     qs = (nisa.engine.sync, nisa.engine.scalar)
-    for i, (r, c0, hc, wd) in enumerate(my_rows):
+    for i, (r, c0, hc, wd) in enumerate(all_rows):
         nisa.tensor_tensor(dst=ysb[r : r + 1, 0:wd], data1=accs[r : r + 1, c0 : c0 + wd],
                            data2=recv[r : r + 1, c0 : c0 + wd], op=nl.add)
-        nisa.dma_copy(dst=src[:, i * wd : (i + 1) * wd], src=ysb[r : r + 1, 0:wd], dge_mode=nisa.dge_mode.hwdge,
+        nisa.dma_copy(dst=src[:, hc : hc + wd], src=ysb[r : r + 1, 0:wd], dge_mode=nisa.dge_mode.hwdge,
                       engine=qs[i % 2])
     cells = []
     for cell in ar_mesh:  # the tracer takes no list comprehension
@@ -432,14 +439,14 @@ def _ar_tail(out, x16, ysb, accs, recv, my_rows, s, ar_mesh):
         for r in cell:
             c.append(r)
         cells.append(c)
-    red = nl.ndarray((1, NR * P), dtype=out.dtype, buffer=nl.private_hbm, name="t1ar_dst")
+    red = nl.ndarray((1, H), dtype=out.dtype, buffer=nl.shared_hbm, name="t1ar_dst")
     ncc.all_reduce(srcs=[src], dsts=[red], op=nl.add, replica_group=ncc.ReplicaGroup(cells))
     # the add runs on all 16 partitions (an 8-partition access must start 32-aligned; core 1's rows start at 8): the
     # sum lands in this half's rows, the other rows (zeros + x) are never stored
     rsb = nl.ndarray((H1, P), dtype=out.dtype, buffer=nl.sbuf)
     nisa.memset(rsb, 0.0, engine=nisa.engine.gpsimd)
-    nisa.dma_copy(dst=rsb[s * NR : (s + 1) * NR, :], src=red.reshape((NR, P)), dge_mode=nisa.dge_mode.hwdge,
-                  engine=nisa.engine.sync)
+    nisa.dma_copy(dst=rsb[s * NR : (s + 1) * NR, :], src=red.reshape((H1, P))[s * NR : (s + 1) * NR, :],
+                  dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
     ysum = nl.ndarray((H1, P), dtype=out.dtype, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=ysum, data1=x16, data2=rsb, op=nl.add)
     nisa.dma_copy(dst=out.reshape((H1, P))[s * NR : (s + 1) * NR, :], src=ysum[s * NR : (s + 1) * NR, :],
