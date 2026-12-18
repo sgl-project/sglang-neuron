@@ -21,6 +21,7 @@ from sglang_neuron.mem_cache.kv_cache import KVSpec, LayerSpec
 from sglang_neuron.models.transformer import weights
 from sglang_neuron.models.transformer.config import DTYPE, TransformerConfig
 from sglang_neuron.ops.attention.attention_decode_paged import attention_decode_paged, paged_decode_inputs
+from sglang_neuron.ops.attention.attention_decode_paged import residual_enabled as attention_residual_enabled
 from sglang_neuron.ops.attention.qkv_paged import qkv_paged
 from sglang_neuron.parallel import collectives as neuron_collectives
 from sglang_neuron.parallel import groups
@@ -141,8 +142,9 @@ class Attention(nn.Module):
         pieces = int(os.environ.get("SGLANG_NEURON_PREFILL_AR_PIECES", "1"))
         return neuron_collectives.all_reduce_split(self.attn_tp_group, out, pieces)
 
-    def decode(self, x, cos, sin, inputs, norm=None):
-        """``norm``: the layer's input RMSNorm, applied by the kernel to the raw ``x`` (else ``x`` is already normed)."""
+    def decode(self, x, cos, sin, inputs, norm=None, resid=None):
+        """``norm``: the layer's input RMSNorm, applied by the kernel to the raw ``x`` (else ``x`` is already normed).
+        ``resid`` (with ``norm``): the layer's input is x + resid, and this returns (output, x + resid)."""
         out = attention_decode_paged(
             x.unsqueeze(1),
             rms_gamma=None if norm is None else norm.weight.reshape(1, -1),
@@ -160,7 +162,11 @@ class Attention(nn.Module):
             inputs=inputs,
             softmax_scale=self.scaling,
             w_out=self.o_weight,
+            **({} if resid is None else {"resid": resid}),
         )
+        if resid is not None:
+            out, xs = out
+            return neuron_collectives.all_reduce(self.attn_tp_group, out), xs
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
 
 
@@ -195,9 +201,14 @@ class DecoderLayer(nn.Module):
                                          if config.post_attention_norm else None)
         self.post_mlp_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps) if config.post_mlp_norm else None
 
-    def forward(self, x, attention):
-        """``attention(normed)`` is this layer's attention on its phase's inputs."""
-        if getattr(attention, "fused_norm", False):
+    def forward(self, x, attention, pending=None, defer=False):
+        """``attention(normed)`` is this layer's attention on its phase's inputs. ``pending``: the previous layer's
+        MLP output, still to be added to ``x`` (here by the attention kernel); ``defer``: return (x, h) and leave
+        that add to the next layer."""
+        if pending is not None:
+            # the decode attention kernel adds the residual and applies the input RMSNorm (QWEN3_VL_MOE_ATTN_RESID)
+            h, x = attention(x, self.input_layernorm, resid=pending)
+        elif getattr(attention, "fused_norm", False):
             # the decode attention kernel applies the input RMSNorm itself (QWEN3_VL_MOE_ATTN_FUSED_NORM)
             h = attention(x, self.input_layernorm)
         else:
@@ -208,12 +219,12 @@ class DecoderLayer(nn.Module):
         if fuses is not None and self.post_mlp_layernorm is None and fuses(x):
             # the MLP kernel adds the residual and normalizes itself (QWEN3_VL_MOE_T1_RESID)
             h, x = self.mlp.residual_forward(x, h)
-            return x + h
+            return (x, h) if defer else x + h
         x = x + h
         h = self.mlp(self.post_attention_layernorm(x))
         if self.post_mlp_layernorm is not None:
             h = self.post_mlp_layernorm(h)
-        return x + h
+        return (x, h) if defer else x + h
 
 
 class TransformerForCausalLM(nn.Module):
@@ -265,16 +276,22 @@ class TransformerForCausalLM(nn.Module):
                                          kv_heads=attn.num_kv_heads, q_heads=attn.num_heads,
                                          page=first["block_size"])
             fused_norm = os.environ.get(ATTN_FUSED_NORM_ENV, "0") == "1"
-            for layer in self.layers:
+            # QWEN3_VL_MOE_ATTN_RESID: each layer's last residual add is done by the next layer's attention kernel
+            defer = fused_norm and attention_residual_enabled()
+            pending = None
+            for i, layer in enumerate(self.layers):
                 if fused_norm:
-                    def attend(x, norm, a=layer.self_attn):
-                        return a.decode(x, cos, sin, inputs, norm=norm)
+                    def attend(x, norm, resid=None, a=layer.self_attn):
+                        return a.decode(x, cos, sin, inputs, norm=norm, resid=resid)
 
                     attend.fused_norm = True
                 else:
                     def attend(x, a=layer.self_attn):
                         return a.decode(x, cos, sin, inputs)
-                hidden = layer(hidden, attend)
+                if defer and i < len(self.layers) - 1:
+                    hidden, pending = layer(hidden, attend, pending=pending, defer=True)
+                else:
+                    hidden = layer(hidden, attend, pending=pending)
         else:
             for layer in self.layers:
                 md = attn_metadata[layer.self_attn.name]
