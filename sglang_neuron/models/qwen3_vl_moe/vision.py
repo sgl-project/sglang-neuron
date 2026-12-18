@@ -27,6 +27,11 @@ CACHE_ENTRIES = 8
 TIMING_ENV = "QWEN3_VL_VISION_TIMING"
 # QWEN3_VL_VISION_PROFILE=1: cProfile the host side of tower calls 4 to 6 (no device sync added)
 PROFILE_ENV = "QWEN3_VL_VISION_PROFILE"
+# QWEN3_VL_VISION_SP=1: the tower sequence-parallel over the group instead of tensor-parallel: every rank holds the
+# full weights and runs its own block of patch rows (a multiple of the 2x2 merge); each layer all-gathers K and V
+# (one collective a layer instead of two all-reduces), the attention runs in torch (fp32 softmax), and the merged rows
+# are all-gathered once at the end. The host uploads only the rank's rows.
+SP_ENV = "QWEN3_VL_VISION_SP"
 
 
 def served_grid() -> tuple:
@@ -58,6 +63,24 @@ class VisionEncoder:
         self.patch_width = vc.in_channels * vc.temporal_patch_size * vc.patch_size ** 2
         self.dtype = dtype
         self.tp_group = tp_group
+        self.sp = os.environ.get(SP_ENV, "0") == "1"
+        self.sp_rank, self.sp_size, self.sp_rows = 0, 1, self.patches
+        if self.sp:
+            import torch.distributed as dist
+
+            ranks = dist.get_process_group_ranks(tp_group)
+            self.sp_size, self.sp_rank = len(ranks), dist.get_rank(tp_group)
+            step = merge ** 2
+            # the rank's rows: the patches split into equal blocks of whole 2x2 merges, the last block padded
+            self.sp_rows = -(-self.patches // (self.sp_size * step)) * step
+            # every rank creates every one-rank group, in the same order; the tower's layers take this rank's own
+            mine = None
+            for r in ranks:
+                pg = dist.new_group(ranks=[r])
+                if r == dist.get_rank():
+                    mine = pg
+            tp_group = mine
+        self.module_group = tp_group
         self.module = NeuronQwen3VLVisionModel(vc, dtype=dtype, tp_group=tp_group)
         self.compiled = None
         self.device = None
@@ -68,7 +91,7 @@ class VisionEncoder:
     def load(self, checkpoint_path: str, device) -> int:
         from sglang_neuron.diffusion.models.minimax_h3.encoders import load_checkpoint
 
-        n = load_checkpoint(self.module, checkpoint_path, prefix="model.visual.", tp_group=self.tp_group)
+        n = load_checkpoint(self.module, checkpoint_path, prefix="model.visual.", tp_group=self.module_group)
         self.module.to(device)
         self.device = device
         logger.info("Qwen3-VL vision tower: %d tensors loaded onto %s, grid %s (%d patches, %d image tokens)", n,
@@ -89,10 +112,63 @@ class VisionEncoder:
             cos, sin = compute_rotary_pos_emb(grid, vc.hidden_size // vc.num_heads, merge)
             # the taps' weights in the table's dtype, as HF's fast_pos_embed_interpolate; the rotary in fp32, which
             # apply_rotary_pos_emb_vision computes in
-            self._host_inputs = [x.to(self.device) for x in (idx, wts.to(self.dtype), cos.float(), sin.float())]
+            inputs = [idx, wts.to(self.dtype), cos.float(), sin.float()]
+            if self.sp:
+                # this rank's rows; the padded rows read table row 0 at weight 0 and an identity rotary
+                lo, n = self.sp_rank * self.sp_rows, self.sp_rows
+                idx, wts = self._rows(idx, lo, n, dim=1), self._rows(inputs[1], lo, n, dim=1)
+                cos = self._rows(inputs[2], lo, n, dim=0, fill=1.0)
+                sin = self._rows(inputs[3], lo, n, dim=0)
+                inputs = [idx, wts, cos, sin]
+            self._host_inputs = [x.to(self.device) for x in inputs]
         return self._host_inputs
 
+    @staticmethod
+    def _rows(x, lo, n, dim, fill=0.0):
+        """Rows ``lo:lo + n`` of ``x`` along ``dim``, padded with ``fill`` past its end."""
+        part = x.narrow(dim, lo, max(0, min(n, x.shape[dim] - lo)))
+        if part.shape[dim] == n:
+            return part.contiguous()
+        shape = list(x.shape)
+        shape[dim] = n - part.shape[dim]
+        return torch.cat([part, torch.full(shape, fill, dtype=x.dtype)], dim=dim)
+
+    def _sp_attention(self, attn, x, cos, sin):
+        import torch.distributed._functional_collectives as funcol
+        from transformers.models.qwen3_vl.modeling_qwen3_vl import apply_rotary_pos_emb_vision
+
+        rows, heads, dim = x.shape[0], attn.num_heads, attn.head_dim
+        qkv = torch.matmul(x, attn.qkv.weight) + attn.qkv.bias
+        q, k, v = qkv.view(rows, 3, heads, dim).unbind(1)
+        q, k = apply_rotary_pos_emb_vision(q, k, cos, sin)
+        kv = torch.cat([k.to(x.dtype), v], dim=-1).reshape(rows, heads * 2 * dim).contiguous()
+        kv = funcol.all_gather_tensor(kv, 0, self.tp_group)[:self.patches].view(self.patches, heads, 2 * dim)
+        k, v = kv[..., :dim], kv[..., dim:]
+        scores = torch.einsum("shd,nhd->hsn", q.to(x.dtype), k).float() * attn.scale
+        probs = torch.softmax(scores, dim=-1).to(x.dtype)
+        out = torch.einsum("hsn,nhd->shd", probs, v).reshape(rows, heads * dim)
+        return torch.matmul(out, attn.proj.weight) + attn.proj.bias
+
+    def _sp_forward(self, pixel_values, pos_indices, pos_weights, cos, sin):
+        import torch.distributed._functional_collectives as funcol
+
+        m = self.module
+        hidden = m.patch_embed(pixel_values)
+        pos = (m.pos_embed(pos_indices.long()) * pos_weights[..., None]).sum(0)
+        hidden = hidden + pos.to(hidden.dtype)
+        features = []
+        for layer_idx, block in enumerate(m.blocks):
+            hidden = hidden + self._sp_attention(block.attn, block.norm1(hidden), cos, sin)
+            hidden = hidden + block.mlp(block.norm2(hidden))
+            if layer_idx in m.deepstack_visual_indexes:
+                features.append(m.deepstack_merger_list[m.deepstack_visual_indexes.index(layer_idx)](hidden))
+        local = torch.cat([m.merger(hidden)] + features, dim=-1).contiguous()
+        return funcol.all_gather_tensor(local, 0, self.tp_group)[:self.rows]
+
     def _forward(self, pixel_values, pos_indices, pos_weights, cos, sin):
+        if self.sp:
+            out = self._sp_forward(pixel_values, pos_indices, pos_weights, cos, sin)
+            return torch.cat([out, out.new_zeros(1, out.shape[-1])], dim=0)
         out = self.module(pixel_values, pos_indices, pos_weights, cos, sin)[0]
         # the row a text token's index reads: zeros, so the splice keeps its text embedding and adds no deepstack
         return torch.cat([out, out.new_zeros(1, out.shape[-1])], dim=0)
@@ -132,7 +208,10 @@ class VisionEncoder:
             prof = cProfile.Profile()
             prof.enable()
         t0 = time.perf_counter()
-        pv = pixel_values.to("cpu", self.dtype).to(self.device)
+        pv = pixel_values.to("cpu", self.dtype)
+        if self.sp:
+            pv = self._rows(pv, self.sp_rank * self.sp_rows, self.sp_rows, dim=0)
+        pv = pv.to(self.device)
         t1 = time.perf_counter()
         with torch.no_grad():
             out = self.compiled(pv, *self._inputs())
