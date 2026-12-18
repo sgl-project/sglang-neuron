@@ -40,6 +40,8 @@ import nki.language as nl
 SILU_EXP = os.environ.get("QWEN3_VL_MOE_LOWC_SILU_EXP", "0") == "1"
 # QWEN3_VL_MOE_LOWC_RSQRT_POOL=1: the norm's rsqrt as a GpSimd tensor_scalar, off the Scalar activation tables
 RSQRT_POOL = os.environ.get("QWEN3_VL_MOE_LOWC_RSQRT_POOL", "0") == "1"
+# QWEN3_VL_MOE_LOWC_OUT_BF16=1: the kernel returns x's dtype (rounded on Vector), not fp32
+OUT_BF16 = os.environ.get("QWEN3_VL_MOE_LOWC_OUT_BF16", "0") == "1"
 
 from nkilib.core.utils.kernel_assert import kernel_assert
 from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
@@ -412,7 +414,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6):
         if kind == "o" and t + NOB < len(ovf):
             issue(obufs[t % NOB], *ovf[t + NOB], qmap=_OQ)
 
-    out = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)
+    out = nl.ndarray((T, H), dtype=x.dtype if OUT_BF16 else nl.float32, buffer=nl.shared_hbm)
     # the two slot parities: rows 64 .. 128 moved onto 0 .. 64 and added -> [32b + aT + t, j] = token t, column
     # 1024a + 512b + j
     hi = nl.ndarray((HP, OCH), dtype=nl.float32, buffer=nl.sbuf)
@@ -421,9 +423,16 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6):
     nisa.tensor_tensor(dst=accs, data1=acc[0:HP], data2=hi, op=nl.add)
 
     def store(a):
+        src = accs
+        if OUT_BF16:
+            # the output in x's dtype here (the graph's separate fp32 -> bf16 convert and its gap gone)
+            src = nl.ndarray((HP, OCH), dtype=x.dtype, buffer=nl.sbuf)
+            for b in range(2):
+                r = CW * b + a * T
+                nisa.tensor_copy(dst=src[r : r + T], src=accs[r : r + T], engine=nisa.engine.vector)
         for b in range(2):
             r = CW * b + a * T
-            nisa.dma_copy(dst=out[:, (2 * a + b) * OCH : (2 * a + b + 1) * OCH], src=accs[r : r + T],
+            nisa.dma_copy(dst=out[:, (2 * a + b) * OCH : (2 * a + b + 1) * OCH], src=src[r : r + T],
                           dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
 
     if nc == 1:
