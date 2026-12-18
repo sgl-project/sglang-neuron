@@ -33,6 +33,8 @@ class PagedDecodeInputs:
     pos_ids: Tensor
     active_mask: Tensor
     max_context: Tensor
+    # QWEN3_VL_MOE_ATTN_BLKPRE=1: attention_tkg's per-core block index tables (attn_hwdge.block_table_prep)
+    blk_pre: Tensor | None = None
 
 
 def paged_decode_inputs(block_table: Tensor, slots: Tensor, positions: Tensor, *, kv_heads: int, q_heads: int,
@@ -57,13 +59,20 @@ def paged_decode_inputs(block_table: Tensor, slots: Tensor, positions: Tensor, *
         pos_ids=positions.to(torch.float32).view(rows, 1),
         active_mask=torch.ones((1, rows, q_heads, 1), dtype=torch.uint8, device=block_table.device),
         max_context=(positions.max() + 1).to(torch.int32).reshape(1),
+        blk_pre=_blk_pre(table, kv_heads),
     )
+
+
+def _blk_pre(table: Tensor, kv_heads: int) -> Tensor | None:
+    from sglang_neuron.ops.attention import attn_hwdge
+
+    return attn_hwdge.block_table_prep(table) if attn_hwdge.blk_pre_enabled() and kv_heads == 1 else None
 
 
 @nki.jit
 def _attention_block_tkg(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table, K_cache,
                          V_cache, attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale,
-                         W_out, rms_gamma=None, rms_eps=None):
+                         W_out, rms_gamma=None, rms_eps=None, blk_pre=None):
     import sys
 
     qk_norm = q_norm is not None
@@ -71,7 +80,13 @@ def _attention_block_tkg(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin,
 
     print(f"KMM attention trace: fused input norm={int(rms_gamma is not None)} hwdge={int(attn_hwdge.enabled())}",
           file=sys.stderr, flush=True)
-    with attn_hwdge.maybe():
+    import contextlib
+
+    qk_row = (attn_hwdge.qk_row(q_norm, k_norm, cos, sin, n_q_heads=W_out.shape[0] // q_norm.shape[-1],
+                                 eps_val=float(norm_eps)) if qk_norm and attn_hwdge.qk_row_enabled()
+              else contextlib.nullcontext())
+    blk = attn_hwdge.blk_prep(blk_pre) if blk_pre is not None else contextlib.nullcontext()
+    with attn_hwdge.maybe(), qk_row, blk:
         return _attention_block_tkg_call(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table,
                                          K_cache, V_cache, attention_mask, kv_cache_update_idx, pos_ids,
                                          max_context_len, softmax_scale, W_out, rms_gamma, rms_eps, qk_norm)
@@ -136,6 +151,8 @@ def attention_decode_paged(x: Tensor, *, w_qkv: Tensor, bias_qkv: Tensor | None,
                 active_blocks_table=inputs.table, K_cache=k_cache, V_cache=v_cache,
                 attention_mask=inputs.active_mask, kv_cache_update_idx=inputs.update_idx, pos_ids=inputs.pos_ids,
                 max_context_len=inputs.max_context, softmax_scale=softmax_scale, W_out=w_out)
+    if inputs.blk_pre is not None and can_run_kernel(x):
+        args.update(blk_pre=inputs.blk_pre)
     if rms_gamma is not None:
         # x is the raw residual stream: the kernel applies the layer's input RMSNorm ([1, H] gamma) first
         if not can_run_kernel(x):
