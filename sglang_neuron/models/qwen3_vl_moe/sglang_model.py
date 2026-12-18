@@ -81,6 +81,11 @@ SPLICE_MATMUL_ENV = "QWEN3_VL_SPLICE_MATMUL"
 # QWEN3_VL_PREFILL_NORM_RES=1: the image prefill's norms and residual adds in nkilib's rmsnorm_residual_prefill (one
 # rounding of the norm instead of two; not bit-identical)
 NORM_RES_ENV = "QWEN3_VL_PREFILL_NORM_RES"
+# QWEN3_VL_PREFILL_SP=1: the image prefill's residual stream row-sharded over the attention TP group: each attention
+# and MoE all-reduce becomes a reduce-scatter, the norms and residual adds run on this rank's rows, and an all-gather
+# hands the normed rows to the next attention or MoE (the same bytes as the all-reduce; the sums can round in another
+# order, so not bit-identical)
+PREFILL_SP_ENV = "QWEN3_VL_PREFILL_SP"
 
 
 def vision_group(full):
@@ -351,6 +356,10 @@ class Qwen3VLMoeTextGraph(Qwen3MoeGraph):
         if os.environ.get(NORM_RES_ENV, "0") == "1":
             hidden = self._prefill_layers_norm_res(hidden, image, width, cos, sin, attn_metadata, real)
             return self.lm_head(self.norm(hidden.index_select(0, sampling_positions)))
+        tp = self.layers[0].self_attn.attn_tp_group
+        if os.environ.get(PREFILL_SP_ENV, "0") == "1" and tp.world_size > 1 and hidden.shape[0] % tp.world_size == 0:
+            hidden = self._prefill_layers_sp(hidden, image, width, cos, sin, attn_metadata, real, tp)
+            return self.lm_head(self.norm(hidden.index_select(0, sampling_positions)))
         for i, layer in enumerate(self.layers):
             md = attn_metadata[layer.self_attn.name]
             h = layer.self_attn.prefill(layer.input_layernorm(hidden), cos, sin, md)
@@ -363,6 +372,38 @@ class Qwen3VLMoeTextGraph(Qwen3MoeGraph):
         hidden = self.norm(hidden.index_select(0, sampling_positions))
         return self.lm_head(hidden)
 
+
+    def _prefill_layers_sp(self, hidden, image, width, cos, sin, attn_metadata, real, tp):
+        """The decoder layers with the residual stream as this rank's block of rows (PREFILL_SP_ENV): attention and the
+        MoE take the all-gathered normed rows and return their partial sums reduce-scattered to this rank's rows."""
+        from sglang_neuron.parallel import collectives as nc
+
+        rows = hidden.shape[0] // tp.world_size
+        res = groups.shard_select(hidden, 0, tp)
+        image = groups.shard_select(image, 0, tp) if DEEPSTACK_LAYERS else image
+
+        def scatter(group, tensor, pieces=1):
+            if group is not tp:
+                raise ValueError("QWEN3_VL_PREFILL_SP: a prefill all-reduce outside the attention TP group")
+            return nc.reduce_scatter(tp, tensor, dim=0)
+
+        all_reduce_split = nc.all_reduce_split
+        nc.all_reduce_split = scatter
+        try:
+            for i, layer in enumerate(self.layers):
+                xn = nc.all_gather(tp, layer.input_layernorm(res), dim=0)
+                h = layer.self_attn.prefill(xn, cos, sin, attn_metadata[layer.self_attn.name])
+                res = res + h
+                xn = nc.all_gather(tp, layer.post_attention_layernorm(res), dim=0)
+                h = layer.mlp(xn, real=real)
+                if h.shape[0] != rows:
+                    raise ValueError("QWEN3_VL_PREFILL_SP: the MoE did not reduce-scatter its output")
+                res = res + h
+                if i < DEEPSTACK_LAYERS:
+                    res = res + image[:, width * (i + 1):width * (i + 2)]
+        finally:
+            nc.all_reduce_split = all_reduce_split
+        return nc.all_gather(tp, res, dim=0)
 
     def _prefill_layers_norm_res(self, hidden, image, width, cos, sin, attn_metadata, real):
         """The decoder layers with nkilib's rmsnorm_residual_prefill: each residual add happens as the next norm loads
