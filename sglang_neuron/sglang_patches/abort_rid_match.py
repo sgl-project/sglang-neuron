@@ -107,25 +107,19 @@ def reaches(abort, rid: str) -> bool:
     return rid == abort.rid or (rid.startswith(abort.rid) and _EXPANSION.fullmatch(rid, len(abort.rid)) is not None)
 
 
-def _function(module: str, qualname: str):
-    import functools
-    import importlib
-
-    return functools.reduce(getattr, qualname.split("."), importlib.import_module(module))
-
-
 def abort_request():
     """Scheduler.abort_request, upstream's with each prefix match replaced by reaches."""
     from sglang_neuron.sglang_patches import source_guard
 
-    return source_guard.with_substitutions(_function(_SCHEDULER, "Scheduler.abort_request"), SCHEDULER_MATCHES)
+    return source_guard.with_substitutions(source_guard.resolve(_SCHEDULER, "Scheduler.abort_request"),
+                                           SCHEDULER_MATCHES)
 
 
 def abort_deferred_responses():
     """Scheduler._abort_deferred_responses, upstream's with its prefix match replaced by reaches."""
     from sglang_neuron.sglang_patches import source_guard
 
-    return source_guard.with_substitutions(_function(_SCHEDULER, "Scheduler._abort_deferred_responses"),
+    return source_guard.with_substitutions(source_guard.resolve(_SCHEDULER, "Scheduler._abort_deferred_responses"),
                                            DEFERRED_MATCHES)
 
 
@@ -133,14 +127,14 @@ def grammar_abort_requests():
     """GrammarManager.abort_requests, upstream's with its prefix match replaced by reaches."""
     from sglang_neuron.sglang_patches import source_guard
 
-    return source_guard.with_substitutions(_function(_GRAMMAR, "GrammarManager.abort_requests"), GRAMMAR_MATCHES)
+    return source_guard.with_substitutions(source_guard.resolve(_GRAMMAR, "GrammarManager.abort_requests"),
+                                           GRAMMAR_MATCHES)
 
 
 def register(registry, replace) -> None:
     from sglang_neuron.sglang_patches import source_guard
 
-    for (module, qualname), md5 in _TARGETS_MD5.items():
-        source_guard.check(_function(module, qualname), md5, f"{module}.{qualname}", __name__)
+    source_guard.check_targets(_TARGETS_MD5, __name__)
     registry.register(f"{_SCHEDULER}.Scheduler.abort_request", abort_request(), replace)
     registry.register(f"{_SCHEDULER}.Scheduler._abort_deferred_responses", abort_deferred_responses(), replace)
     registry.register(f"{_GRAMMAR}.GrammarManager.abort_requests", grammar_abort_requests(), replace)

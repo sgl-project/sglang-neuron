@@ -30,13 +30,9 @@ _TARGETS_MD5 = {
 
 def check_upstream() -> None:
     """Refuse an upstream http_server whose worker start-up or app-path handling differs from the source checked."""
-    import importlib
-
     from sglang_neuron.sglang_patches import source_guard
 
-    http_server = importlib.import_module(_HTTP_SERVER)
-    for name, md5 in _TARGETS_MD5.items():
-        source_guard.check(getattr(http_server, name), md5, f"{_HTTP_SERVER}.{name}", __name__)
+    source_guard.check_targets({(_HTTP_SERVER, name): md5 for name, md5 in _TARGETS_MD5.items()}, __name__)
 
 
 def configure(server_args, environ=os.environ) -> None:

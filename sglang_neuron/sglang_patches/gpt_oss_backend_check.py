@@ -16,7 +16,6 @@ then goes away.
 from __future__ import annotations
 
 import contextlib
-import importlib
 
 TARGET = "sglang.srt.arg_groups.model_hook.handle_model_specific_adjustments"
 _TARGET_MD5 = "a735fb8d579c5fb17e107828e2546b4b"
@@ -57,5 +56,5 @@ def register(registry, around) -> None:
     from sglang_neuron.sglang_patches import source_guard
 
     module_name, _, name = TARGET.rpartition(".")
-    source_guard.check(getattr(importlib.import_module(module_name), name), _TARGET_MD5, TARGET, __name__)
+    source_guard.check(source_guard.resolve(module_name, name), _TARGET_MD5, TARGET, __name__)
     registry.register(TARGET, handle_model_specific_adjustments, around)
