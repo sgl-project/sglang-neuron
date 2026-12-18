@@ -10,7 +10,7 @@ The model is SGLang's own Vidu S3 implementation (sgl-project/sglang#55987): its
 backbone, refiner and video VAE. The plugin registers that pipeline with a Neuron config
 (`sglang_neuron/diffusion/models/vidu_s3/pipeline.py`) and patches the CUDA-only parts at import
 (`patches.py`). Avatar also streams in real time over `sglang serve`'s WebSocket; the Pro (MoE) variants run from
-their BF16 export (experimental, see Pro below).
+their BF16 export (see Pro below).
 
 ## The model
 
@@ -167,7 +167,7 @@ hf download GensPI/Vidu-S3 --local-dir /work/models/Vidu-S3 --include model_inde
 hf download google/t5gemma-9b-9b-prefixlm-it --local-dir /work/models/Vidu-S3/local/text_encoder
 hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir /work/models/Vidu-S3/local/video_vae
 hf download facebook/wav2vec2-base-960h --local-dir /work/models/Vidu-S3/local/wav2vec
-# Pro (experimental): the BF16 exports only, not the W4A8 ones SGLang's GPU path loads
+# Pro: the BF16 exports only, not the W4A8 ones SGLang's GPU path loads
 hf download GensPI/Vidu-S3 --local-dir /work/models/Vidu-S3 \
   --include "editing-pro/model_index.json" --include "editing-pro/backbone/bf16/*" \
   --include "avatar-pro/model_index.json" --include "avatar-pro/backbone/bf16/*"
@@ -232,7 +232,7 @@ before it queues the next handoff (a copy waits for all that is queued), and a s
 (`VIDU_RT_INFLIGHT`, SGLang's 2 left the pipeline waiting on round trips). `VIDU_STAGES_TRACE=1` prints both halves'
 per-chunk host timeline. Offline requests run whole on each half.
 
-### Pro (experimental)
+### Pro
 
 `editing-pro` and `avatar-pro` load the BF16 export (`pro_bf16.py`; SGLang runs Pro's W4A8 export only, with CUDA
 kernels): every linear layer is a BF16 band of the export's four TP slices, and the 256 experts are split whole over
@@ -262,8 +262,8 @@ INT8 matmul, and on H200 BF16 Mini is faster than its INT8 default), on the
 |---|---|---|---|
 | editing-mini, 30 s | 28.74 s | 32.70 s | 1.14x |
 | avatar-mini, 10 s | 6.36 s | 9.04 s | 1.42x |
-| editing-pro, 30 s (experimental) | 53.45 s (W4A8) | 69.49 s | 1.30x |
-| avatar-pro, 10 s (experimental) | 12.01 s (W4A8) | 19.39 s | 1.61x |
+| editing-pro, 30 s | 53.45 s (W4A8) | 69.49 s | 1.30x |
+| avatar-pro, 10 s | 12.01 s (W4A8) | 19.39 s | 1.61x |
 
 (The cookbook's own 4x H200 numbers, warm HTTP at its INT8 default: 29.0 s and 7.1 s. `VIDU_RT_SYNC=1` and
 `VIDU_WINDOW_SYNC=1` print each stage's and each refine window's device time; without them a stage's logged time is
@@ -287,7 +287,7 @@ chunk, 2 chunks/s; 4x H200 2.65 chunks/s), the first chunk 1.3 s after a warm se
 |---|---|---|---|
 | defaults (TP 8 x Ulysses 4 backbone) | 498.7 ms (2.01 chunks/s) | 505.9 ms | 1.09-1.19 s, flat |
 | `VIDU_BACKBONE_TP=4` (stream-only) | 464.5 ms (2.15 chunks/s) | 486.6 ms | 1.30 s falling to 0.9 s |
-| avatar-pro (experimental), defaults | 1064.0 ms (0.94 chunks/s) | 867.2 ms | 1.7 s growing to 8.6 s |
+| avatar-pro, defaults | 1064.0 ms (0.94 chunks/s) | 867.2 ms | 1.7 s growing to 8.6 s |
 | avatar-pro, 64 NeuronCores (two-stage pipeline) | 543.6 ms (1.84 chunks/s) | 541.8 ms | 1.9 s growing to 2.5 s |
 
 Avatar Pro streams at about half real time on 32 cores, and as fast as 4x H200 W4A8 (1.85 chunks/s, the cookbook's)
@@ -301,7 +301,7 @@ Repeated sessions are bit-identical; the two meshes' videos differ by the chunk-
 
 <details><summary>中文</summary>
 
-本插件让 SGLang Diffusion 在 trn2.48xlarge 上以 BF16 运行 `GensPI/Vidu-S3` 的两个 Mini 变体（editing-mini、avatar-mini），每个请求用 32 个 NeuronCore（TP8 × Ulysses4，对应 SGLang 默认的四卡）。模型代码是 SGLang 自己的 Vidu S3 实现（sgl-project/sglang#55987），插件只注册 Neuron 配置并在 import 时替换 CUDA 专用部分。Avatar 支持 `sglang serve` WebSocket 实时流式；Pro（MoE）从 BF16 export 运行（实验性）。
+本插件让 SGLang Diffusion 在 trn2.48xlarge 上以 BF16 运行 `GensPI/Vidu-S3` 的两个 Mini 变体（editing-mini、avatar-mini），每个请求用 32 个 NeuronCore（TP8 × Ulysses4，对应 SGLang 默认的四卡）。模型代码是 SGLang 自己的 Vidu S3 实现（sgl-project/sglang#55987），插件只注册 Neuron 配置并在 import 时替换 CUDA 专用部分。Avatar 支持 `sglang serve` WebSocket 实时流式；Pro（MoE）从 BF16 export 运行（见下文 Pro）。
 
 运行环境：Vidu S3 需要比其他模型更新的 SGLang（`fba287ba`），所以不用 SGLang-Neuron 镜像，而是直接用该镜像的底座 torch-neuronx 容器（按 digest 拉取：`public.ecr.aws/neuron/torch-neuronx@sha256:b348b5ff…`，与 `docker/Dockerfile` 的 `BASE` 相同），把其中的 Neuron 包升级到 `sglang_neuron/release/neuron_sdk.toml` 钉住的 Neuron SDK 2.34.1 版本（neuronx-cc 2.29.40821、nki 0.8.1、torch-neuronx 2.14.3.1.63833、runtime 2.36.47；2.34.1 自己的容器尚未发布），用 `tools/neuron_release.py check` 核对，再在挂载盘上自建 venv。权重、venv 和编译缓存都在挂载盘上，删掉容器后重建也不用重装。
 
@@ -318,9 +318,9 @@ Repeated sessions are bit-identical; the two meshes' videos differ by the chunk-
 - 实时 Avatar：每 chunk 的音频只编码一次（DAC 在第一个 rank、wav2vec2 在第二个 rank 并行，然后广播），每 rank 的 torch 线程限在本机 CPU 的份额内；输出 RGB24 由 NKI kernel 在设备上转换（`nki_rgb.py`，逐字节相同），只把 uint8 拷回 host；backbone 阶段排队图后即返回，下一 chunk 的 host 音频编码和上一 chunk 的 refine 与设备计算重叠（`VIDU_RT_OVERLAP`），参考 latent 与 DAC token 提前上传；
 - 按模式选 mesh：只做流式的服务可设 `VIDU_BACKBONE_TP=4`（backbone 与 refiner 同为 TP4×Ulysses8），实时每 chunk 快 7%；但每 rank 存两倍 backbone，离线 Avatar 在 refine 阶段显存不足、离线 Editing 也更慢（35.01 vs 32.83 s），所以离线保持默认 TP8×Ulysses4。TP2×Ulysses16（16 个 device 各 1 核）在 runtime 报错。
 
-性能（cookbook 输入，插件默认配置，`sglang serve` 三次热 HTTP 请求取中位数，独占整机；H200 为同进程第二次请求，比 HTTP 少约 1 s）：Editing 30 s 源视频 32.70 s（4×H200 BF16 为 28.74 s，1.14×）；Avatar 10 s 音频 9.04 s（4×H200 BF16 为 6.36 s，1.42×）；实验性的 Pro（H200 只能跑 W4A8）：Editing Pro 69.49 s（4×H200 W4A8 53.45 s，1.30×），Avatar Pro 10 s 19.39 s（4×H200 W4A8 12.01 s，1.61×）。实时 Avatar（实时需要每 chunk 500 ms，4×H200 为 2.65 chunk/s）：默认配置 498.7 ms（2.01 chunk/s，按语速送 505.9 ms，画面落后音频稳定在 1.09–1.19 s）；只做流式的服务加 `VIDU_BACKBONE_TP=4` 为 464.5 ms（2.15 chunk/s，按语速送 486.6 ms，落后从 1.30 s 降到 0.9 s）。实时 Avatar Pro：32 核为 1064.0 ms（按语速送 867.2 ms，落后从 1.7 s 涨到 8.6 s）；整机 64 核两段流水（Pro 在 `--num-gpus 64` 时默认开启，也是这个规模唯一能跑的方式，`VIDU_RT_STAGES=0` 则拒绝启动；前 32 核跑 backbone、后 32 核跑 refine+decode，相邻 chunk 重叠）为 543.6 ms（按语速送 541.8 ms，落后从 1.9 s 涨到 2.5 s），与 4×H200 W4A8 的 1.85 chunk/s 持平（注意 64 核是整台 trn2，4×H200 是半台 p5en），画面与 32 核平均 PSNR 90 dB。
+性能（cookbook 输入，插件默认配置，`sglang serve` 三次热 HTTP 请求取中位数，独占整机；H200 为同进程第二次请求，比 HTTP 少约 1 s）：Editing 30 s 源视频 32.70 s（4×H200 BF16 为 28.74 s，1.14×）；Avatar 10 s 音频 9.04 s（4×H200 BF16 为 6.36 s，1.42×）；Pro（H200 只能跑 W4A8）：Editing Pro 69.49 s（4×H200 W4A8 53.45 s，1.30×），Avatar Pro 10 s 19.39 s（4×H200 W4A8 12.01 s，1.61×）。实时 Avatar（实时需要每 chunk 500 ms，4×H200 为 2.65 chunk/s）：默认配置 498.7 ms（2.01 chunk/s，按语速送 505.9 ms，画面落后音频稳定在 1.09–1.19 s）；只做流式的服务加 `VIDU_BACKBONE_TP=4` 为 464.5 ms（2.15 chunk/s，按语速送 486.6 ms，落后从 1.30 s 降到 0.9 s）。实时 Avatar Pro：32 核为 1064.0 ms（按语速送 867.2 ms，落后从 1.7 s 涨到 8.6 s）；整机 64 核两段流水（Pro 在 `--num-gpus 64` 时默认开启，也是这个规模唯一能跑的方式，`VIDU_RT_STAGES=0` 则拒绝启动；前 32 核跑 backbone、后 32 核跑 refine+decode，相邻 chunk 重叠）为 543.6 ms（按语速送 541.8 ms，落后从 1.9 s 涨到 2.5 s），与 4×H200 W4A8 的 1.85 chunk/s 持平（注意 64 核是整台 trn2，4×H200 是半台 p5en），画面与 32 核平均 PSNR 90 dB。
 
-实时 Avatar Pro（实验性）1064.0 ms（0.94 chunk/s，按语速送 867.2 ms，画面落后从 1.7 s 增长到 8.6 s），约为实时的一半（4×H200 为 1.85 chunk/s）。
+实时 Avatar Pro1064.0 ms（0.94 chunk/s，按语速送 867.2 ms，画面落后从 1.7 s 增长到 8.6 s），约为实时的一半（4×H200 为 1.85 chunk/s）。
 
 Pro 的 MoE 在 block 图内跑 nkilib blockwise kernel。专家之后的 reduce-scatter 改为 out-of-place 补零（`torch.split` + `torch.cat`）：原来往零 buffer 切片赋值的写法与 MoE kernel 同图时被 neuronx-cc 编译错，Avatar Pro 从第二个 chunk 起漂到与 eager 只有 14–16 dB、画面崩坏，尽管每次图调用的输出都与逐算子执行一致；改后与 eager 23.2 dB（dense 专家循环 24.8 dB），与两次正确 BF16 运行之间的差距相当。
 
