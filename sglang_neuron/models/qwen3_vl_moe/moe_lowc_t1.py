@@ -68,6 +68,11 @@ LGP = os.environ.get("QWEN3_VL_LOWC_T1_LGP", "0") == "1"
 # between the kernel and the all-reduce (a GpSimd DMA and one more core barrier, ~2.6 us a layer in the 1-stream
 # profile)
 OUT16 = os.environ.get("QWEN3_VL_MOE_T1_OUT_BF16", "0") == "1"
+# QWEN3_VL_MOE_T1_TAIL (with OUT_BF16): the tail after the exchange. "" (default) = one Vector add and one Sync store
+# per row of this core's half, one after the other; "1" = one Vector add over the 33 partitions that span both rows
+# (Vector's cost is the free size, not the partition count; the rows in between are never stored) and the two stores
+# on the Sync and Scalar queues; "split" = the two adds on Vector and GpSimd at once, stores on Sync and Scalar
+TAIL = os.environ.get("QWEN3_VL_MOE_T1_TAIL", "")
 
 
 def resid_enabled() -> bool:
@@ -345,6 +350,22 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None):
                       recv_from_rank=1 - s, pipe_id=0)
         if O16:
             ysb = nl.ndarray((R, OCH), dtype=out.dtype, buffer=nl.sbuf)
+            if TAIL in ("1", "split"):
+                rs_ = rows(s)
+                qs = (nisa.engine.sync, nisa.engine.scalar)
+                if TAIL == "1":
+                    r0, r1 = rs_[0][0], rs_[-1][0] + 1
+                    nisa.tensor_tensor(dst=ysb[r0:r1, 0:OCH], data1=accs[r0:r1, 0:OCH], data2=recv[r0:r1, 0:OCH],
+                                       op=nl.add)
+                else:
+                    for i, (r, c0, hc, wd) in enumerate(rs_):
+                        nisa.tensor_tensor(dst=ysb[r : r + 1, 0:wd], data1=accs[r : r + 1, c0 : c0 + wd],
+                                           data2=recv[r : r + 1, c0 : c0 + wd], op=nl.add,
+                                           engine=nisa.engine.vector if i == 0 else nisa.engine.gpsimd)
+                for i, (r, c0, hc, wd) in enumerate(rs_):
+                    nisa.dma_copy(dst=out[:, hc : hc + wd], src=ysb[r : r + 1, 0:wd], dge_mode=nisa.dge_mode.hwdge,
+                                  engine=qs[i % 2])
+                return out if xo is None else (out, xo)
             for r, c0, hc, wd in rows(s):
                 nisa.tensor_tensor(dst=ysb[r : r + 1, 0:wd], data1=accs[r : r + 1, c0 : c0 + wd],
                                    data2=recv[r : r + 1, c0 : c0 + wd], op=nl.add)
