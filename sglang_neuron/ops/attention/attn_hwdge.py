@@ -561,15 +561,16 @@ def block_table_prep(table):
     n = rows.shape[-1]
     if 256 % n or n % 2:
         return None
-    R = 256 // n
-    p = torch.arange(128, device=table.device, dtype=torch.int64)
-    out = []
-    for c in range(2):
-        blk = rows[:, c * n // 2 + p // R]  # [B, 128]
-        signed = (blk * R + (p % R)[None, :]).t()  # [128, B]
-        spread = torch.where(signed < 0, p[:, None].expand_as(signed), signed)
-        out.append(torch.stack([signed, spread]))
-    return torch.stack(out).to(torch.int32).contiguous()
+    R, B = 256 // n, rows.shape[0]
+    # broadcasts only (an index gather here lowers to one DMA per element in the decode graph): partition
+    # p = (block within the core's half) * R + j
+    blk = rows.view(B, 2, n // 2, 1).expand(B, 2, n // 2, R).reshape(B, 2, 128)
+    j = torch.arange(R, device=table.device, dtype=torch.int64).repeat(n // 2).view(1, 1, 128)
+    p = torch.arange(128, device=table.device, dtype=torch.int64).view(1, 1, 128)
+    signed = blk * R + j  # [B, 2, 128]
+    spread = torch.where(signed < 0, p.expand_as(signed), signed)
+    # -> [core, {signed, spread}, 128, B]
+    return torch.stack([signed, spread], dim=2).permute(1, 2, 3, 0).to(torch.int32).contiguous()
 
 
 @contextlib.contextmanager
