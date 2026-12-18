@@ -256,12 +256,29 @@ def decode_batch_buckets(listed, max_running_requests: int) -> List[int]:
     return sorted({int(b) for b in listed or () if 0 < int(b) <= max_running_requests} | {max_running_requests})
 
 
-def check_prefill_tiles(token_buckets) -> None:
-    """The plugin's segmented prefill kernel takes the prefill token bucket as its KV segment tile, and it compiles
-    silently and generates garbage on a tile it does not support: refuse such a bucket before compiling."""
+PREFILL_KV_TILE_ENV = "SGLANG_NEURON_PREFILL_KV_TILE"
+
+
+def prefill_kv_tile(bucket: int) -> int:
+    """The segmented prefill kernel's prior-KV segment tile for a prefill token bucket: the bucket itself, or, for a
+    bucket that is not a supported tile, SGLANG_NEURON_PREFILL_KV_TILE (opt-in, a supported tile dividing the bucket,
+    e.g. 512 for a 1536 bucket). The kernel sizes the active segment by the query rows, not the tile, so rows and tile
+    may differ; a supported bucket keeps itself as its tile, so its graph is unchanged with the variable set."""
     from sglang_neuron.utils.bucket_utils import SUPPORTED_KV_SEGMENT_SIZES
 
-    bad = sorted({tb for tb in token_buckets if tb not in SUPPORTED_KV_SEGMENT_SIZES})
+    tile = int(os.environ.get(PREFILL_KV_TILE_ENV, "0") or 0)
+    if tile and bucket not in SUPPORTED_KV_SEGMENT_SIZES and bucket % tile == 0:
+        return tile
+    return bucket
+
+
+def check_prefill_tiles(token_buckets) -> None:
+    """The plugin's segmented prefill kernel takes the prefill token bucket (or prefill_kv_tile's tile) as its KV
+    segment tile, and it compiles silently and generates garbage on a tile it does not support: refuse such a bucket
+    before compiling."""
+    from sglang_neuron.utils.bucket_utils import SUPPORTED_KV_SEGMENT_SIZES
+
+    bad = sorted({tb for tb in token_buckets if prefill_kv_tile(tb) not in SUPPORTED_KV_SEGMENT_SIZES})
     if bad:
         raise ValueError(
             f"prefill token bucket(s) {bad} are not supported KV segment tiles {sorted(SUPPORTED_KV_SEGMENT_SIZES)}: "
@@ -1030,7 +1047,7 @@ class NeuronModelRuntime:
             if self.kv_cp_size > 1:
                 # this rank's own tokens of every page, as its compacted kernel slots
                 slot_mapping = self._cp_rank_slots(slot_mapping)
-            kv_segment = T  # the fixed segment tile, equal to the bucket
+            kv_segment = prefill_kv_tile(T)  # the fixed segment tile: the bucket, or SGLANG_NEURON_PREFILL_KV_TILE
             sampling_positions = torch.tensor([n - 1], dtype=torch.long)
             padded_reqs = 1
             max_query_len = T
