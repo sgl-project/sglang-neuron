@@ -182,6 +182,12 @@ class BucketConfig:
         tile = _lnc_degree() * P_MAX
         max_model_len = _round_up(max_model_len, tile)
         contexts = sorted({_round_up(max_model_len // q, tile) for q in ((4, 2, 1) if decode_context_ladder else (1,))})
+        # opt-in: the decode contexts below the whole one replaced by a comma list (token counts, each rounded up to
+        # whole tiles); the whole context keeps its graph. Swaps a shorter rung in rather than adding one: Qwen3-VL-MoE at
+        # 32k with a 2048 or 4096 rung added died warming its 17th decode graph (sequencer BAD_OPCODE)
+        ladder = [int(c) for c in os.environ.get(DECODE_CONTEXT_LADDER_ENV, "").split(",") if c.strip()]
+        if ladder:
+            contexts = sorted({_round_up(c, tile) for c in ladder if 0 < c < max_model_len} | {max_model_len})
         # opt-in: more decode contexts (comma list of token counts, each rounded up to whole tiles), so a row runs a graph
         # nearer its length; the decode attention reads the whole context of its graph
         extra = [int(c) for c in os.environ.get(DECODE_CONTEXTS_ENV, "").split(",") if c.strip()]
@@ -262,6 +268,7 @@ def decode_batch_buckets(listed, max_running_requests: int) -> List[int]:
 
 PREFILL_KV_TILE_ENV = "SGLANG_NEURON_PREFILL_KV_TILE"
 DECODE_CONTEXTS_ENV = "SGLANG_NEURON_DECODE_CONTEXTS"
+DECODE_CONTEXT_LADDER_ENV = "SGLANG_NEURON_DECODE_CONTEXT_LADDER"
 
 
 def prefill_kv_tile(bucket: int) -> int:
