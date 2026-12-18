@@ -39,8 +39,33 @@ Resume by pasting the loop command below. It follows the e2e-latency-optimizatio
 ## Loop command
 
 ```
-/loop Use the e2e-latency-optimization skill on trn3-dev1 for the customer traffic profile in docs/TRAFFIC_LOOP.md, Qwen3-VL-30B-A3B-Instruct on the sglang-neuron plugin, fork branch vision (current shipping defaults are the baseline). One replica = the customer's 4-chip unit; confirm what that is on trn3 (cores, TP) before the first run. Traffic: text-only, or text plus one JPEG image resized to at most 512 px on the longer side (about 512x295; use a 512x512 bucket), about 1.2k tokens in and 400 out, streaming chat completions with the qwen tool-call parser, 32k context. Moderation calls: about 500 in, 20 out. Load: about 6 requests in flight on average, 13 streams with no queueing. Targets: first token 50 to 100 ms, 285 tok/s per request, moderation call about 115 ms end to end, 13 streams per replica. First reproduce the baseline on this traffic and measure the noise floor. Then, for each phase (JPEG decode and resize, vision tower, prefill, decode at 1, 6 and 13 streams, moderation end to end), give the measured breakdown, the ceiling at hardware peak with its inputs, and the reason for the gap, comparing against the 832x480 runs already done. Rank by measured minus ceiling, test the largest gap at the smallest decisive scale, ship wins behind opt-in flags, gate every change on the answer matching eager, and re-measure end to end. Record progress in docs/TRAFFIC_LOOP.md. Commit to the vision branch on the fork. Keep every free node busy with the next experiment on the largest gap. Report in a few lines. Never stop to ask, and don't open a PR without asking.
+/loop Use the e2e-latency-optimization skill on trn3-dev1 for the customer traffic profile in docs/TRAFFIC_LOOP.md, Qwen3-VL-30B-A3B-Instruct on the sglang-neuron plugin, fork branch vision (current shipping defaults are the baseline). For stuck or hung nodes follow the bad-node-check skill and reboot a hung node without asking. Pick up the uncommitted handover work in ~/qwen3-vl (scripts/vision_prompt.py and scripts/qwen3_vl_hf_reference.py edits for JPEG and 512 px images, new scripts/sglang_traffic_bench.py, media/cat_512x295.jpg); no cluster jobs were launched yet. One replica = the customer's 4-chip unit; confirm what that is on trn3 (cores, TP) before the first run. Traffic: text-only, or text plus one JPEG image resized to at most 512 px on the longer side (about 512x295; use a 512x512 bucket), about 1.2k tokens in and 400 out, streaming chat completions with the qwen tool-call parser, 32k context. Moderation calls: about 500 in, 20 out. Load: about 6 requests in flight on average, 13 streams with no queueing. Targets: first token 50 to 100 ms, 285 tok/s per request, moderation call about 115 ms end to end, 13 streams per replica. First reproduce the baseline on this traffic and measure the noise floor. Then, for each phase (JPEG decode and resize, vision tower, prefill, decode at 1, 6 and 13 streams, moderation end to end), give the measured breakdown, the ceiling at hardware peak with its inputs, and the reason for the gap, comparing against the 832x480 runs already done. Rank by measured minus ceiling, test the largest gap at the smallest decisive scale, ship wins behind opt-in flags, gate every change on the answer matching eager, and re-measure end to end. Record progress in docs/TRAFFIC_LOOP.md. Commit to the vision branch on the fork. Keep every free node busy with the next experiment on the largest gap. Watch every running job with a monitor on all pods and check each artifact the moment it is made. Report in a few lines. Never stop to ask, and don't open a PR without asking.
 ```
+
+## How the loop runs
+
+- Self-paced /loop: a pod monitor (every job's status changes, gate, bench and crash lines) is the wake signal,
+  with a ~25 min fallback wakeup. Every artifact (gate dump, bench line, profile tar, crash log) is read the moment
+  the monitor reports it, and the job is deleted once its log is saved, so its devices go to the next experiment.
+- Skills: e2e-latency-optimization (baseline and noise, CPU fp32 gate, breakdown and ceiling, smallest decisive
+  test, opt-in flag, ledger), staged-scaling-optimization (one replica first, each phase broken into measured
+  operations and compared with known-good configs: the 4k-context server and the 832x480 runs),
+  neuron-3run-benchmark and neuron-profile-diagnose / neuron-nki-profile-querying (device profiles: one serving
+  window per graph, engine and source-line attribution), bad-node-check (stuck nodes), no-invented-constructs
+  (statuses name things in plain words).
+- Gate for every candidate: 3 cold runs identical, cached prefix vs cold, and the answer scored by the CPU fp32
+  model (teacher-forced top-1 and cross-entropy); the bar is the baseline's 45/48, CE 0.243 at 512x512.
+- Ledger: docs/traffic_ledger.jsonl (local, gitignored), every run including crashes and refutations.
+- Nodes: a node whose pods sit in Terminating, or in Error with no crash in the program's own log (a runtime that
+  cannot open a device, a sandbox that cannot be created, a kill that times out), is rebooted at once with no
+  question asked: cordon, force-delete its stuck pods, reboot the instance, wait for Ready, run a test pod,
+  uncordon. A pod in Error from a traceback in my own program is a result, not a node fault. Other people's
+  running pods are never touched.
+- Storage: jobs never write to /var/mdl on the critical path (serve, warmup, bench). Weights, compile caches, gate
+  dumps and profiles live under /cache (node hostPath /opt/qwen3-vl-30b-a3b); only the older 8B yamls mount
+  /var/mdl.
+- No step waits for permission: experiments, launches, deletes of the loop's own jobs, reboots and commits to the
+  fork's vision branch go ahead and are reported after. Only a PR is asked first.
 
 ## Progress
 
@@ -71,10 +96,23 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
 - Ceiling (estimate): 1 stream reads ~6 GB of active weights a token over 4 x ~4.9 TB/s -> ~0.3 ms; 13 streams
   touch nearly all 128 experts a layer -> ~58 GB/step -> ~3 ms/step (~290 tok/s a stream). Decode is far from the
   bandwidth ceiling at 1 stream (3.8 ms) and the 13-stream target sits at it.
-- Tried: an extra short decode context (SGLANG_NEURON_DECODE_CONTEXTS=2048 or 4096) in the 32k server crashes at
-  warmup of batch 13 with a sequencer BAD_OPCODE (MD 0xb8, block 5), the signature of the R4 GpSimd constants in
-  ac375fe. Batches 1-8 warm fine; a 4k-context server runs batch 13 at 1024-4096 fine. Still crashes with
-  HEADSPLIT, BLKPRE or ATTN_HWDGE off. In test: QKV_ICOL off, LOWC_DECODE off, FUSED_NORM + NORM_DMA off, batch 16.
+- Tried: an extra short decode context (SGLANG_NEURON_DECODE_CONTEXTS=2048 or 4096) in the 32k server dies at
+  warmup of the first 13-row short-context graph (sequencer BAD_OPCODE MD 0xb8 block 5, or a 30 s execution
+  timeout; NRT 1004). Each of these still crashes: HEADSPLIT, BLKPRE, ATTN_HWDGE, QKV_ICOL off; LOWC_OMS=vector,
+  LOWC_OQ=s; LOWC_MAX_TOKENS=8; max running 16; EP prefill and hybrid HWDGE off (3.6 GB a rank freed, so not
+  capacity); SGLANG_NEURON_HBM_TAIL_GUARD=1 (not instruction placement at the arena top); 9 decode graphs with the
+  4096 rung swapped in for the quarter and half (not the graph count: a 4k server with 20 decode graphs runs).
+  QWEN3_VL_MOE_LOWC_DECODE=0 avoids it but is slower (1 stream 234 tok/s, 13 streams 75).
+- Finding: the 13x4096 program that dies is byte-for-byte the same program (hash 1fa6f99d974e11f5) that runs and
+  serves when only 13-row graphs are loaded; every crash comes right after the 8-row 32768-context graph ran. The
+  failure depends on the programs run before it, not on the graph. Root cause open.
+- Measured: 13-row step 9.1 ms at a 4096 context vs 12.1 ms at 8192 (server's pure-decode gen throughput 1076
+  tok/s at 13 rows, 8192 context).
+- Win (a24ef5d, opt-in SGLANG_NEURON_DECODE_CONTEXT_LADDER=4096 with --cuda-graph-bs-decode 1 13): decode graphs
+  1 and 13 rows at 4096 and 32768 only. Every batch of 2-13 rows runs the 13-row graph. Staggered traffic:
+  1 stream 288.0 tok/s, first token 70 ms, moderation 120 ms; 6 streams 102.7, first token 77 ms; 13 streams 92.7,
+  first token 76 ms (baseline 263.4 / 127 ms / 99 / 72.3). Gate: 3 cold runs identical, cached prefix identical;
+  CPU score below. The same with the 4096 rung added to the ladder (4 contexts) crashes at the 13x32768 graph.
 - Refuted: the tool-call parser (no effect at any load).
 
 ### Prefill
@@ -82,5 +120,14 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
 - Prefill buckets must be KV segment tiles (512, 1024, 2048, ...): a 522-token moderation prompt runs the 1024
   graph, a 1222-token chat the 2048 graph (--cuda-graph-bs-prefill 640/768/1280/1536 refused at launch).
 - Host trace: ~40 ms launch-to-stream for ~0.5-0.8k tokens, ~53 ms for ~1.3k. Ceiling (estimate): ~3.4 TFLOP and
-  ~60 GB of expert weights at 2048 tokens -> ~3 ms. Device profile of one image prefill in analysis.
+  ~60 GB of expert weights at 2048 tokens -> ~3 ms.
+- System trace (TP0, 1 stream, 32k baseline): 2048-token prefill 54.3-54.6 ms on device, the smaller prefill
+  program 38.5 ms median even for a 1-token cached prompt, vision tower 7.1 ms; image first token ~ tower 7 +
+  prefill 54 + host ~9 ms. The first decode launch after a prefill blocks 57 ms on the host (run_decode's
+  input_ids.to("cpu")).
+- Device profile, 2048-token prefill (33.8 ms profiled): semaphore waits 8.95 ms (26.5%), collectives alone 7.2 ms
+  (21.3%), MoE blockwise matmul (bwmm_shard_on_I) 6.7 ms, moe_cte_bf16 2.9 ms, QKV 1.0 ms; Tensor engine 43.9% of
+  instruction time. Waits and collectives are about half the prefill.
+- Refuted: the prefill expert all-reduce split into 2 or 4 row blocks (SGLANG_NEURON_PREFILL_AR_PIECES): first
+  token 69-73 / 77 / 83 ms and decode unchanged at every load.
 
