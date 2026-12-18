@@ -237,39 +237,52 @@ def one_exchange_finalize():
         print(f"KMM attention one-exchange finalize at bs={atp.bs_full} (s_active_bqh={S})", file=sys.stderr,
               flush=True)
         d, f32 = atp.d_tile_size, atp.inter_type
+        off = btc.global_batch_offset * atp.s_active_qh
+        row = os.environ.get("QWEN3_VL_MOE_ATTN_ONEXCHG_ROW", "1") == "1"
         sbm.open_scope()
-        # this core's [O | max | sum]; max and sum ([S, 1] each, S on partitions) as rows, broadcast down d
+        # this core's [O | max | sum]: max and sum ([S, 1] each, S on partitions) as rows on partition 0
         pack = sbm.alloc_stack((d, 3 * S), dtype=f32, buffer=nl.sbuf)
         for i in range(2):
             nisa.nc_transpose(pack[:1, (1 + i) * S:(2 + i) * S], bufs.max_sum_pack[0:S, i:i + 1],
                               engine=nisa.vector_engine)
-        mod.stream_shuffle_broadcast(src=pack[:1, S:3 * S], dst=pack[:d, S:3 * S])
+        if not row:
+            mod.stream_shuffle_broadcast(src=pack[:1, S:3 * S], dst=pack[:d, S:3 * S])
         nisa.tensor_copy(pack[:, 0:S], bufs.running_output[:, 0:S])
         recv = sbm.alloc_stack((d, 3 * S), dtype=f32, buffer=nl.sbuf)
         use_gpsimd = cfg.use_gpsimd_sb2sb and 3 * S * 4 <= 1024
         nisa.sendrecv(src=pack, dst=recv, send_to_rank=(1 - atp.sprior_prg_id), recv_from_rank=(1 - atp.sprior_prg_id),
                       pipe_id=0, dma_engine=nisa.dma_engine.gpsimd_dma if use_gpsimd else nisa.dma_engine.dma)
-        gmax = sbm.alloc_stack((d, S), dtype=f32, buffer=nl.sbuf)
-        nisa.tensor_tensor(dst=gmax, data1=pack[:, S:2 * S], data2=recv[:, S:2 * S], op=nl.maximum)
-        e = sbm.alloc_stack((d, 2 * S), dtype=f32, buffer=nl.sbuf)
-        nisa.tensor_tensor(dst=e[:, 0:S], data1=pack[:, S:2 * S], data2=gmax, op=nl.subtract)
-        nisa.tensor_tensor(dst=e[:, S:2 * S], data1=recv[:, S:2 * S], data2=gmax, op=nl.subtract)
+        # the weights w_c = exp(m_c - M) / (s0 exp(m0 - M) + s1 exp(m1 - M)), M = max(m0, m1); row: on partition 0
+        # (then one PE matmul with a ones row broadcasts them down d), else on every partition
+        P = 1 if row else d
+        gmax = sbm.alloc_stack((P, S), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=gmax, data1=pack[:P, S:2 * S], data2=recv[:P, S:2 * S], op=nl.maximum)
+        e = sbm.alloc_stack((P, 2 * S), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=e[:, 0:S], data1=pack[:P, S:2 * S], data2=gmax, op=nl.subtract)
+        nisa.tensor_tensor(dst=e[:, S:2 * S], data1=recv[:P, S:2 * S], data2=gmax, op=nl.subtract)
         nisa.activation(dst=e, op=nl.exp, data=e)
-        num = sbm.alloc_stack((d, S), dtype=f32, buffer=nl.sbuf)
-        den = sbm.alloc_stack((d, S), dtype=f32, buffer=nl.sbuf)
-        t = sbm.alloc_stack((d, S), dtype=f32, buffer=nl.sbuf)
-        u = sbm.alloc_stack((d, S), dtype=f32, buffer=nl.sbuf)
-        nisa.tensor_tensor(dst=num, data1=pack[:, 0:S], data2=e[:, 0:S], op=nl.multiply)
-        nisa.tensor_tensor(dst=t, data1=recv[:, 0:S], data2=e[:, S:2 * S], op=nl.multiply)
-        nisa.tensor_tensor(dst=den, data1=pack[:, 2 * S:3 * S], data2=e[:, 0:S], op=nl.multiply)
-        nisa.tensor_tensor(dst=u, data1=recv[:, 2 * S:3 * S], data2=e[:, S:2 * S], op=nl.multiply)
-        nisa.tensor_tensor(dst=num, data1=num, data2=t, op=nl.add)
+        den = sbm.alloc_stack((P, S), dtype=f32, buffer=nl.sbuf)
+        u = sbm.alloc_stack((P, S), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=den, data1=pack[:P, 2 * S:3 * S], data2=e[:, 0:S], op=nl.multiply)
+        nisa.tensor_tensor(dst=u, data1=recv[:P, 2 * S:3 * S], data2=e[:, S:2 * S], op=nl.multiply)
         nisa.tensor_tensor(dst=den, data1=den, data2=u, op=nl.add)
         nisa.reciprocal(den, den)
-        nisa.tensor_tensor(dst=bufs.running_output[:, 0:S], data1=num, data2=den, op=nl.multiply)
+        w = sbm.alloc_stack((P, 2 * S), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=w[:, 0:S], data1=e[:, 0:S], data2=den, op=nl.multiply)
+        nisa.tensor_tensor(dst=w[:, S:2 * S], data1=e[:, S:2 * S], data2=den, op=nl.multiply)
+        if row:
+            ones = sbm.alloc_stack((1, d), dtype=f32, buffer=nl.sbuf)
+            nisa.memset(ones, value=1.0)
+            wb = nl.ndarray((d, 2 * S), dtype=f32, buffer=nl.psum)
+            nisa.nc_matmul(wb, stationary=ones, moving=w)
+        else:
+            wb = w
+        t = sbm.alloc_stack((d, S), dtype=f32, buffer=nl.sbuf)
+        u2 = sbm.alloc_stack((d, S), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=t, data1=pack[:, 0:S], data2=wb[:, 0:S], op=nl.multiply)
+        nisa.tensor_tensor(dst=u2, data1=recv[:, 0:S], data2=wb[:, S:2 * S], op=nl.multiply)
+        nisa.tensor_tensor(dst=out[:, off:off + S], data1=t, data2=u2, op=nl.add)
         sbm.close_scope()
-        off = btc.global_batch_offset * atp.s_active_qh
-        nisa.tensor_copy(out[:, off:off + S], src=bufs.running_output[:, 0:S])
 
     mod._finalize_and_store = finalize
     try:
