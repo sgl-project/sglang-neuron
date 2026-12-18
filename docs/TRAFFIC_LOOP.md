@@ -116,6 +116,21 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   f03078a: LONG_DECODE_BS="1 13", LONG_DECODE_LADDER=4096). With the 4096 rung added to the ladder instead (4
   contexts) and batches 1 13 or 1 2 4 13, the 13x32768 graph dies right after 13x16384.
 - Refuted: the tool-call parser (no effect at any load).
+- Win (qwen3-vl 163c4f7, LONG_DECODE_LADDER=2048,4096): the 1- and 13-row graphs over 2048, 4096 and 32768. 1 stream
+  296.9 tok/s, first token 69 ms, moderation 117 ms; 6 streams 109.5; 13 streams 98.5, first token 75 ms. A 2048
+  ladder alone gives the same numbers. Gate: 3 cold identical, cached prefix identical; the answer is the one the
+  4k-context server gives (its image row runs a 2048 graph too); CPU fp32 57/61, CE 0.256 against the baseline's
+  45/48, CE 0.243 on its own answer, and both first differ from the CPU answer at the same word ('Blue' for 'A',
+  logit gap 0.43). The CE is 5% above the baseline's on a different answer: shipped as a context-rounding change,
+  flagged here.
+- Profile, 13 rows at 4096 (shipped 4096 ladder): 9.06 ms a step: experts (moe_lowc_bf16) 3.43 ms, attention
+  2.34 ms + its DMA work (attn_hwdge 0.56, custom-call 0.67), collectives 0.80 ms (194 all-reduces at 14 us),
+  semaphores 0.34 ms; Tensor engine 67%. Estimate: ~73 distinct experts a layer at 13 x 8 picks, ~2.06 GB a rank
+  a step, ~1.7 ms at HBM rate, but ~3.5 ms of 128x128 stationary-weight loads on the PE: the expert kernel sits at
+  the PE load bound. 285 tok/s at 13 streams needs a ~3.5 ms step: below the sum of these floors' estimates
+  (~3.2 ms) only by a little, so that target needs a different expert formulation (e.g. fewer, larger PE loads).
+- Profile, 1 row at 8192 (32k baseline): 3.78 ms a step: attention 1.25 ms (it reads every slot of the context),
+  experts (moe_lowc_t1) 1.02 ms, collectives 0.56 ms (192 all-reduces at ~10 us), semaphores 0.20 ms.
 
 ### Prefill
 
