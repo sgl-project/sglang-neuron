@@ -48,6 +48,11 @@ PREFETCH_ENV = "QWEN3_VL_IMAGE_PREFETCH"
 # _prompt_text_round_trip_is_lossy), so the ids are the ones the re-encode gives
 PROMPT_IDS_ENV = "QWEN3_VL_PROMPT_IDS"
 _PROMPT_IDS_MAX = 32
+# QWEN3_VL_TOKENIZER_TORCH_THREADS=<n>: torch's intra-op thread count in the tokenizer process (the one that builds the
+# image processor). Its default, one thread a core (96), turns each small CPU tensor op of an image request (the uint8
+# patch permute, the shared-memory copy of SGLang's ShmPointerMMData) into a wake-up of every worker: 4-11 ms instead
+# of 0.5-1 for the copy. Live on one server: image first token 94.6 -> 86 ms with 1
+TOKENIZER_THREADS_ENV = "QWEN3_VL_TOKENIZER_TORCH_THREADS"
 _PNG_PREFIX = "data:image/png;base64,"
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _SUBCLASSES = {}
@@ -308,6 +313,13 @@ def register() -> None:
         original(self, hf_config, server_args, *args, **kwargs)
         if ARCHITECTURE in (getattr(hf_config, "architectures", None) or []):
             self.__class__ = _resizing_subclass(type(self))
+            threads = os.environ.get(TOKENIZER_THREADS_ENV, "")
+            if threads.isdigit() and int(threads) > 0:
+                import torch
+
+                logger.info("[neuron] tokenizer process: torch intra-op threads %d -> %s", torch.get_num_threads(),
+                            threads)
+                torch.set_num_threads(int(threads))
             hf = getattr(getattr(self, "_processor", None), "image_processor", None)
             logger.info("[neuron] Qwen3-VL-MoE: images are resized to %dx%d, the vision graph's size; HF image "
                         "processor %s (backend %s)", *served_size(), type(hf).__name__, getattr(hf, "backend", "-"))
