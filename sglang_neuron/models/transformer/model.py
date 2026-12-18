@@ -253,8 +253,11 @@ class TransformerForCausalLM(nn.Module):
         self.tp_group = get_attn_tp_group()
         self.lm_head_tp_group = groups.get_neuron_attn_tp_group()
         group = self.lm_head_tp_group
+        # QWEN3_VL_EMBED_FULL=1 (untied embeddings): every rank holds the whole table (~0.6 GB bf16 more a rank for
+        # Qwen3-VL-30B-A3B), so neither graph has the embedding's all-reduce
+        full = os.environ.get("QWEN3_VL_EMBED_FULL", "0") == "1" and not config.tie_word_embeddings
         self.embed_tokens = VocabDimShardedEmbedding(config.vocab_size, config.hidden_size, dtype=DTYPE,
-                                                     tp_group=group.device_group)
+                                                     tp_group=group.device_group, replicated=full)
         self.layers = nn.ModuleList([DecoderLayer(config, i, self.build_mlp(config, i))
                                      for i in range(config.num_hidden_layers)])
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -265,6 +268,7 @@ class TransformerForCausalLM(nn.Module):
                                             tp_group=group.device_group,
                                             weight_layout="in_out" if self.lm_head_greedy else "out_in")
         set_weight_loader(self.embed_tokens.weight,
+                          weights.full_table_loader() if full else
                           weights.vocab_rows_loader(self.embed_tokens.vocab_size_per_rank, config.hidden_size))
         if config.tie_word_embeddings:
             # one device copy: the LM head's vocabulary shard is the embedding's (the TP size divides the vocabulary,
