@@ -40,6 +40,14 @@ U8_DIRECT_ENV = "QWEN3_VL_PIXELS_U8_DIRECT"
 U8_INLINE_ENV = "QWEN3_VL_PIXELS_U8_INLINE"
 # the largest uint8 feature sent inline (an 832x480 image is 1.2 MB)
 U8_INLINE_MAX_BYTES = 8 << 20
+# QWEN3_VL_IMAGE_PREFETCH=1: data-URL images start decoding when the chat request is parsed (image_prefetch)
+PREFETCH_ENV = "QWEN3_VL_IMAGE_PREFETCH"
+# QWEN3_VL_PROMPT_IDS=1: the processor expands the image placeholders in the chat template's own prompt token ids
+# instead of re-encoding the prompt text decoded from them (SGLang's chat path encodes, decodes, and the processor
+# encodes again: 2.7 ms for the gate prompt). Only when that tokenizer's text round trip is lossless (SGLang's
+# _prompt_text_round_trip_is_lossy), so the ids are the ones the re-encode gives
+PROMPT_IDS_ENV = "QWEN3_VL_PROMPT_IDS"
+_PROMPT_IDS_MAX = 32
 _PNG_PREFIX = "data:image/png;base64,"
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _SUBCLASSES = {}
@@ -164,7 +172,30 @@ def _resizing_subclass(base):
                     return resized(image, modality)
             return resized(super()._load_single_item(data, modality, *args, **kwargs), modality)
 
+        def snapshot_media_source(self, source, modality):
+            if getattr(modality, "name", "") == "IMAGE" and os.environ.get(PREFETCH_ENV, "0") == "1":
+                from sglang_neuron.sglang_patches import image_prefetch
+
+                snapshot = image_prefetch.take_snapshot(source)
+                if snapshot is not None:
+                    return snapshot
+            return super().snapshot_media_source(source, modality)
+
+        async def process_mm_data_async(self, *args, **kwargs):
+            text = kwargs.get("input_text")
+            if isinstance(text, str) and os.environ.get(PROMPT_IDS_ENV, "0") == "1":
+                ids = _take_prompt_ids(text)
+                if ids is not None:
+                    kwargs["input_text"] = list(ids)
+            return await super().process_mm_data_async(*args, **kwargs)
+
         def decode_media_snapshot(self, snapshot, modality):
+            if getattr(modality, "name", "") == "IMAGE" and os.environ.get(PREFETCH_ENV, "0") == "1":
+                from sglang_neuron.sglang_patches import image_prefetch
+
+                image = image_prefetch.take_image(snapshot)
+                if image is not None:
+                    return resized(image, modality)
             if os.environ.get(FAST_PNG_ENV, "0") in ("1", "2") and getattr(modality, "name", "") == "IMAGE":
                 image = _fast_png(getattr(snapshot, "data", None))
                 if image is not None:
@@ -213,7 +244,7 @@ def _resizing_subclass(base):
         FixedSizeImageProcessor.prepare_artifact_batch = prepare_artifact_batch
 
     if os.environ.get(MM_PROFILE_ENV, "0") == "1":
-        original_process = base.process_mm_data_async
+        original_process = FixedSizeImageProcessor.process_mm_data_async
 
         async def process_mm_data_async(self, *args, **kwargs):
             # QWEN3_VL_MM_PROFILE=1: time every image request's tokenizer-side processing; cProfile calls 4..6
@@ -283,8 +314,73 @@ def register() -> None:
 
     __init__._neuron_fixed_size = True
     cls.__init__ = __init__
+    if os.environ.get(PREFETCH_ENV, "0") == "1" or os.environ.get(PROMPT_IDS_ENV, "0") == "1":
+        _chat_hooks()
     if os.environ.get(PIXELS_U8_ENV, "0") == "1" and os.environ.get(U8_INLINE_ENV, "0") == "1":
         _inline_u8_features()
+
+
+_prompt_ids = None
+
+
+def _take_prompt_ids(text):
+    # one dict operation a call, under the GIL (the chat template renders in a worker thread)
+    return None if _prompt_ids is None else _prompt_ids.pop(text, None)
+
+
+def _prefetch_decode(data):
+    """A prefetched image: the fast PNG decoder's (QWEN3_VL_FAST_PNG), resized to the served size; None when it does
+    not take the image (the processor's decode then runs)."""
+    if os.environ.get(FAST_PNG_ENV, "0") not in ("1", "2"):
+        return None
+    image = _fast_png(data)
+    if image is None:
+        return None
+    size = served_size()
+    if image.size != size:
+        from PIL import Image
+
+        image = image.resize(size, Image.Resampling.BICUBIC)
+    return image
+
+
+def _chat_hooks() -> None:
+    """The chat entry's two hooks: the image prefetch at the request's start (QWEN3_VL_IMAGE_PREFETCH) and the record of
+    each rendered prompt's token ids by its decoded text (QWEN3_VL_PROMPT_IDS)."""
+    global _prompt_ids
+    import collections
+
+    from sglang.srt.entrypoints.openai import serving_chat
+
+    chat = serving_chat.OpenAIServingChat
+    if getattr(chat.handle_request, "_neuron_image_prefetch", False):
+        return
+    _prompt_ids = collections.OrderedDict()
+    handle = chat.handle_request
+    render = chat._render_and_encode_chat_template
+
+    async def handle_request(self, request, *args, **kwargs):
+        if os.environ.get(PREFETCH_ENV, "0") == "1":
+            from sglang_neuron.sglang_patches import image_prefetch
+
+            try:
+                image_prefetch.prefetch(request, _prefetch_decode)
+            except Exception:  # the processor's own path takes the images
+                logger.exception("[neuron] image prefetch failed")
+        return await handle(self, request, *args, **kwargs)
+
+    def render_and_encode(self, *args, **kwargs):
+        ids, decoded = render(self, *args, **kwargs)
+        if (decoded is not None and os.environ.get(PROMPT_IDS_ENV, "0") == "1"
+                and not getattr(self, "_prompt_text_round_trip_is_lossy", True)):
+            _prompt_ids[decoded] = tuple(ids)
+            while len(_prompt_ids) > _PROMPT_IDS_MAX:
+                _prompt_ids.popitem(last=False)
+        return ids, decoded
+
+    handle_request._neuron_image_prefetch = True
+    chat.handle_request = handle_request
+    chat._render_and_encode_chat_template = render_and_encode
 
 
 def _inline_u8_features() -> None:
