@@ -562,6 +562,18 @@ def shape_key(kwargs: dict) -> tuple:
     return tuple(tuple(v.shape) if isinstance(v, torch.Tensor) else None for v in kwargs.values())
 
 
+def shape_and_table_key(kwargs: dict) -> tuple:
+    """``shape_key`` and the shape of each tensor of the first layer's attention metadata (``attn_metadata``): decode
+    graphs of one batch bucket over several contexts differ only in their block tables' widths."""
+    import torch
+
+    md = kwargs.get("attn_metadata")
+    first = next(iter(md.values()), None) if isinstance(md, dict) else None
+    tables = () if not isinstance(first, dict) else tuple(
+        tuple(v.shape) for v in first.values() if isinstance(v, torch.Tensor))
+    return shape_key(kwargs) + (tables,)
+
+
 class ShapeKeyedSubmit:
     """The direct submit of a graph family of several warmed shapes (the module docstring): one ``DirectSubmit`` a
     shape key, at most ``shapes`` of them. ``plan`` gives (the shape's direct submit, its executor inputs) or None."""
@@ -610,7 +622,7 @@ class ShapeKeyedSubmit:
         return submit.submit(flat)
 
 
-def for_runtime(module, *, guard_filter_fn: Optional[Callable], shapes: int, name: str):
+def for_runtime(module, *, guard_filter_fn: Optional[Callable], shapes: int, name: str, key: Callable = shape_key):
     """The direct submit of a runtime's graph family (a ``DirectSubmit`` for one warmed shape, a ``ShapeKeyedSubmit``
     for several), or None (logged) where it is refused before any call: a graph compiled with more than tensor guards
     (``guard_filter_fn``, None for every guard), or an unpinned build."""
@@ -628,4 +640,4 @@ def for_runtime(module, *, guard_filter_fn: Optional[Callable], shapes: int, nam
         return None
     if shapes == 1:
         return DirectSubmit(module, SHADOW_STEPS, name=name)
-    return ShapeKeyedSubmit(module, SHADOW_STEPS, shapes, name=name)
+    return ShapeKeyedSubmit(module, SHADOW_STEPS, shapes, name=name, key=key)

@@ -85,6 +85,9 @@ KNOBS: dict = {
     "SGLANG_NEURON_STATE_CKPT_RESERVE_GB": CONFIG,
     # the in-flight bound (backend.device_io), which the giga-kernel decode's result lag takes as its lag
     "SGLANG_NEURON_MAX_INFLIGHT_LAUNCHES": CONFIG,
+    # opt-in: every decode graph (not only a megakernel's) under tensor guards and the direct submit
+    # (model_executor.graph_runner.NeuronModelRuntime.build_compiled, backend.direct_submit)
+    "SGLANG_NEURON_DECODE_DIRECT_SUBMIT": CONFIG,
     # no Neuron device: the CPU tests run the torch paths
     "SGLANG_NEURON_CPU_MODE": DEBUG,
     # diagnostics and profiling

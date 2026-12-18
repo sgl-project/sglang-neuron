@@ -658,6 +658,11 @@ class NeuronModelRuntime:
         # server, an aggregated one too: its calls differ between steps only in tensors (what the direct submit, which
         # takes tensor guards only, relies on)
         declared_direct = self.graphs == "decode" and getattr(self, "megakernel_direct_submit", False)
+        # SGLANG_NEURON_DECODE_DIRECT_SUBMIT=1: any decode graph family takes the direct submit too. Its calls differ
+        # between steps only in tensors (the step's ids, positions, slots, tables, sampling rows); its other arguments
+        # are each decode shape's constants
+        declared_direct = declared_direct or (self.graphs == "decode"
+                                              and os.environ.get("SGLANG_NEURON_DECODE_DIRECT_SUBMIT", "0") == "1")
         if self.disaggregated_decode or declared_direct:
             # Every step re-evaluates dynamo's guards over a kwargs tree with one metadata dict per layer. A decode
             # role's calls differ between steps only in tensors, so keeping the tensor guards loses no check that
@@ -689,11 +694,13 @@ class NeuronModelRuntime:
         # a megakernel's decode program that declares it hands its steps straight to the bound executor, past the
         # layers above it that only cost host time on a graph of warmed shapes (backend.direct_submit)
         self.direct_submit = None
-        if not cpu_mode and self.graphs == "decode" and getattr(self, "megakernel_direct_submit", False):
+        if not cpu_mode and declared_direct:
             from sglang_neuron.backend import direct_submit
 
             self.direct_submit = direct_submit.for_runtime(
-                self.execution_model, guard_filter_fn=guard_filter_fn, shapes=shapes, name="megakernel decode graph")
+                self.execution_model, guard_filter_fn=guard_filter_fn, shapes=shapes,
+                name="megakernel decode graph" if getattr(self, "megakernel_direct_submit", False) else "decode graph",
+                key=direct_submit.shape_and_table_key)
         # a direct step's execution is a model execution of the program-switch fence like a compiled call's (a direct
         # step calls no compiled graph, so it enters the fence's model call itself): on an aggregated server a prefill
         # after direct decode steps must still meet the ranks at the switch
