@@ -111,8 +111,10 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
 - Win (a24ef5d, opt-in SGLANG_NEURON_DECODE_CONTEXT_LADDER=4096 with --cuda-graph-bs-decode 1 13): decode graphs
   1 and 13 rows at 4096 and 32768 only. Every batch of 2-13 rows runs the 13-row graph. Staggered traffic:
   1 stream 288.0 tok/s, first token 70 ms, moderation 120 ms; 6 streams 102.7, first token 77 ms; 13 streams 92.7,
-  first token 76 ms (baseline 263.4 / 127 ms / 99 / 72.3). Gate: 3 cold runs identical, cached prefix identical;
-  CPU score below. The same with the 4096 rung added to the ladder (4 contexts) crashes at the 13x32768 graph.
+  first token 76 ms (baseline 263.4 / 127 ms / 99 / 72.3). Gate: 3 cold runs identical, cached prefix identical,
+  CPU fp32 45/48, CE 0.2431 (= baseline). Shipped default-on in the vision job above 4k context (qwen3-vl
+  f03078a: LONG_DECODE_BS="1 13", LONG_DECODE_LADDER=4096). With the 4096 rung added to the ladder instead (4
+  contexts) and batches 1 13 or 1 2 4 13, the 13x32768 graph dies right after 13x16384.
 - Refuted: the tool-call parser (no effect at any load).
 
 ### Prefill
@@ -127,7 +129,10 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   input_ids.to("cpu")).
 - Device profile, 2048-token prefill (33.8 ms profiled): semaphore waits 8.95 ms (26.5%), collectives alone 7.2 ms
   (21.3%), MoE blockwise matmul (bwmm_shard_on_I) 6.7 ms, moe_cte_bf16 2.9 ms, QKV 1.0 ms; Tensor engine 43.9% of
-  instruction time. Waits and collectives are about half the prefill.
+  instruction time. Waits and collectives are about half the profiled execution. Coherence: the profiled
+  execution (33.8 ms) is 38% shorter than the same program in the serving system trace (54.3 ms), so about 20 ms
+  of each 2048-token prefill is outside the instruction stream (input copies, rank skew or launch); not yet
+  attributed.
 - Refuted: the prefill expert all-reduce split into 2 or 4 row blocks (SGLANG_NEURON_PREFILL_AR_PIECES): first
   token 69-73 / 77 / 83 ms and decode unchanged at every load.
 
