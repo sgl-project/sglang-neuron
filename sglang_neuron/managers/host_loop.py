@@ -146,25 +146,20 @@ def defining_target(target: str) -> str:
     return target if definer is None else f"{definer.__module__}.{definer.__qualname__}.{name}"
 
 
-# SGLANG_NEURON_SCHED_TORCH_THREADS=<n> (opt-in): torch's intra-op thread count in each scheduler process, set at the
-# event loop's entry (after the model load and warm-up, which may set their own); unset keeps the count the process has
+# SGLANG_NEURON_SCHED_TORCH_THREADS=<n> (opt-in): torch's intra-op thread count in each rank process, set where the
+# rank caps its threads (model_executor.runtime_init._cap_torch_threads), before any graph compiles; here it is logged
 SCHED_TORCH_THREADS_ENV = "SGLANG_NEURON_SCHED_TORCH_THREADS"
 
 
 def scheduler_torch_threads(original, scheduler, *args, **kwargs):
-    """Log torch's CPU thread counts at the event loop's entry and set the intra-op count to
-    SGLANG_NEURON_SCHED_TORCH_THREADS when it is set."""
+    """Log torch's CPU thread counts at the event loop's entry (a change here would fail dynamo's guards on the thread
+    count, so the count is set before the warm-up)."""
     import logging
-    import os
 
     import torch
 
-    raw = os.environ.get(SCHED_TORCH_THREADS_ENV, "")
-    before = torch.get_num_threads()
-    if raw:
-        torch.set_num_threads(int(raw))
-    logging.getLogger(__name__).info("[neuron] scheduler torch threads at the event loop: intra-op %d -> %d, "
-                                     "inter-op %d", before, torch.get_num_threads(), torch.get_num_interop_threads())
+    logging.getLogger(__name__).info("[neuron] scheduler torch threads at the event loop: intra-op %d, inter-op %d",
+                                     torch.get_num_threads(), torch.get_num_interop_threads())
     return original(scheduler, *args, **kwargs)
 
 

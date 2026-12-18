@@ -88,7 +88,7 @@ KNOBS: dict = {
     # opt-in: every decode graph (not only a megakernel's) under tensor guards and the direct submit
     # (model_executor.graph_runner.NeuronModelRuntime.build_compiled, backend.direct_submit)
     "SGLANG_NEURON_DECODE_DIRECT_SUBMIT": CONFIG,
-    # opt-in: torch's intra-op thread count in each scheduler process from its event loop on (managers.host_loop)
+    # opt-in: torch's intra-op thread count in each rank process, 2 when unset (model_executor.runtime_init)
     "SGLANG_NEURON_SCHED_TORCH_THREADS": CONFIG,
     # no Neuron device: the CPU tests run the torch paths
     "SGLANG_NEURON_CPU_MODE": DEBUG,

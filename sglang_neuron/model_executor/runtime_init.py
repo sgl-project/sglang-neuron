@@ -192,8 +192,9 @@ def _cap_torch_threads() -> None:
 
     torch sized its pools to the host when it was imported, before prepare_process_env exported OMP_NUM_THREADS. A
     scheduler's host ops are small, but each fans out over the whole pool, and one pool per rank oversubscribes the
-    host's CPUs many times over."""
-    n = 2
+    host's CPUs many times over. SGLANG_NEURON_SCHED_TORCH_THREADS=<n> (opt-in) sets another count: it is set here,
+    before any graph is compiled, since dynamo's guards hold the thread count and a later change would recompile."""
+    n = int(os.environ.get("SGLANG_NEURON_SCHED_TORCH_THREADS", "") or 2)
     torch.set_num_threads(n)
     try:
         torch.set_num_interop_threads(n)
