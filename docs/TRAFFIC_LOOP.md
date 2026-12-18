@@ -123,6 +123,17 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   45/48, CE 0.243 on its own answer, and both first differ from the CPU answer at the same word ('Blue' for 'A',
   logit gap 0.43). The CE is 5% above the baseline's on a different answer: shipped as a context-rounding change,
   flagged here.
+- Win (qwen3-vl 29f5a5d, then b2835de): decode graphs of 1, 3, 6 and 13 rows (LONG_DECODE_BS="1 3 6 13") over
+  2048, 4096 and 32768. Staggered traffic: 1 stream 297.2 tok/s, moderation 117 ms; 3 streams 170.5 (140.1 with
+  1 6 13), moderation 247 ms at 3; 6 streams 134.9 (109.5 with 1 13), moderation 391 ms at 6; 9 streams 104.8;
+  13 streams 98.6. First token 69-75 ms at every load. Gate answers byte-identical to the CPU-scored config (the
+  gate runs one request at a time, so it checks the 1-row graph only). Crashes at warmup: 1 3 6 9 13 (the 13x2048
+  graph right after 9x32768).
+- Refuted: 13 rows on moe_block_tkg (LOWC_MAX_TOKENS=8): 13 streams 72.7, 6 streams 78.6 (moe_lowc_bf16 ~26%
+  faster); LOWC_MIN_TOKENS=6 (the job runs every bucket on lowc at MIN 1): 1 stream 242.6.
+- Profile, 6 rows at 2048 (shipped): 6.93 ms a step: experts 2.52 ms, attention 2.10 ms, collectives 0.82 ms. The
+  attention costs ~2.1-2.3 ms a step at 6x2048 and at 13x4096 alike (~44 us a layer) against an estimated
+  ~0.24 ms of KV reads at 6 rows: a per-layer fixed cost, the next target (attention option sweeps in test).
 - Profile, 13 rows at 4096 (shipped 4096 ladder): 9.06 ms a step: experts (moe_lowc_bf16) 3.43 ms, attention
   2.34 ms + its DMA work (attn_hwdge 0.56, custom-call 0.67), collectives 0.80 ms (194 all-reduces at 14 us),
   semaphores 0.34 ms; Tensor engine 67%. Estimate: ~73 distinct experts a layer at 13 x 8 picks, ~2.06 GB a rank
