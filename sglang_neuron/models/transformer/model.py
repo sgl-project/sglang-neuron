@@ -323,7 +323,13 @@ class TransformerForCausalLM(nn.Module):
                 from sglang_neuron.backend.stack import wrap_nki
                 from sglang_neuron.utils.hardware_config import get_logical_nc_config
 
-                return wrap_nki(lhg.lm_head_greedy)[get_logical_nc_config()](hidden, self.lm_head.weight)
+                kernel = wrap_nki(lhg.lm_head_greedy)[get_logical_nc_config()]
+                if lhg.tail_enabled():
+                    # QWEN3_VL_LM_HEAD_TAIL: the kernel adds the rank's first vocabulary id (the global token id)
+                    width = -(-self.config.vocab_size // self.lm_head_tp_group.world_size)
+                    offset = (rank.to(torch.int64) * width).float().reshape(1, 1).expand(hidden.shape[0], 1)
+                    return kernel(hidden, self.lm_head.weight, offset.contiguous())
+                return kernel(hidden, self.lm_head.weight)
         return self.lm_head(hidden)
 
     def get_kv_spec(self) -> KVSpec:

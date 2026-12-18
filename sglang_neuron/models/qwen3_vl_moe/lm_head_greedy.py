@@ -14,6 +14,16 @@ exp(logit - max); the two cores swap those three values and combine them (equal 
 The kernel returns [B, 3] fp32: the rank's maximum bf16 logit, its index in the rank's shard, the shard's logsumexp,
 the three values sampling.greedy_sharded_logits computes from the logits, so the gather and the cross-rank pick after
 it are unchanged.
+
+QWEN3_VL_LM_HEAD_TAIL=1 (with QWEN3_VL_LM_HEAD_GREEDY=1) cuts the decode tail after the weight stream (1-stream
+profile at d48682a: the kernel's max8 / find_index8 / exp-sum over each core's ~4750 logits run one after another for
+~9 us after the last matmul, then ~5 us of slices, the rank offset and a concat build the gather payload, the gather's
+two transposes, and ~8 us of XLA ops pick the winner):
+1. each chunk's max, its first index and its sum of exp(logit - chunk max) are taken as soon as the chunk is rounded,
+   while the next chunk's weights stream, and combined over the chunks at the end (the first chunk holding the maximum
+   wins, so the first index over the core's columns is unchanged; the sum is the same up to fp32 rounding);
+2. the kernel adds the rank's vocabulary offset (``offset``), so its [B, 3] is the gather payload as it is;
+3. sampling gathers it along dim 0 (no transposes) and ``greedy_pick`` takes the winner and its logprob in one kernel.
 """
 
 import os
@@ -35,15 +45,22 @@ def enabled() -> bool:
     return os.environ.get("QWEN3_VL_LM_HEAD_GREEDY", "0") == "1"
 
 
+def tail_enabled() -> bool:
+    """QWEN3_VL_LM_HEAD_TAIL=1: chunk-wise reductions, the global token id from the kernel, greedy_pick after the gather."""
+    return enabled() and os.environ.get("QWEN3_VL_LM_HEAD_TAIL", "0") == "1"
+
+
 def supports(rows: int, hidden: int) -> bool:
     """Whether the traced bucket takes the kernel: the x transpose needs rows * hidden / 128 <= 128."""
     return enabled() and hidden % (P * KG) == 0 and rows * (hidden // P) <= P
 
 
 @nki.jit
-def lm_head_greedy(x, w):
+def lm_head_greedy(x, w, offset=None):
     """x [B, H] bf16 (the final norm's rows), w [H, V] bf16 (this rank's vocabulary shard, [in, out]) ->
-    [B, 3] fp32: (max bf16 logit, its first index in [0, V), logsumexp of the shard's bf16 logits)."""
+    [B, 3] fp32: (max bf16 logit, its first index in [0, V), logsumexp of the shard's bf16 logits).
+    ``offset`` [B, 1] fp32 (QWEN3_VL_LM_HEAD_TAIL): the rank's first vocabulary id, added to the index (the global
+    token id); the reductions then run chunk by chunk under the weight stream."""
     B, H = x.shape
     V = w.shape[1]
     KT = H // P
@@ -57,6 +74,10 @@ def lm_head_greedy(x, w):
     # x^T [128, B, KT] (h = k * 128 + p): rows of 128 loaded as [B * KT, 128], one PE transpose
     x16 = nl.ndarray((B * KT, P), dtype=x.dtype, buffer=nl.sbuf)
     nisa.dma_copy(dst=x16, src=x.reshape((B * KT, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
+    off = None
+    if offset is not None:
+        off = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=off, src=offset, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
     tpx = nl.ndarray((P, B * KT), dtype=x.dtype, buffer=nl.psum)
     nisa.nc_transpose(dst=tpx, data=x16)
     xT = nl.ndarray((P, B, KT), dtype=x.dtype, buffer=nl.sbuf)
@@ -80,6 +101,11 @@ def lm_head_greedy(x, w):
     for i in range(nb):
         load(i)
     logits = nl.ndarray((B, Vm), dtype=x.dtype, buffer=nl.sbuf)
+    tail = offset is not None
+    if tail:
+        cmax = nl.ndarray((B, len(chunks)), dtype=nl.float32, buffer=nl.sbuf)
+        cidx = nl.ndarray((B, len(chunks)), dtype=nl.float32, buffer=nl.sbuf)
+        csum = nl.ndarray((B, len(chunks)), dtype=nl.float32, buffer=nl.sbuf)
     i = 0
     for c0, wd in chunks:
         nbk = -(-wd // BANK)
@@ -99,8 +125,64 @@ def lm_head_greedy(x, w):
         for b in range(nbk):
             nisa.tensor_copy(dst=logits[0:B, c0 + b * BANK:c0 + b * BANK + bws[b]], src=ps[0:B, b, 0:bws[b]],
                              engine=nisa.engine.vector)
+        if tail:
+            _chunk_reduce(logits[0:B, c0:c0 + wd], wd, chunks.index((c0, wd)), v0 + c0, cmax, cidx, csum, B)
 
-    # this core: max, first index of it, sum of exp(logit - max)
+    if tail:
+        mine = _combine_chunks(cmax, cidx, csum, len(chunks), B)
+    else:
+        mine = _whole_reduce(logits, B, Vm, v0)
+    out = nl.ndarray((B, 3), dtype=nl.float32, buffer=nl.shared_hbm)
+    if nc == 1:
+        _finish(mine, None, out, B, s, off)
+        return out
+    other = nl.ndarray((B, 3), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.sendrecv(src=mine, dst=other, send_to_rank=1 - s, recv_from_rank=1 - s, pipe_id=0)
+    _finish(mine, other, out, B, s, off)
+    return out
+
+
+def _chunk_reduce(lg, wd, j, first_id, cmax, cidx, csum, B):
+    """Column j of cmax / cidx / csum [B, n]: this chunk's max, the id of its first column holding it (first_id + its
+    index) and its sum of exp(logit - chunk max)."""
+    top8 = nl.ndarray((B, 8), dtype=lg.dtype, buffer=nl.sbuf)
+    nisa.max8(dst=top8, src=lg)
+    idx8 = nl.ndarray((B, 8), dtype=nl.uint32, buffer=nl.sbuf)
+    nisa.nc_find_index8(dst=idx8, data=lg, vals=top8)
+    nisa.tensor_copy(dst=cmax[0:B, j:j + 1], src=top8[0:B, 0:1], engine=nisa.engine.vector)
+    nisa.tensor_copy(dst=cidx[0:B, j:j + 1], src=idx8[0:B, 0:1], engine=nisa.engine.vector)
+    if first_id:
+        nisa.tensor_scalar(dst=cidx[0:B, j:j + 1], data=cidx[0:B, j:j + 1], op0=nl.add, operand0=float(first_id))
+    nmx = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=nmx, data=cmax[0:B, j:j + 1], op0=nl.multiply, operand0=-1.0)
+    ex = nl.ndarray((B, CHUNK), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.activation_reduce(dst=ex[0:B, 0:wd], op=nl.exp, data=lg, bias=nmx, reduce_op=nl.add,
+                           reduce_res=csum[0:B, j:j + 1])
+
+
+def _combine_chunks(cmax, cidx, csum, n, B):
+    """(max, id, sum of exp(logit - max)) [B, 3] of this core from its n chunks': the maximum, the smallest id among the
+    chunks holding it (chunk ids increase, so the core's first index), sum_j csum_j * exp(cmax_j - max)."""
+    mine = nl.ndarray((B, 3), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_reduce(dst=mine[0:B, 0:1], op=nl.maximum, data=cmax[0:B, 0:n], axis=1)
+    eq = nl.ndarray((B, n), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=eq, data=cmax[0:B, 0:n], op0=nl.equal, operand0=mine[0:B, 0:1])
+    # a chunk without the maximum takes a big id: id + (1 - eq) * 2**24
+    big = nl.ndarray((B, n), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=big, data=eq, op0=nl.multiply, operand0=-16777216.0, op1=nl.add, operand1=16777216.0)
+    nisa.tensor_tensor(dst=big, data1=big, data2=cidx[0:B, 0:n], op=nl.add)
+    nisa.tensor_reduce(dst=mine[0:B, 1:2], op=nl.minimum, data=big, axis=1)
+    nmx = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=nmx, data=mine[0:B, 0:1], op0=nl.multiply, operand0=-1.0)
+    sc = nl.ndarray((B, n), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.activation(dst=sc, op=nl.exp, data=cmax[0:B, 0:n], bias=nmx)
+    nisa.tensor_tensor(dst=sc, data1=sc, data2=csum[0:B, 0:n], op=nl.multiply)
+    nisa.tensor_reduce(dst=mine[0:B, 2:3], op=nl.add, data=sc, axis=1)
+    return mine
+
+
+def _whole_reduce(logits, B, Vm, v0):
+    """This core's (max, first index of it + v0, sum of exp(logit - max)) [B, 3] over all its logits."""
     top8 = nl.ndarray((B, 8), dtype=logits.dtype, buffer=nl.sbuf)
     nisa.max8(dst=top8, src=logits)
     idx8 = nl.ndarray((B, 8), dtype=nl.uint32, buffer=nl.sbuf)
@@ -114,18 +196,10 @@ def lm_head_greedy(x, w):
     nisa.tensor_scalar(dst=nmx, data=mine[0:B, 0:1], op0=nl.multiply, operand0=-1.0)
     ex = nl.ndarray((B, Vm), dtype=nl.float32, buffer=nl.sbuf)
     nisa.activation_reduce(dst=ex, op=nl.exp, data=logits, bias=nmx, reduce_op=nl.add, reduce_res=mine[0:B, 2:3])
-
-    out = nl.ndarray((B, 3), dtype=nl.float32, buffer=nl.shared_hbm)
-    if nc == 1:
-        _finish(mine, None, out, B, s)
-        return out
-    other = nl.ndarray((B, 3), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.sendrecv(src=mine, dst=other, send_to_rank=1 - s, recv_from_rank=1 - s, pipe_id=0)
-    _finish(mine, other, out, B, s)
-    return out
+    return mine
 
 
-def _finish(mine, other, out, B, s):
+def _finish(mine, other, out, B, s, off=None):
     """Combine this core's (max, index, sum of exp) with the other core's and store (max, index, logsumexp)."""
     res = nl.ndarray((B, 3), dtype=nl.float32, buffer=nl.sbuf)
     if other is None:
@@ -156,5 +230,56 @@ def _finish(mine, other, out, B, s):
         nisa.tensor_tensor(dst=tot, data1=e[0:B, 0:1], data2=e[0:B, 1:2], op=nl.add)
         nisa.activation(dst=res[0:B, 2:3], op=nl.log, data=tot)
         nisa.tensor_tensor(dst=res[0:B, 2:3], data1=res[0:B, 2:3], data2=m, op=nl.add)
+    if off is not None:
+        nisa.tensor_tensor(dst=res[0:B, 1:2], data1=res[0:B, 1:2], data2=off, op=nl.add)
     if s == 0:
         nisa.dma_copy(dst=out, src=res, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+
+
+@nki.jit
+def greedy_pick(gathered, last_id):
+    """gathered [world, B * 3] fp32: every rank's (max logit, its global token id, logsumexp) for each row ->
+    token ids [B] int32 and their logprobs [B] fp32: sampling.greedy_sharded_logits' pick (the largest maximum, the
+    smallest id holding it, a row without a maximum takes last_id; logprob = maximum - logsumexp over the ranks)."""
+    W, B3 = gathered.shape
+    B = B3 // 3
+    _, nc, s = get_verified_program_sharding_info("greedy_pick", (0, 1))
+    # each column of the payload as [B, W] (row b on partition b), loaded on the two hardware queues
+    src = gathered.reshape((W, B, 3))
+    cols = []
+    for c, eng in ((0, nisa.engine.sync), (1, nisa.engine.scalar), (2, nisa.engine.sync)):
+        t = nl.ndarray((B, W, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=t, src=src[0:W, 0:B, c:c + 1].permute((1, 0, 2)), dge_mode=nisa.dge_mode.hwdge, engine=eng)
+        cols.append(t.reshape((B, W)))
+    vals, ids, lses = cols
+    best = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_reduce(dst=best, op=nl.maximum, data=vals, axis=1)
+    eq = nl.ndarray((B, W), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=eq, data=vals, op0=nl.equal, operand0=best)
+    # ids where the maximum is, last_id elsewhere: last_id + eq * (id - last_id), exact for ids below 2**24
+    m = nl.ndarray((B, W), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=m, data=ids, op0=nl.subtract, operand0=float(last_id))
+    nisa.tensor_tensor(dst=m, data1=m, data2=eq, op=nl.multiply)
+    nisa.tensor_scalar(dst=m, data=m, op0=nl.add, operand0=float(last_id))
+    tokf = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_reduce(dst=tokf, op=nl.minimum, data=m, axis=1)
+    # logsumexp over the ranks, shifted by their largest
+    lmx = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_reduce(dst=lmx, op=nl.maximum, data=lses, axis=1)
+    nlmx = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=nlmx, data=lmx, op0=nl.multiply, operand0=-1.0)
+    ex = nl.ndarray((B, W), dtype=nl.float32, buffer=nl.sbuf)
+    tot = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.activation_reduce(dst=ex, op=nl.exp, data=lses, bias=nlmx, reduce_op=nl.add, reduce_res=tot)
+    lp = nl.ndarray((B, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.activation(dst=lp, op=nl.log, data=tot)
+    nisa.tensor_tensor(dst=lp, data1=lp, data2=lmx, op=nl.add)
+    nisa.tensor_tensor(dst=lp, data1=best, data2=lp, op=nl.subtract)
+    tok = nl.ndarray((B, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=tok, src=tokf, engine=nisa.engine.vector)
+    tok_out = nl.ndarray((B,), dtype=nl.int32, buffer=nl.shared_hbm)
+    lp_out = nl.ndarray((B,), dtype=nl.float32, buffer=nl.shared_hbm)
+    if s == 0:
+        nisa.dma_copy(dst=tok_out.reshape((B, 1)), src=tok, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+        nisa.dma_copy(dst=lp_out.reshape((B, 1)), src=lp, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
+    return tok_out, lp_out
