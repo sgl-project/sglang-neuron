@@ -426,10 +426,9 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6):
         src = accs
         if OUT_BF16:
             # the output in x's dtype here (the graph's separate fp32 -> bf16 convert and its gap gone)
+            # the whole tile in one copy (a 1-partition access must start at a 32-aligned row)
             src = nl.ndarray((HP, OCH), dtype=x.dtype, buffer=nl.sbuf)
-            for b in range(2):
-                r = CW * b + a * T
-                nisa.tensor_copy(dst=src[r : r + T], src=accs[r : r + T], engine=nisa.engine.vector)
+            nisa.tensor_copy(dst=src, src=accs, engine=nisa.engine.vector)
         for b in range(2):
             r = CW * b + a * T
             nisa.dma_copy(dst=out[:, (2 * a + b) * OCH : (2 * a + b + 1) * OCH], src=src[r : r + T],
