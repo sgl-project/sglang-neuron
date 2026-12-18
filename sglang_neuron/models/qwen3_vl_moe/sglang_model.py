@@ -65,6 +65,11 @@ FUSED_ENV = "QWEN3_VL_MOE_FUSED_DECODE"
 # the routing filled (ops/moe/moe_cte_bf16.moe_experts_hybrid), from a second copy of the experts in that layout
 # (+1/TP of the experts' bytes per rank); the decode keeps its TP-sharded experts
 EP_PREFILL_ENV = "QWEN3_VL_MOE_EP_PREFILL"
+# opt-in on top of the fused decode: decode buckets of QWEN3_VL_MOE_LOWC_MIN_TOKENS (default 8) to 16 tokens run
+# moe_lowc_bf16 (each distinct expert loaded once for all tokens) instead of moe_block_tkg, from a packed copy of the
+# decode experts (+1.08x their bytes per rank); smaller buckets keep moe_block_tkg
+LOWC_ENV = "QWEN3_VL_MOE_LOWC_DECODE"
+LOWC_MIN_ENV = "QWEN3_VL_MOE_LOWC_MIN_TOKENS"
 
 
 # QWEN3_VL_VISION_TP=<n>: the vision tower runs tensor-parallel over groups of n consecutive ranks (n = 4: the four
@@ -127,6 +132,16 @@ class FusedExpertsMoE(SparseMoE):
 
         set_weight_loader(self.gate_up_weight, SafetensorsWeightLoader(transform=gate_up))
         set_weight_loader(self.down_weight, SafetensorsWeightLoader(transform=down))
+        self.lowc = (not self.prefill and os.environ.get(FUSED_ENV, "0") == "1"
+                     and os.environ.get(LOWC_ENV, "0") == "1")
+        if self.lowc:
+            from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import pack_expert_weights
+
+            _, hidden, _, _ = self.gate_up_weight.shape
+            width = hidden // 128 * 2 * rows + hidden // 2
+            self.lowc_weight = nn.Parameter(torch.empty(local, 128, width, dtype=self.gate_up_weight.dtype))
+            set_weight_loader(self.lowc_weight, SafetensorsWeightLoader(
+                transform=lambda sl, rank: pack_expert_weights(gate_up([sl[0]], rank), down([sl[1]], rank))))
         self.ep_prefill = os.environ.get(EP_PREFILL_ENV, "0") == "1"
         if self.ep_prefill:
             self._init_ep_prefill(hidden=self.gate_up_weight.shape[1], intermediate=intermediate)
@@ -200,6 +215,8 @@ class FusedExpertsMoE(SparseMoE):
             f"{dst}.router_weight": f"{src}.mlp.gate.weight",
             f"{dst}.gate_up_weight": [f"{src}.mlp.experts.gate_up_proj"],
             f"{dst}.down_weight": f"{src}.mlp.experts.down_proj",
+            **({f"{dst}.lowc_weight": [f"{src}.mlp.experts.gate_up_proj", f"{src}.mlp.experts.down_proj"]}
+               if self.lowc else {}),
             **({f"{dst}.gate_up_ep": [f"{src}.mlp.experts.gate_up_proj"],
                 f"{dst}.down_ep": f"{src}.mlp.experts.down_proj"} if self.ep_prefill else {}),
         }
@@ -227,9 +244,20 @@ class FusedBlockMoE(FusedExpertsMoE):
         from sglang_neuron.models.qwen3_vl_moe import selective
         from sglang_neuron.parallel import collectives as neuron_collectives
 
-        out = selective.fused_moe_block(x, gamma=self.norm.weight, eps=self.norm.eps, router_weight_t=self.router_weight,
-                                        gate_up=self.gate_up_weight, down=self.down_weight, top_k=self.top_k,
-                                        norm_topk_prob=self.norm_topk_prob)
+        if self.lowc and int(os.environ.get(LOWC_MIN_ENV, "8")) <= x.shape[0] <= 16 and self.top_k == 8 \
+                and self.norm_topk_prob:
+            from sglang_neuron.backend.stack import wrap_nki
+            from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import moe_lowc_bf16
+            from sglang_neuron.utils.hardware_config import get_logical_nc_config
+
+            # the bucket is static per graph: this branch is chosen when the graph is traced
+            out = wrap_nki(moe_lowc_bf16)[get_logical_nc_config()](
+                x, self.norm.weight.reshape(1, -1), self.router_weight, self.lowc_weight, eps=self.norm.eps)
+            out = out.to(x.dtype)
+        else:
+            out = selective.fused_moe_block(x, gamma=self.norm.weight, eps=self.norm.eps,
+                                            router_weight_t=self.router_weight, gate_up=self.gate_up_weight,
+                                            down=self.down_weight, top_k=self.top_k, norm_topk_prob=self.norm_topk_prob)
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
 
 
