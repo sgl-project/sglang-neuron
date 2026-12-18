@@ -426,10 +426,11 @@ def _blob_digest(name: str) -> str:
     return f"{parts[1]}:{parts[2]}" if len(parts) == 3 and parts[0] == "blobs" else name
 
 
-def image_layers(docs: dict, image_id: str) -> tuple:
+def image_layers(docs: dict, image_id: str, platform: str) -> tuple:
     """(the image's layer digests in order, its config) by the image id. Docker's own image store ids an image by its
     config's digest, which manifest.json names; the containerd image store by the digest of its OCI manifest or image
-    index, a blob of the save, whose linux/amd64 manifest names the config and the layers."""
+    index, a blob of the save, whose one manifest for ``platform`` (``os/architecture``, any variant) names the config
+    and the layers."""
     want = image_id.split(":", 1)[-1]
     for entry in docs.get("manifest.json") or []:
         config = norm(entry["Config"])
@@ -437,12 +438,13 @@ def image_layers(docs: dict, image_id: str) -> tuple:
             return [_blob_digest(norm(p)) for p in entry["Layers"]], docs.get(config) or {}
     doc = docs.get(f"blobs/sha256/{want}")
     if isinstance(doc, dict) and isinstance(doc.get("manifests"), list):
-        # an image index: its linux/amd64 image (an attestation manifest says unknown/unknown)
-        images = [m for m in doc["manifests"] if (m.get("platform") or {}).get("os") == "linux"
-                  and (m.get("platform") or {}).get("architecture") == "amd64"]
+        # an image index: its image of the audited platform (an attestation manifest says unknown/unknown)
+        os_name, _, architecture = platform.partition("/")
+        images = [m for m in doc["manifests"] if (m.get("platform") or {}).get("os") == os_name
+                  and (m.get("platform") or {}).get("architecture") == architecture]
         if len(images) == 1:
-            return image_layers(docs, images[0]["digest"])
-        raise ValueError(f"image index {image_id} holds {len(images)} linux/amd64 images, not one")
+            return image_layers(docs, images[0]["digest"], platform)
+        raise ValueError(f"image index {image_id} holds {len(images)} {platform} images, not one")
     if isinstance(doc, dict) and isinstance(doc.get("config"), dict) and isinstance(doc.get("layers"), list):
         config = docs.get(f"blobs/sha256/{doc['config']['digest'].split(':', 1)[-1]}") or {}
         return [layer["digest"] for layer in doc["layers"]], config
@@ -619,8 +621,8 @@ def scan(args) -> int:
     rules = Rules(args)
     base_layer_ids = set(filter(None, args.base_layers.split(",")))
     layers, docs = read_save(sys.stdin.buffer, base_layer_ids, rules)
-    base_ids, base_config = image_layers(docs, args.base_id)
-    rel_ids, rel_config = image_layers(docs, args.image_id)
+    base_ids, base_config = image_layers(docs, args.base_id, args.platform)
+    rel_ids, rel_config = image_layers(docs, args.image_id, args.platform)
     missing = [d for d in base_ids + rel_ids if d not in layers]
     if missing:
         raise ValueError(f"layer {missing[0]} is not in the saved tar (a truncated save?)")
@@ -902,6 +904,9 @@ def main(argv=None) -> int:
     s.add_argument("--base-id", required=True, help="the base image's id (docker image inspect -f {{.Id}})")
     s.add_argument("--image-id", required=True, help="the audited image's id")
     s.add_argument("--base-layers", default="", help="the base's layer digests, comma-separated (RootFS.Layers)")
+    s.add_argument("--platform", required=True,
+                   help="the images' os/architecture (docker image inspect -f {{.Os}}/{{.Architecture}}): the entry "
+                        "of an image index the scan reads")
     s.add_argument("--out", required=True, help="a directory for the lists and findings")
     s.add_argument("--forbid", action="append", default=[], help="a path no layer may hold (repeatable)")
     s.add_argument("--restrict", action="append", default=[],

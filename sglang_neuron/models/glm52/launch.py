@@ -317,15 +317,15 @@ def _toolchain_problems(environ) -> list:
                         f"({tc.imported_package}), whose version every cached NEFF is keyed on; put that package's "
                         "own neuronx-cc first on PATH")
     else:
-        problems.append(f"neuronx-cc {tc.neuronxcc_version} with nki {tc.nki} is not the released toolchain this "
-                        f"launch is validated on ({toolchains.released_names()}); install it")
+        problems.append(f"neuronx-cc {tc.neuronxcc_version} with nki {tc.nki} is not the pinned release's toolchain "
+                        f"({toolchains.released_names()}); install it")
     return problems
 
 
 def release_problems(environ) -> list:
     """[] when the launch's compiler, nki, torch-neuronx line and Neuron runtime and collectives libraries are the
-    pinned release's (release/neuron_sdk.toml), else one problem per part that is not. Both roles compile and run
-    on them, and every number the release states was measured on them."""
+    pinned release's (this machine's pin, neuron_sdk.pin()), else one problem per part that is not. Both roles
+    compile and run on them, and every number the release states was measured on them."""
     from sglang_neuron.release import neuron_sdk
 
     return (_toolchain_problems(environ) + neuron_sdk.torch_neuronx_problems()

@@ -19,8 +19,8 @@ class DecodeLaunchLayout:
     attention-TP group, and with it every DCP group, lies inside one node.
 
     ``runtime_env`` holds the Neuron runtime settings ``(name, value)`` every rank of the layout starts with in place of
-    its role's defaults (model_executor.runtime_init.runtime_defaults); a launch environment that sets one keeps its
-    value."""
+    its role's defaults (model_executor.runtime_init.runtime_defaults); a layout that declares none (GPT-OSS's) starts
+    with the role's defaults. A launch environment that sets one keeps its value."""
 
     name: str
     nnodes: int

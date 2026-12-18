@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | `giga/` | the Qwen3.5-397B-A17B giga kernels: the whole-model decode `qwen35_hybrid_multistep` (`multistep.py`; 45 GDN + 15 gated attention layers, MoE in every layer, the LM head and greedy argmax, the kv_cp decode), the chunked prefill stack (`prefill_stack.py`), the MTP verify and low-concurrency stacks, their layer bodies, the torch references the kernels and tests import and the library modules they import (`core/`) | the decode graph (`models/qwen35/graph.py`), through `ops/qwen35_giga.py` (`KERNEL_PACKAGE`) |
 | `serve/` | `qwen35_serve_prefill` (`serve_prefill.py`): one segment of prefill layers with per-layer weights over the prefill stack's layer body, writing the attention KV into the decode's pool, and its paged chunk mode | the prefill graph, through `ops/qwen35_giga.py` (`PREFILL_MODULE`) |
-| `weights/` | the kernel packer `pack_model.py` (the per-rank stacked operands of `qwen35_hybrid_multistep(per_layer_weights=True)`) | `tests/unit/models/qwen35/test_weights.py` reads its `Layout` for the kernel operand shapes. The server does not read its output: `models/qwen35/weights.py` reads the serving pack of `tools/qwen35/build_pack` |
+| `weights/` | the kernel packer `pack_model.py` (the per-rank stacked operands of `qwen35_hybrid_multistep(per_layer_weights=True)`) | The server does not read its output: `models/qwen35/weights.py` reads the serving pack of `tools/qwen35/build_pack` |
 | `__init__.py`, `manifests.py` | this package, and the copies' file manifests | |
 
 The kernels run at one rank per physical NeuronCore (LNC1).
@@ -22,13 +22,12 @@ serving image's `nkilib`, imported by absolute name; the compile cache's digest 
 `serve/serve_prefill.py` from the fork's prefill serving module (its module docstring lists the adaptation).
 
 They are maintained here, not refreshed from elsewhere: each copy's `MANIFEST.json` records every file's sha256,
-`tests/unit/models/qwen35/test_kernel_manifests.py` holds the copies to it (and checks that the compile cache's kernel
-sources cover them), and every change since the fork is listed below. After an edit, list it here and rewrite the
+`python -m sglang_neuron.models.qwen35.kernels.manifests --check` holds the copies to it, and every change since the fork is listed below. After an edit, list it here and rewrite the
 manifest (`python -m sglang_neuron.models.qwen35.kernels.manifests --write <giga|serve|weights>`).
 
 Until this package, the kernels lived outside the plugin package in a top-level `kernels/qwen35/` tree, vendored by a
-script from a kernel library checkout plus the patch files below; the tree also held the library's harness tests
-(`tests/`), the persistence probes (`probes/`) and the per-layer GDN kernels of the dense host (`gdn/`). Nothing in the
+script from a kernel library checkout plus the patch files below; the tree also held the library's harness, the persistence
+probes (`probes/`) and the per-layer GDN kernels of the dense host (`gdn/`). Nothing in the
 plugin runs those, so they are not carried here: they stay in this repository's history (the commit that moved the
 kernels here deletes them).
 
@@ -74,6 +73,7 @@ Files are named by their path here. They serve the radix prefix cache and chunke
 | move | every file | the files moved from `kernels/qwen35/` into this package (layout above): `giga/attn_prefill.py` imports `.core.attention.attention_cte` (was `...core`), `serve/serve_prefill.py` imports `..giga.prefill_stack` (was `sglang_neuron.kernels.qwen35.giga.models.qwen35.prefill_stack`); `giga/__init__.py`'s docstring. No kernel arithmetic, kernel name or environment variable name changed. | inside the plugin package the compile cache's kernel digest covers the kernels and the wheel ships them |
 | perf text | `giga/attn_decode.py`, `giga/attn_prefill.py`, `giga/core/attention/attention_cte.py`, `giga/gdn_decode.py`, `giga/gdn_prefill.py`, `giga/layer_decode.py`, `giga/lowc_layer.py`, `giga/moe_compact.py`, `giga/moe_experts_mx.py`, `giga/moe_prefill.py`, `giga/multistep.py`, `giga/verify_moe.py`, this file | the comments and docstrings no longer state measured performance numbers (times, rates, speedups, measured run results); each keeps its reason without the number. No code changed, and every line stays where it was. | review: no performance numbers in the repository text |
 | comments | `giga/attn_decode.py`, `giga/core/attention/attention_cte.py`, `giga/core/utils/allocator.py`, `giga/core/utils/kernel_helpers.py`, `giga/gdn_decode.py`, `giga/gdn_decode_torch.py`, `giga/gdn_prefill.py`, `giga/gdn_prefill_torch.py`, `giga/gdn_verify.py`, `giga/layer_decode.py`, `giga/lowc_layer.py`, `giga/moe_lowc.py`, `giga/moe_prefill.py`, `giga/multistep.py`, `giga/prefill_stack.py`, `serve/serve_prefill.py`, `weights/pack_model.py`, this file | the comments and docstrings no longer state internal references (development branches, PR numbers, run and test names, test tools, design notes and test files that are not in this repository) or the history of experiments; they name the current files, functions and commands, or describe them in generic terms, and some typos are fixed. The `QWEN35_LOWC_DGATHER` comment in `giga/moe_lowc.py` states what the path supports, and `giga/core/utils/kernel_helpers.py` loses two commented-out functions. No code changed: only comment and docstring lines changed, and some of them moved. | review: no internal references or experiment history in the repository text |
+| release text | `giga/core/utils/kernel_helpers.py`, `giga/core/attention/attention_cte.py` | the `is_trn3_b1` docstring and an `attention_cte` comment name only released targets; comments only. | the 0.2.0 public release |
 
 Earlier edits, at vendoring: the imports of library modules that the image's nkilib provides with the same bytes name
 `nkilib.` instead of the relative path. The comments in `weights/pack_model.py` refer to the fork's accuracy
@@ -93,9 +93,7 @@ padding rows; `per_layer_weights=True` reads stacked per-layer weights. The pers
 the chunked prefill, and `serve/serve_prefill.py` the segment the plugin serves. Weight layout: `weights/pack_model.py`
 writes the per-rank stacked operands of `qwen35_hybrid_multistep(per_layer_weights=True)`.
 
-## Tests
+## Checks
 
-`tests/unit/models/qwen35/` runs on CPU: the manifests and compile-cache coverage (`test_kernel_manifests.py`), the
-packer's layout (`test_weights.py`) and the prefill torch references (`test_prefix.py`). The kernels' device gates are
-the served pair's e2e test (`tests/e2e/models/qwen35/disaggregated/test_accuracy.py`) and the `tools/kernels/` compile
-probes.
+`python -m sglang_neuron.models.qwen35.kernels.manifests --check` holds the copies to their manifests, and the
+`tools/kernels/` compile probes compile the kernels.

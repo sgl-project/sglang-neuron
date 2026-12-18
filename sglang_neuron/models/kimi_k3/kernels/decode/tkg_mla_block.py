@@ -48,6 +48,7 @@ import nki.isa as nisa
 import nki.language as nl
 
 from .utils.kernel_assert import kernel_assert
+from .utils.nki_compat import PARTITION_STEP_ACCESS
 from .common import (
     StateParts,
     dma_priority,
@@ -6172,7 +6173,8 @@ def _own_rows_ahead(cur_rows, rows, heads, weight, tag, sb):
         count = len(block_rows)
         step = block_rows[1] - block_rows[0] if count > 1 else 1
         columns = slice((first // quads) * _KV_LORA, (first // quads + 1) * _KV_LORA)
-        if step > 0 and all(later - row == step for row, later in zip(block_rows, block_rows[1:])):
+        uniform = step > 0 and all(later - row == step for row, later in zip(block_rows, block_rows[1:]))
+        if PARTITION_STEP_ACCESS and uniform:
             nisa.dma_copy(
                 dst=own_tile[0 : _OWN_ROW_QUADRANT * (count - 1) + 1 : _OWN_ROW_QUADRANT, columns],
                 src=cur_rows[block_rows[0] : block_rows[-1] + 1 : step, 0:_KV_LORA],
@@ -6889,7 +6891,8 @@ def _own_rows_p2(cur_rows, rows, q_rows, tag, sb, keep=False):
             count = len(block_rows)
             step = block_rows[1] - block_rows[0] if count > 1 else 1
             columns = slice(block * _KV_LORA, (block + 1) * _KV_LORA)
-            if step > 0 and all(later - row == step for row, later in zip(block_rows, block_rows[1:])):
+            uniform = step > 0 and all(later - row == step for row, later in zip(block_rows, block_rows[1:]))
+            if PARTITION_STEP_ACCESS and uniform:
                 load = nisa.dma_copy(
                     dst=seq_tile[0 : _OWN_ROW_QUADRANT * (count - 1) + 1 : _OWN_ROW_QUADRANT, columns],
                     src=cur_rows[block_rows[0] : block_rows[-1] + 1 : step, 0:_KV_LORA],
@@ -6963,7 +6966,8 @@ def _own_rows_stack_p2(cur_rows, rows, q_rows, tag, sb, keep=False):
             block_rows = seq_rows[period * _OWN_STACK_ROWS : (period + 1) * _OWN_STACK_ROWS]
             step = block_rows[1] - block_rows[0]
             columns = slice(period * _KV_LORA, (period + 1) * _KV_LORA)
-            if step > 0 and all(later - row == step for row, later in zip(block_rows, block_rows[1:])):
+            uniform = step > 0 and all(later - row == step for row, later in zip(block_rows, block_rows[1:]))
+            if (PARTITION_STEP_ACCESS or step == 1) and uniform:
                 load = nisa.dma_copy(
                     dst=seq_tile[0:_OWN_STACK_ROWS, columns],
                     src=cur_rows[block_rows[0] : block_rows[-1] + 1 : step, 0:_KV_LORA],

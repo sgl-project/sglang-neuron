@@ -25,8 +25,9 @@ from sglang_neuron.models.glm52.layout.prefill import pipeline
 #: The served split of the 78 decoder layers over the four stages (SGLANG_PP_LAYER_PARTITION at PP4); every stage
 #: starts on a full indexer layer.
 STAGE_PARTITION = (18, 20, 20, 20)
-#: The served split over sixteen stages (SGLANG_PP_LAYER_PARTITION at PP16): stages of five layers, most starting on a shared indexer
-#: layer, whose GK stack takes the top-k picks of the stage before (``picks_in``), as a GLM_GK_PP_PICKS stage does.
+#: The served split over sixteen stages (SGLANG_PP_LAYER_PARTITION at PP16): stages of five layers, most starting on a
+#: shared indexer layer, whose GK stack takes the top-k picks of the stage before (``picks_in``), as a GLM_GK_PP_PICKS
+#: stage does.
 PP16_PARTITION = (3,) + (5,) * 15
 #: Tokens one rank keeps of each virtual page, in order: the kernel's cp_interleave (the 32-token block the measured
 #: stages run). Rank r owns the r-th run of CP_INTERLEAVE tokens of every cp x CP_INTERLEAVE.
@@ -146,9 +147,10 @@ class StageLayout:
         return tuple(self.start_layer + i for g in self.groups for i in g.full)
 
     def kv_layer_names(self, mtp: bool = False) -> tuple[str, ...]:
-        """Every PD KV region's layer name, in the order a decode pairs them by layer: each MLA cache, then each indexer key cache, in global layer
-        order. With ``mtp`` (a prefill for a decode that drafts, pd.placement.PD_MTP_ENV) the last stage's MTP layer
-        comes last in each kind, where a drafting decode's MTP entries pair with them; else they stay on the device."""
+        """Every PD KV region's layer name, in the order a decode pairs them by layer: each MLA cache, then each
+        indexer key cache, in global layer order. With ``mtp`` (a prefill for a decode that drafts,
+        pd.placement.PD_MTP_ENV) the last stage's MTP layer comes last in each kind, where a drafting decode's MTP
+        entries pair with them; else they stay on the device."""
         mla = [f"layers.{g}.self_attn" for g in range(self.start_layer, self.end_layer)]
         keys = [f"layers.{g}.self_attn.indexer" for g in self.full_layers]
         if mtp and self.mtp_rows:

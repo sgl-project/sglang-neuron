@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sglang-neuron"
-version = "0.1.0"
+version = "0.2.0"
 description = "AWS Neuron (Trainium) platform plugin for SGLang"
 # the wheel's License-Expression and licence file (PEP 639), which licence scanners read
 license = "Apache-2.0"
@@ -31,9 +31,9 @@ neuron_diffusion_pipelines = "sglang_neuron.diffusion.plugin:register"
 include = ["sglang_neuron", "sglang_neuron.*"]
 
 [tool.setuptools.package-data]
-# the data files the plugin reads at run time, in whichever package holds them: the Neuron SDK pin
-# (release/neuron_sdk.toml), the giga-kernel decode's DMA order, the expert placements and the upstream SGLang source
-# pins (sglang_patches/upstream_pins.json)
+# the data files the plugin reads at run time, in whichever package holds them: the Neuron SDK pins
+# (release/neuron_sdk.toml and neuron_sdk_arm64.toml), the giga-kernel decode's DMA order, the expert placements and
+# the upstream SGLang source pins (sglang_patches/upstream_pins.json)
 "*" = ["*.json", "*.toml"]
 
 [tool.setuptools.exclude-package-data]

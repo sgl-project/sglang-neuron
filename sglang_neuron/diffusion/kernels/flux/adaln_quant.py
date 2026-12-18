@@ -84,6 +84,8 @@ class AdaLNQuantKernelArgs(nl.NKIObject):
         round_gated_product (bool): Round ``gate * hidden`` to the compute dtype before the
             residual add, as a separate compute-dtype multiply and add would.
         fold_mul (bool): RMSNorm without a residual folds ``* mul`` into the norm.
+        uint8_out (bool): ROW quant only: the packed ``[..., H + 4]`` output is a uint8 tensor holding the FP8 and
+            scale bytes, for a framework without the FP8 dtype (torch on Trn2); a caller views it as FP8.
     """
 
     norm_type: NormType = NormType.LAYER_NORM
@@ -93,6 +95,7 @@ class AdaLNQuantKernelArgs(nl.NKIObject):
     fold_rows: bool = False
     round_gated_product: bool = False
     fold_mul: bool = True
+    uint8_out: bool = False
 
     def __post_init__(self):
         kernel_assert(
@@ -110,6 +113,10 @@ class AdaLNQuantKernelArgs(nl.NKIObject):
             f"Lower bound must be non-negative but got {self.lower_bound}",
         )
         kernel_assert(self.eps >= 0, f"Epsilon must be non-negative but got {self.eps}")
+        kernel_assert(
+            not self.uint8_out or self.quantization_type == QuantizationType.ROW,
+            "uint8_out needs ROW quantization",
+        )
 
     def needs_rms_norm(self) -> bool:
         return self.norm_type == NormType.RMS_NORM
@@ -203,7 +210,12 @@ def adaln_quant_kernel(
         out_dtype = hidden.dtype
 
     out_tensor_proc_shape = _collapse_shape_major_dimensions(out_tensor_shape)
-    out_tensor_hbm = nl.ndarray(out_tensor_shape, dtype=out_dtype, buffer=nl.shared_hbm)
+    if kargs.uint8_out:
+        out_tensor_hbm = nl.ndarray(out_tensor_shape, dtype=nl.uint8, buffer=nl.shared_hbm)
+        out_tensor_hbm_view = out_tensor_hbm.view(out_dtype).reshape(out_tensor_proc_shape)
+    else:
+        out_tensor_hbm = nl.ndarray(out_tensor_shape, dtype=out_dtype, buffer=nl.shared_hbm)
+        out_tensor_hbm_view = out_tensor_hbm.reshape(out_tensor_proc_shape)
 
     # Fused gated residual add: the un-normalized ``residual + gate * hidden`` sum is stored to its
     # own bf16 HBM output (the block's carried residual) alongside the normalized/quantized output.
@@ -214,7 +226,6 @@ def adaln_quant_kernel(
     )
 
     in_tensor_hbm_view = hidden.reshape(tensor_proc_shape)
-    out_tensor_hbm_view = out_tensor_hbm.reshape(out_tensor_proc_shape)
 
     residual_hbm_view = None
     if residual != None:
@@ -257,6 +268,63 @@ def adaln_quant_kernel(
 def _collapse_shape_major_dimensions(shape: tuple[int, ...]) -> tuple[int, int]:
     """Collapse all dimensions except the last into a single outer dimension."""
     return (math.prod(shape[:-1]), shape[-1])
+
+
+def adaln_epilogue(
+    kargs: AdaLNQuantKernelArgs,
+    hidden: nl.NkiTensor,
+    mul: nl.NkiTensor,
+    add: nl.NkiTensor,
+    out: nl.NkiTensor,
+    residual: nl.NkiTensor,
+    gate: nl.NkiTensor,
+    residual_out: nl.NkiTensor,
+    row_sum=None,
+    width: int = None,
+    row_indices: nl.NkiTensor = None,
+) -> None:
+    """:func:`adaln_quant_kernel`'s pipeline on HBM the caller already owns, for kernels that run it
+    as an epilogue (FGCC's reduce-scatter fuses the AdaLN that follows it; see ``kernels/fgcc.py``).
+
+    ``hidden`` is ``[rows, H]``; every other tensor is a view of the same rows (``mul`` / ``add`` /
+    ``gate`` may instead be one ``[H]`` or ``[1, H]`` vector for all of them, or with ``row_indices``
+    a table, as in :func:`adaln_quant_kernel`). Rows are independent, so the caller is free to split
+    them over its LNC programs. Quantization is not supported here: an epilogue's consumer is the
+    next op in the caller's graph, not a quantized projection.
+
+    A caller holding only some of each row's columns (such as one LNC program's) passes ``row_sum``,
+    which maps a token tile's per-row RMSNorm sum of squares over those columns (``[128, 1]`` fp32,
+    its row count and the tile's index) to the whole row's, and ``width``, the whole row's columns.
+    """
+    kernel_assert(
+        kargs.quantization_type == QuantizationType.NONE,
+        f"{kargs.quantization_type.name} quantization is not supported in an AdaLN epilogue",
+    )
+    processing_shape = _collapse_shape_major_dimensions(hidden.shape)
+    tile_info = build_adaln_quant_tile_info(processing_shape)
+    constants = build_adaln_quant_constants(
+        tile_info, kargs.eps, processing_shape, input_dtype=hidden.dtype
+    )
+    _validate_kernel_input(hidden, mul, add, constants, residual, gate, row_indices)
+    kernel_assert(
+        row_sum == None or not kargs.needs_normalization() or kargs.needs_rms_norm(),
+        "row_sum exchanges RMSNorm's sum of squares only",
+    )
+    _adaln_quant_single_core_kernel(
+        kargs,
+        tile_info,
+        constants,
+        hidden,
+        mul,
+        add,
+        out,
+        residual_hbm=residual,
+        gate_hbm=gate,
+        residual_out_hbm=residual_out,
+        row_sum=row_sum,
+        width=width,
+        row_indices_hbm=row_indices,
+    )
 
 
 def _validate_kernel_input(
@@ -382,7 +450,7 @@ def _load_rows_tile(
     nisa.dma_copy(
         dst=rows_sbuf[0:num_p, 0:proc],
         src=rows_hbm.ap(
-            pattern=[[proc, num_p], [1, proc]],
+            pattern=[[rows_hbm.strides[0], num_p], [1, proc]],
             offset=0,
             vector_offset=index_sbuf.ap(pattern=[[1, num_p], [1, 1]], offset=0),
             indirect_dim=0,
@@ -407,6 +475,8 @@ def _normalize_tile(
     scratch_sbuf: nl.NkiTensor,
     stat_b_sbuf: nl.NkiTensor,
     mul_tile_sbuf: nl.NkiTensor = None,
+    row_sum=None,
+    width: int = None,
 ) -> None:
     """Normalize a tile (LayerNorm or RMSNorm) along the free (hidden) dim into ``out_tile_sbuf``.
 
@@ -428,6 +498,8 @@ def _normalize_tile(
         stat_b_sbuf (nl.NkiTensor): ``[ODT, 1]`` per-partition scalar scratch (RMSNorm ``inv_rms``).
         mul_tile_sbuf (nl.NkiTensor): ``[ODT, H]`` broadcast or per-row ``mul`` (RMSNorm only), or
             ``None``.
+        row_sum, width: RMSNorm over a row of ``width`` columns of which the tile holds some; see
+            :func:`adaln_epilogue`.
     """
     outer_offset = tile_info.outer_tile_size * outer_tile_num
     num_p = min(tile_info.outer_tile_size, constants.outer_dim_size - outer_offset)
@@ -460,13 +532,15 @@ def _normalize_tile(
             reduce_res=stat_b_sbuf[0:num_p, 0:1],
             scale=1.0,
         )
-        # inv_rms = rsqrt(sum_sq / H + eps).
+        if row_sum != None:
+            stat_b_sbuf = row_sum(stat_b_sbuf, num_p, outer_tile_num)
+        # inv_rms = rsqrt(sum_sq / H + eps), H the whole row's width.
         nisa.activation(
             dst=stat_b_sbuf[0:num_p, 0:1],
             op=nl.rsqrt,
             data=stat_b_sbuf[0:num_p, 0:1],
             bias=constants.eps_bias_sbuf[0:num_p, 0:1],
-            scale=constants.inv_proc_dim,
+            scale=constants.inv_proc_dim if width == None else 1.0 / width,
         )
         # xhat = x * inv_rms, or (x * mul) * inv_rms, as one full-row op (in the compute dtype).
         nisa.tensor_scalar(
@@ -894,6 +968,8 @@ def _adaln_quant_single_core_kernel(
     gate_hbm: nl.NkiTensor = None,
     residual_out_hbm: nl.NkiTensor = None,
     row_indices_hbm: nl.NkiTensor = None,
+    row_sum=None,
+    width: int = None,
 ) -> None:
     """Process every outer (token) tile: fuse gated residual add, normalize, modulate, quantize, store.
 
@@ -1047,6 +1123,8 @@ def _adaln_quant_single_core_kernel(
                 scratch_sbuf,
                 stat_b_sbuf,
                 mul_tile_sbuf=mul_tile_sbuf if mul_in_norm else None,
+                row_sum=row_sum,
+                width=width,
             )
 
         _modulate_tile(

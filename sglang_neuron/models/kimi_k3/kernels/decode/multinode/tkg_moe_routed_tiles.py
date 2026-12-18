@@ -70,6 +70,7 @@ import nki.language as nl
 
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import div_ceil
+from ..utils.nki_compat import PARTITION_STEP_ACCESS, quadrant_pairs
 from ..tkg_moe import LATENT_SIZE, SITU_BETA, SITU_LINEAR_BETA
 
 TILE_WIDTHS = (768, 384, 192, 96)
@@ -302,6 +303,68 @@ def _expert_source(stack: nl.NkiTensor, expert, pattern: list, offset: int) -> n
     return stack.ap(pattern=pattern, offset=offset, scalar_offset=expert, indirect_dim=0)
 
 
+def _scale_row_loads(
+    dst: nl.NkiTensor, first: int, groups: int, cols, stack: nl.NkiTensor, expert, row_elems: int, offset: int,
+    engine, name: str,
+) -> list:
+    """The loads of E8M0 rows 0 .. ``groups`` - 1 of expert ``expert`` of the stack (row g at element ``offset + g *
+    row_elems``) to partition ``first + 32 (g // 4) + g % 4`` of ``dst``, columns ``cols``: one DMA for each row r of a
+    quadrant over the quadrants, or, where nki takes no partition step (``PARTITION_STEP_ACCESS``), one DMA for each
+    quadrant over its neighboring partitions, or, for a runtime expert id (hardware DGE) and whole quadrants, one DMA
+    for each pair of rows r, r + 1 over the quadrants (``nki_compat.quadrant_pairs``). The same bytes go to the same
+    partitions."""
+    loads = []
+    if not PARTITION_STEP_ACCESS and not isinstance(expert, int) and groups % _SCALE_ROWS == 0:
+        quadrants = groups // _SCALE_ROWS
+        for row in range(0, _SCALE_ROWS, 2):
+            loads.append(
+                _dma(
+                    quadrant_pairs(dst, first + row, quadrants, cols),
+                    _expert_source(
+                        stack,
+                        expert,
+                        [[_SCALE_ROWS * row_elems, quadrants], [row_elems, 2], [1, row_elems]],
+                        offset + row * row_elems,
+                    ),
+                    engine,
+                    f"{name}p{row}",
+                    expert=expert,
+                )
+            )
+        return loads
+    if PARTITION_STEP_ACCESS:
+        for row in range(min(_SCALE_ROWS, groups)):
+            quadrants = len(range(row, groups, _SCALE_ROWS))
+            partition = first + row
+            loads.append(
+                _dma(
+                    dst[partition : partition + (quadrants - 1) * _QUADRANT + 1 : _QUADRANT, cols],
+                    _expert_source(
+                        stack, expert, [[_SCALE_ROWS * row_elems, quadrants], [1, row_elems]], offset + row * row_elems
+                    ),
+                    engine,
+                    f"{name}{row}",
+                    expert=expert,
+                )
+            )
+        return loads
+    for quadrant in range(div_ceil(groups, _SCALE_ROWS)):
+        rows = min(_SCALE_ROWS, groups - quadrant * _SCALE_ROWS)
+        partition = first + quadrant * _QUADRANT
+        loads.append(
+            _dma(
+                dst[partition : partition + rows, cols],
+                _expert_source(
+                    stack, expert, [[row_elems, rows], [1, row_elems]], offset + quadrant * _SCALE_ROWS * row_elems
+                ),
+                engine,
+                f"{name}q{quadrant}",
+                expert=expert,
+            )
+        )
+    return loads
+
+
 LOADS_SKIP_OOB = True
 """The expert loads with a runtime expert id skip their DMAs when the id lies past the stack (``oob_mode`` skip):
 the buffers keep the expert loaded before, so a skip id (``_stack_skip_id`` of the served loop: E_L for a stack of
@@ -356,19 +419,13 @@ def load_tile_weights(
             expert=expert,
         )
     ]
-    # E8M0 row 4q + r goes to partition 32q + r: one DMA for each r over the 4 quadrants.
-    for row in range(_SCALE_ROWS):
-        loads.append(
-            _dma(
-                weights["gate_up_s"][row : row + 3 * _QUADRANT + 1 : _QUADRANT, 0:cols],
-                _expert_source(
-                    gate_up_scale, expert, [[_SCALE_ROWS * cols, _PMAX // _QUADRANT], [1, cols]], row * cols
-                ),
-                engine,
-                f"{name}_load_gate_up_s{row}",
-                expert=expert,
-            )
+    # E8M0 row 4q + r goes to partition 32q + r.
+    loads.extend(
+        _scale_row_loads(
+            weights["gate_up_s"], 0, _SCALE_ROWS * (_PMAX // _QUADRANT), slice(0, cols), gate_up_scale, expert, cols, 0,
+            engine, f"{name}_load_gate_up_s",
         )
+    )
     for index, tile in enumerate(plan.down_tiles):
         if "tail_s" in weights and index == len(plan.down_tiles) - 1:
             loads.extend(_load_row_tiled_tail(weights, down, down_scale, expert, tile, index, engine, name))
@@ -386,23 +443,12 @@ def load_tile_weights(
             )
         )
         groups, first_group = tile.rows // _BLOCK_ROWS, tile.first // MX_BLOCK
-        for row in range(min(_SCALE_ROWS, groups)):
-            quadrants = len(range(row, groups, _SCALE_ROWS))
-            first = down_offset + row
-            loads.append(
-                _dma(
-                    down_scales[first : first + (quadrants - 1) * _QUADRANT + 1 : _QUADRANT, tile_cols],
-                    _expert_source(
-                        down_scale,
-                        expert,
-                        [[_SCALE_ROWS * LATENT_SIZE, quadrants], [1, LATENT_SIZE]],
-                        (first_group + row) * LATENT_SIZE,
-                    ),
-                    engine,
-                    f"{name}_load_down_s{index}_{row}",
-                    expert=expert,
-                )
+        loads.extend(
+            _scale_row_loads(
+                down_scales, down_offset, groups, tile_cols, down_scale, expert, LATENT_SIZE,
+                first_group * LATENT_SIZE, engine, f"{name}_load_down_s{index}_",
             )
+        )
     return loads
 
 
@@ -1072,19 +1118,12 @@ def load_packed_weights(
         _SCALE_ROWS * (slot % _SCALE_ROWS),
         slice((slot // _SCALE_ROWS) * cols, (slot // _SCALE_ROWS + 1) * cols),
     )
-    for row in range(_SCALE_ROWS):
-        first = offset + row
-        loads.append(
-            _dma(
-                weights["gate_up_s"][first : first + 3 * _QUADRANT + 1 : _QUADRANT, scale_cols],
-                _expert_source(
-                    gate_up_scale, expert, [[_SCALE_ROWS * cols, _PMAX // _QUADRANT], [1, cols]], row * cols
-                ),
-                engine,
-                f"{name}_load_gate_up_s{row}",
-                expert=expert,
-            )
+    loads.extend(
+        _scale_row_loads(
+            weights["gate_up_s"], offset, _SCALE_ROWS * (_PMAX // _QUADRANT), scale_cols, gate_up_scale, expert, cols,
+            0, engine, f"{name}_load_gate_up_s",
         )
+    )
     lo, hi = slot * plan.rows, (slot + 1) * plan.rows
     for group in range(lo // _PMAX, (hi - 1) // _PMAX + 1):
         first, last = max(lo, group * _PMAX), min(hi, (group + 1) * _PMAX)

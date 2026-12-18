@@ -851,15 +851,15 @@ def _attention_const_max_hbm_acc(
     """Partial attention with the cross-step accumulator in HBM, the Q-block loop optionally rolled.
 
     Same math as _attention_const_max_partial; the ring driver uses it at inference whenever the
-    SBUF accumulators do not fit next to a resident K/V pair or the Q-block loop is rolled (10
-    heads at 9450 or 21105 tokens/rank). Each Q-block's [Σ P·V | Σ P·1] accumulator persists
-    across ring steps in HBM, and every fold DMAs it into a fixed SBUF staging tile and back: ring
-    step 0 writes it, later steps read-add-write it, and the last step normalizes it and writes the
-    output instead (so there is no separate normalize pass). Keeping the accumulators out of SBUF
-    (~54 MB per core at 21105 tokens/rank, ~24 MB at 9450) needs no head chunking, and leaves SBUF
-    for each head's K and [V|1]: when one head's pair fits (_resident_kv_fits), it is loaded once
-    per head per ring step and every Q-block reads it from SBUF instead of re-streaming the step's
-    K/V from HBM.
+    SBUF accumulators do not fit next to a resident K/V pair (on trn3, nor alone in one head chunk)
+    or the loop is rolled (21105 tokens/rank; 9450 on trn2). Each Q-block's [Σ P·V | Σ P·1]
+    accumulator persists across ring steps in HBM, and every fold DMAs it into a fixed SBUF staging
+    tile and back: ring step 0 writes it, later steps read-add-write it, and the last step
+    normalizes it and writes the output instead (so there is no separate normalize pass). Keeping
+    the accumulators out of SBUF (~54 MB per core at 21105 tokens/rank, ~24 MB at 9450) needs no
+    head chunking, and leaves SBUF for each head's K and [V|1]: when one head's pair fits
+    (_resident_kv_fits), it is loaded once per head per ring step and every Q-block reads it from
+    SBUF instead of re-streaming the step's K/V from HBM.
 
     Shapes whose fully unrolled trace would overflow the BIR body (see choose_q_group) roll the
     Q-block loop. The nl.fori_loop body is traced once, so a Q-block's position is a runtime value

@@ -1439,16 +1439,23 @@ def ring_attention_const_max_fwd(
 
     # Where to keep the cross-ring-step accumulator. In SBUF when every owned head's accumulator fits
     # next to one head's resident K and [V|1] (10 heads at 4095 tokens/rank): then each fold is one
-    # PSUM->SBUF op. Otherwise in HBM (_attention_const_max_hbm_acc, 10 heads at 9450 or 21105
-    # tokens/rank), which leaves SBUF for the resident K/V and needs no head chunking, so the ring
-    # runs once over all heads. Training (LSE output) keeps the SBUF accumulator, chunked by heads
-    # if needed, without resident K/V.
+    # PSUM->SBUF op. On trn3, also in SBUF, with K/V streamed, when the owned accumulators alone fit
+    # one chunk (10 heads at 8449 to 10112 tokens/rank, so 9450): the static HBM path returns
+    # different outputs for the same inputs there. Otherwise in HBM (_attention_const_max_hbm_acc:
+    # the rolled path, and every other non-resident shape), which leaves SBUF for the resident K/V
+    # and needs no head chunking, so the ring runs once over all heads. Training (LSE output) keeps
+    # the SBUF accumulator, chunked by heads if needed, without resident K/V.
     sbuf_resident_kv = (
         not training
         and not rolled
         and _sbuf_acc_fits_resident_kv(max_owned, num_token_groups, head_dim, seq_padded)
     )
-    hbm_acc = not training and not sbuf_resident_kv
+    sbuf_streamed_acc = (
+        nisa.get_nc_version() >= nisa.nc_version.gen4
+        and not rolled
+        and max_owned <= heads_per_chunk
+    )
+    hbm_acc = not training and not sbuf_resident_kv and not sbuf_streamed_acc
     if hbm_acc:
         # The accumulator is in HBM, so the SBUF budget no longer limits the heads per chunk.
         chunk_width = batch_heads

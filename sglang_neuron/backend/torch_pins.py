@@ -8,8 +8,8 @@ it wraps is the one it was written against, and refuses another. The direct subm
 skips dynamo's frame and AOTAutograd's runtime wrapper, whose behaviour is the whole torch build's rather than one
 function's, so it checks ``torch.version.git_version`` against TORCH_GIT_VERSION. The torch-neuronx methods the
 executor binding cache and the direct submit wrap are pinned by md5 in those modules, against TORCH_NEURONX_BUILD, the
-build the release pin names as its torch-neuronx deviation. Both builds are read from the release pin
-(release/neuron_sdk.toml), so no version is written here.
+torch-neuronx build the release pin names. Both builds are read from this machine's release pin
+(release/neuron_sdk.toml or release/neuron_sdk_arm64.toml), so no version is written here.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from sglang_neuron.release import neuron_sdk
 
 TORCH_GIT_VERSION = neuron_sdk.pin().torch_git_version
 TORCH = f"torch {neuron_sdk.pin().torch_version} ({TORCH_GIT_VERSION[:8]})"
-TORCH_NEURONX_BUILD = neuron_sdk.pin().deviations["torch-neuronx"].version
+TORCH_NEURONX_BUILD = neuron_sdk.pin().torch_neuronx_build
 
 # wrapped function -> {md5 of its dedented source: where that source comes from}
 SOURCES = {

@@ -80,7 +80,7 @@ IDX_TOPK_MAX_CALL_N = 32768
 """The widest local key range one indexer select ranks; a wider shard is ranked in chunks of this width
 (``local_topk_chunked``) and the local selects assert it (``assert_topk_call_n``). It is the local stage's chunk width,
 not the device's limit: the merges above it rank wider sets in one select (36,864 in the 1M prefill, 40,960 in the 1M
-MTP draft), which ``tests/e2e/kernels/test_wide_topk_collectives.py`` checks on hardware.
+MTP draft), checked on hardware.
 """
 
 

@@ -6,16 +6,18 @@
 # much free space there. The script writes only its results in --out (the lists, the reports, the plugin it copies
 # out, the SDK check it copies in); the only containers it starts run with no network and are removed.
 #
-# usage: tools/audit_release_image.sh <image> [--base <image>] [--out <dir>] [--names <file>] [--forbid <path>]...
-#            [--require <path>]... [--own-only <path>]... [--leftover <regex>]... [--allow-source <path>]...
-#            [--hash-under <path>]... [--adds-only] [--layer-prefix] [--same-config] [--same-config-except <label>]...
-#            [--base-content] [--flattened] [--no-plugin] [--no-nixl]
+# usage: tools/audit_release_image.sh <image> [--base <image>] [--out <dir>] [--names <file>] [--pin <file>]
+#            [--forbid <path>]... [--require <path>]... [--own-only <path>]... [--leftover <regex>]...
+#            [--allow-source <path>]... [--hash-under <path>]... [--adds-only] [--layer-prefix] [--same-config]
+#            [--same-config-except <label>]... [--base-content] [--flattened] [--no-plugin] [--no-nixl]
 #
-#   --base          the image it was built on; by default the release container sglang_neuron/release/neuron_sdk.toml
-#                   pins ([image] reference@digest)
+#   --base          the image it was built on, of the image's platform (os/architecture); by default the release
+#                   container the release pins name ([image] reference@digest, the same in each)
 #   --out           a new directory for the results (default ./release_audit_<UTC time>)
 #   --names         internal-name patterns, one regular expression a line, from the release process (the repository
 #                   holds none); a match in any file the image adds fails
+#   --pin           the Neuron SDK manifest part 3 checks the image against, a validation stack's stack.toml; by default
+#                   this checkout's release pin
 #   --forbid        a path no layer may hold, the base's included, nor delete (the QA checkout a public image drops)
 #   --require       a path the image's final file system must hold
 #   --own-only      the only paths the image's own layers may add or delete (and their parent directories)
@@ -44,7 +46,7 @@
 #      image (no shared object, no GpSimd kernel, no nkilib private package, no module loaded by path).
 #   3. versions: versions.json (the SDK packages, torch, torch-neuronx, SGLang, sglang-neuron, NIXL, transformers,
 #      the image labels) and this checkout's tools/neuron_release.py check, copied into a container of the image
-#      (docker cp, no bind mount: the daemon may be remote), against its neuron_sdk.toml.
+#      (docker cp, no bind mount: the daemon may be remote), against its architecture's release pin or --pin.
 #
 # Exit status 0 when every part passes, 1 when one fails, 2 on a usage error. tools/audit_release_image.py's docstring
 # lists the result files.
@@ -58,11 +60,12 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 HELPER=$REPO/tools/audit_release_image.py
 [ $# -ge 1 ] || die "usage: $0 <image> [--base <image>] [--out <dir>] [options]; see the header"
 IMAGE=$1; shift
-BASE=; OUT=./release_audit_$(date -u +%Y%m%dT%H%M%SZ); PLUGIN=1; NIXL=1; SCAN=()
+BASE=; OUT=./release_audit_$(date -u +%Y%m%dT%H%M%SZ); PIN=; PLUGIN=1; NIXL=1; SCAN=()
 while [ $# -gt 0 ]; do
   case $1 in
     --base) BASE=$2; shift 2 ;;
     --out) OUT=$2; shift 2 ;;
+    --pin) [ $# -ge 2 ] && [ -f "$2" ] || die "--pin ${2:-}: no such file"; PIN=$2; shift 2 ;;
     --no-plugin) PLUGIN=0; shift ;;
     --no-nixl) NIXL=0; shift ;;
     --base-content|--adds-only|--layer-prefix|--same-config|--flattened) SCAN+=("$1"); shift ;;
@@ -91,6 +94,19 @@ fi
 for ref in "$BASE" "$IMAGE"; do
   docker image inspect "$ref" > /dev/null 2>&1 || die "$ref is not a local image; docker pull it (by digest) first"
 done
+# the platform the image is for, and so its base: the scan reads that one entry of an image index (the containerd store
+# ids an image by its index). Part 3 runs the image, so it must be the Docker daemon's own platform: on another it fails
+# with an exec format error, or runs under emulation.
+PLATFORM=$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$IMAGE")
+BASE_PLATFORM=$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$BASE")
+[ "$PLATFORM" = "$BASE_PLATFORM" ] || die "$IMAGE is a $PLATFORM image, its base $BASE a $BASE_PLATFORM one"
+case $(docker info -f '{{.Architecture}}' 2>/dev/null) in
+  x86_64) HOST=linux/amd64 ;;
+  aarch64) HOST=linux/arm64 ;;
+  *) HOST= ;;
+esac
+[ "$PLATFORM" = "$HOST" ] || die "$IMAGE is a $PLATFORM image and this Docker daemon runs ${HOST:-another platform}:" \
+  "audit it on a host of its own architecture"
 BASE_ID=$(docker image inspect -f '{{.Id}}' "$BASE")
 IMAGE_ID=$(docker image inspect -f '{{.Id}}' "$IMAGE")
 BASE_LAYERS=$(docker image inspect -f '{{range $i, $l := .RootFS.Layers}}{{if $i}},{{end}}{{$l}}{{end}}' "$BASE")
@@ -99,14 +115,14 @@ OUT=$(cd "$OUT" && pwd)
 CTR=
 trap '[ -z "$CTR" ] || docker rm -f "$CTR" > /dev/null 2>&1 || true' EXIT
 declare -A RESULT
-echo "== image $IMAGE ($IMAGE_ID)"
+echo "== image $IMAGE ($IMAGE_ID, $PLATFORM)"
 echo "== base  $BASE ($BASE_ID)"
 
 echo "== 1. layers"
 refs=("$BASE"); [ "$BASE_ID" = "$IMAGE_ID" ] || refs+=("$IMAGE")
 set +e
 docker save "${refs[@]}" | python3 "$HELPER" scan --base-id "$BASE_ID" --image-id "$IMAGE_ID" \
-  --base-layers "$BASE_LAYERS" --out "$OUT/scan" ${SCAN[@]+"${SCAN[@]}"} | tee "$OUT/scan.txt"
+  --base-layers "$BASE_LAYERS" --platform "$PLATFORM" --out "$OUT/scan" ${SCAN[@]+"${SCAN[@]}"} | tee "$OUT/scan.txt"
 status=("${PIPESTATUS[@]}")
 set -e
 [ "${status[0]}" = 0 ] || die "docker save failed (status ${status[0]})"
@@ -146,7 +162,13 @@ mkdir -p "$OUT/sdk_check/tools" "$OUT/sdk_check/sglang_neuron"
 cp "$REPO/tools/neuron_release.py" "$OUT/sdk_check/tools/"
 cp "$REPO/sglang_neuron/__init__.py" "$OUT/sdk_check/sglang_neuron/"
 cp -R "$REPO/sglang_neuron/release" "$OUT/sdk_check/sglang_neuron/"
-CTR=$(docker create --network none --entrypoint python3 "$IMAGE" /audit/tools/neuron_release.py check) \
+CHECK=(/audit/tools/neuron_release.py check)
+if [ -n "$PIN" ]; then
+  mkdir -p "$OUT/sdk_check/pin"
+  cp "$PIN" "$OUT/sdk_check/pin/"
+  CHECK+=(--pin "/audit/pin/$(basename "$PIN")")
+fi
+CTR=$(docker create --network none --entrypoint python3 "$IMAGE" "${CHECK[@]}") \
   || die "could not create a container of $IMAGE"
 docker cp -q "$OUT/sdk_check/." "$CTR:/audit" || die "could not copy the SDK check into a container of $IMAGE"
 set +e

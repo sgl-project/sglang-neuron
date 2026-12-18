@@ -44,6 +44,8 @@ from nkilib.core.utils.kernel_helpers import div_ceil, get_verified_program_shar
 from nkilib.core.utils.logging import get_logger
 from nkilib.core.utils.stream_shuffle_broadcast import stream_shuffle_broadcast
 
+from sglang_neuron.diffusion.kernels.kv_ring import KMAX_CARRY_SCALE
+
 # QKV CTE
 from .qkv_cte_utils import (
     ROW_MX_TAIL_SCALE_BYTES,
@@ -67,6 +69,9 @@ MX_NEUTRAL_SCALE = 127  # MX scale exponent bias: 2^(127-127) = 2^0 = 1.0 (no sc
 NUM_QKV_SEGMENTS = 3  # Q, K, V
 # Smallest free size of the across-heads norm's SBUF all-reduce buffers (a smaller one faults the runtime).
 _AR_MIN_FREE = 512
+
+# Largest Q (and K) head count whose qk_dmajor_out Step 6 scratch fits next to the multi-buffered tiles.
+QK_DMAJOR_OUT_MAX_HEADS = 9
 
 
 def _get_psum_bank_size() -> int:
@@ -343,6 +348,10 @@ def qkv_cte(
     # --- Strided Input
     strided_input_config: Optional[StridedInputConfig] = None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
+    qk_dmajor_out: bool = False,
+    kv_ring_out: bool = False,
+    kv_ring_kmax: bool = False,
+    kv_ring_dense: bool = False,
 ) -> nl.NkiTensor:
     """
     QKV (Query, Key, Value) projection kernel with multiple (optional) fused operations.
@@ -440,11 +449,30 @@ def qkv_cte(
             - ``DtypeMode.NON_OCP`` (default): ``nl.float8_e4m3`` (max=240).
             - ``DtypeMode.OCP``: ``nl.float8_e4m3fn`` (max=448). TRN3 only.
             - ``DtypeMode.AUTO``: ``nl.float8_e4m3fn`` on TRN3, else ``nl.float8_e4m3``.
+        qk_dmajor_out (bool): Write Q and K d-major for an attention kernel that contracts over d_head,
+            with each Q and K head's per-token sum of squares, instead of the fused output. Needs the BSD
+            layout, B == 1, num_q_heads == num_kv_heads <= QK_DMAJOR_OUT_MAX_HEADS (9), d_head == 128, BF16
+            without quantization, per-head or no QK norm and no KV cache. Default: False
+        kv_ring_out (bool): With qk_dmajor_out, write K and V into one [2, num_kv_heads, d_head * S_pad] tensor
+            instead, S_pad = S rounded up to 128: K d-major [h, d_head, S_pad], then V [h, S_pad, d_head], zero
+            past S (the ring attention kernel's K|V ring buffer, its ``kv_ring`` input). Default: False
+        kv_ring_kmax (bool): With kv_ring_out, each 128-token tile (LNC programs numbered in order) writes its
+            per-K-head max sum of squares, times KMAX_CARRY_SCALE as three bf16 parts in d rows 0-2, into K pad column
+            S + tile, so the ring kernel's local_first_bound reads every rank's max ||k||^2 from the K|V buffer.
+            Needs at least that many pad columns. Default: False
+        kv_ring_dense (bool): With kv_ring_kmax, the buffer holds K [h, d_head, S + 1] and V [h, S + 1, d_head]
+            with no pad keys, and carry t in d rows 3t..3t+2 of K's extra column S (the ring attention kernel's
+            kv_ring_dense layout). Default: False
 
     Returns:
         output (nl.NkiTensor): QKV projection output tensor:
             - If output_layout=QKVOutputLayout.BSD: shape [B, S, I]
             - If output_layout=QKVOutputLayout.NBSd: shape [num_heads, B, S, d_head]
+            - If qk_dmajor_out: ``(v, q_dmajor, k_dmajor, qk_sumsq)``: V token-major [B, S, kv_dim],
+              Q [B, q_dim, S] and K [B, kv_dim, S] d-major (head h in rows [h*d_head, (h+1)*d_head)),
+              and the fp32 sum of squares over d_head [B, num_q_heads + num_kv_heads, S] of the stored
+              Q heads, then the K heads, in token order.
+            - If kv_ring_out: ``(kv_ring, q_dmajor, qk_sumsq)``.
 
     Notes:
         Tensor Shape Requirements:
@@ -577,6 +605,42 @@ def qkv_cte(
     if narrow_i_tiles:
         _validate_row_mx_narrow_i_tiles(user_inputs, cfg, dims, k_cos_cache, k_sin_cache)
 
+    if qk_dmajor_out:
+        kernel_assert(
+            output_layout == QKVOutputLayout.BSD
+            and not cfg.use_kv_cache
+            and output_hbm is None
+            and quantization_type == QuantizationType.NONE
+            and dims.B_orig == 1
+            and dims.num_q_heads == dims.num_kv_heads
+            and dims.d_head == nl.tile_size.pmax
+            and dims.num_q_heads <= QK_DMAJOR_OUT_MAX_HEADS
+            and not _is_across_heads_norm(cfg)
+            and not store_output_in_sbuf
+            and strided_input_config is None
+            and q_squared_sum_out is None
+            and k_squared_sum_out is None
+            and v_squared_sum_out is None,
+            "[QKV CTE Kernel] qk_dmajor_out needs the BSD layout, B == 1, num_q_heads == num_kv_heads <= "
+            f"{QK_DMAJOR_OUT_MAX_HEADS}, d_head == 128, no quantization, per-head or no QK norm, no KV cache and no "
+            "other output option.",
+        )
+    kernel_assert(not kv_ring_out or qk_dmajor_out, "[QKV CTE Kernel] kv_ring_out needs qk_dmajor_out.")
+    carry_columns = 0
+    if kv_ring_kmax:
+        carry_columns = div_ceil(dims.S_orig // 2, nl.tile_size.pmax) + div_ceil(
+            dims.S_orig - dims.S_orig // 2, nl.tile_size.pmax
+        )
+        room = 3 * carry_columns <= dims.d_head if kv_ring_dense else (
+            div_ceil(dims.S_orig, nl.tile_size.pmax) * nl.tile_size.pmax - dims.S_orig >= carry_columns
+        )
+        kernel_assert(
+            kv_ring_out and room,
+            f"[QKV CTE Kernel] kv_ring_kmax needs kv_ring_out and room for {carry_columns} carries past S={dims.S_orig}.",
+        )
+    kernel_assert(not kv_ring_dense or kv_ring_kmax, "[QKV CTE Kernel] kv_ring_dense needs kv_ring_kmax.")
+    q_dmajor_hbm = k_dmajor_hbm = qk_sumsq_hbm = kv_ring_hbm = None
+
     # HBM tensor name prefix: use sbm prefix when provided to avoid name collisions.
     _hbm_name_prefix = (sbm.get_name_prefix() + "_") if sbm is not None and sbm.get_name_prefix() else ""
 
@@ -607,6 +671,55 @@ def qkv_cte(
         output_hbm = None
     elif output_hbm is not None:
         # Caller provided output tensor — skip allocation.
+        q_tensor_hbm = None
+    elif kv_ring_out:
+        s_pad = dims.S_orig + 1 if kv_ring_dense else div_ceil(dims.S_orig, nl.tile_size.pmax) * nl.tile_size.pmax
+        kv_ring_hbm = nl.ndarray(
+            (2, dims.num_kv_heads, dims.d_head * s_pad),
+            dtype=output_dtype,
+            buffer=nl.shared_hbm,
+            name=f"{_hbm_name_prefix}qkv_cte_kv_ring_hbm",
+        )
+        output_hbm = kv_ring_hbm[1].reshape((dims.num_kv_heads, s_pad, dims.d_head))
+        q_dmajor_hbm = nl.ndarray(
+            (dims.B_orig, dims.q_dim, dims.S_orig),
+            dtype=output_dtype,
+            buffer=nl.shared_hbm,
+            name=f"{_hbm_name_prefix}qkv_cte_q_dmajor_hbm",
+        )
+        k_dmajor_hbm = kv_ring_hbm[0].reshape((1, dims.kv_dim, s_pad))
+        qk_sumsq_hbm = nl.ndarray(
+            (dims.B_orig, dims.num_q_heads + dims.num_kv_heads, dims.S_orig),
+            dtype=nl.float32,
+            buffer=nl.shared_hbm,
+            name=f"{_hbm_name_prefix}qkv_cte_qk_sumsq_hbm",
+        )
+        q_tensor_hbm = None
+    elif qk_dmajor_out:
+        output_hbm = nl.ndarray(
+            (dims.B_orig, dims.S_orig, dims.kv_dim),
+            dtype=output_dtype,
+            buffer=nl.shared_hbm,
+            name=f"{_hbm_name_prefix}qkv_cte_v_hbm",
+        )
+        q_dmajor_hbm = nl.ndarray(
+            (dims.B_orig, dims.q_dim, dims.S_orig),
+            dtype=output_dtype,
+            buffer=nl.shared_hbm,
+            name=f"{_hbm_name_prefix}qkv_cte_q_dmajor_hbm",
+        )
+        k_dmajor_hbm = nl.ndarray(
+            (dims.B_orig, dims.kv_dim, dims.S_orig),
+            dtype=output_dtype,
+            buffer=nl.shared_hbm,
+            name=f"{_hbm_name_prefix}qkv_cte_k_dmajor_hbm",
+        )
+        qk_sumsq_hbm = nl.ndarray(
+            (dims.B_orig, dims.num_q_heads + dims.num_kv_heads, dims.S_orig),
+            dtype=nl.float32,
+            buffer=nl.shared_hbm,
+            name=f"{_hbm_name_prefix}qkv_cte_qk_sumsq_hbm",
+        )
         q_tensor_hbm = None
     elif cfg.output_layout == QKVOutputLayout.BSD:
         output_hbm = nl.ndarray(
@@ -647,7 +760,7 @@ def qkv_cte(
                 v_cache = v_cache.reshape((1, v_cache.shape[1], dims.kv_dim))
             if use_block_kv:
                 slot_mapping = slot_mapping.reshape((1, dims.BxS))
-        elif cfg.output_layout == QKVOutputLayout.BSD:
+        elif cfg.output_layout == QKVOutputLayout.BSD and not qk_dmajor_out:
             output_hbm = output_hbm.reshape((1, dims.BxS, dims.I))
         elif cfg.output_layout == QKVOutputLayout.NBSd:
             output_hbm = output_hbm.reshape((dims.num_heads, 1, dims.BxS, dims.d_head))
@@ -710,6 +823,12 @@ def qkv_cte(
             q_squared_sum_hbm=q_squared_sum_out,
             k_squared_sum_hbm=k_squared_sum_out,
             v_squared_sum_hbm=v_squared_sum_out,
+            q_dmajor_hbm=q_dmajor_hbm,
+            k_dmajor_hbm=k_dmajor_hbm,
+            qk_sumsq_hbm=qk_sumsq_hbm,
+            v_head_major=kv_ring_out,
+            kmax_carry=kv_ring_kmax,
+            dense_carries=carry_columns if kv_ring_dense else 0,
         )
 
     # Revert BxS to B,S as it is required by the user provided output_layout.
@@ -734,7 +853,7 @@ def qkv_cte(
                 v_cache = v_cache.reshape((dims.B_orig, v_cache.shape[1], dims.kv_dim))
             if use_block_kv:
                 slot_mapping = slot_mapping.reshape((dims.B_orig, dims.S_orig))
-        elif cfg.output_layout == QKVOutputLayout.BSD:
+        elif cfg.output_layout == QKVOutputLayout.BSD and not qk_dmajor_out:
             output_hbm = output_hbm.reshape((dims.B_orig, dims.S_orig, dims.I))
         elif cfg.output_layout == QKVOutputLayout.NBSd:
             output_hbm = output_hbm.reshape((dims.num_heads, dims.B_orig, dims.S_orig, dims.d_head))
@@ -746,8 +865,21 @@ def qkv_cte(
     # This is required when qkv_cte is called by the attention_block_tkg kernel
     _, _n_prgs, _ = get_verified_program_sharding_info("qkv_cte_barrier", (0, 1), 2)
     if _n_prgs == 2:
-        nisa.core_barrier(output_hbm, (0, 1))
+        if kv_ring_out:
+            nisa.core_barrier(kv_ring_hbm, (0, 1))
+            nisa.core_barrier(q_dmajor_hbm, (0, 1))
+            nisa.core_barrier(qk_sumsq_hbm, (0, 1))
+        else:
+            nisa.core_barrier(output_hbm, (0, 1))
+        if qk_dmajor_out and not kv_ring_out:
+            nisa.core_barrier(q_dmajor_hbm, (0, 1))
+            nisa.core_barrier(k_dmajor_hbm, (0, 1))
+            nisa.core_barrier(qk_sumsq_hbm, (0, 1))
 
+    if kv_ring_out:
+        return kv_ring_hbm, q_dmajor_hbm, qk_sumsq_hbm
+    if qk_dmajor_out:
+        return output_hbm, q_dmajor_hbm, k_dmajor_hbm, qk_sumsq_hbm
     return output_hbm
 
 
@@ -1519,6 +1651,176 @@ def _quantize_and_store_k_fp8_packed(
         )
 
 
+def _store_qk_dmajor(
+    output_sb: List[nl.NkiTensor],
+    num_S_tiles_in_block: int,
+    i_block_S: int,
+    S_BLOCK_SIZE: int,
+    S_shard: int,
+    v_hbm: nl.NkiTensor,
+    q_dmajor_hbm: nl.NkiTensor,
+    k_dmajor_hbm: nl.NkiTensor,
+    qk_sumsq_hbm: nl.NkiTensor,
+    cfg: QKV_CTE_Config,
+    dims: QKV_CTE_Dims,
+    sbm: SbufManager,
+    v_head_major: bool = False,
+    kmax_carry: bool = False,
+    dense_carries: int = 0,
+):
+    """Store one S block of [Q|K|V] tiles as V token-major, Q and K d-major, and each Q/K head's per-token
+    fp32 sum of squares over d_head in token order (the qkv_cte ``qk_dmajor_out`` layout, B == 1). With
+    v_head_major, V goes head-major to the K|V ring buffer, K and V zero past S, and kmax_carry adds the kv_ring_kmax
+    carries. With dense_carries (the kv_ring_dense layout) the carries fill rows 0..3*dense_carries-1 of K's extra
+    column; the rest of that column and V's extra row stay unwritten, and the ring kernel reads neither."""
+    pmax = nl.tile_size.pmax
+    q_dim, kv_dim, d_head = dims.q_dim, dims.kv_dim, dims.d_head
+    qk_dim = q_dim + kv_dim
+    qk_heads = dims.num_q_heads + dims.num_kv_heads
+    q_t_sb = sbm.alloc_stack((pmax, dims.num_kv_heads * pmax), dtype=output_sb[0].dtype, buffer=nl.sbuf)
+    k_t_sb = sbm.alloc_stack((pmax, dims.num_kv_heads * pmax), dtype=output_sb[0].dtype, buffer=nl.sbuf)
+    squared_sb = sbm.alloc_stack((pmax, qk_dim), dtype=nl.float32, buffer=nl.sbuf)
+    sumsq_sb = sbm.alloc_stack((pmax, qk_heads), dtype=nl.float32, buffer=nl.sbuf)
+    sumsq_t_sb = sbm.alloc_stack((pmax, pmax), dtype=nl.float32, buffer=nl.sbuf)
+    sumsq_t_psum = nl.ndarray((pmax, pmax), dtype=nl.float32, buffer=nl.psum)
+    kv_heads = dims.num_kv_heads
+    dense_carry = kmax_carry and dense_carries > 0
+    if kmax_carry:
+        s_pad = v_hbm.shape[1]
+        kmax_t_psum = nl.ndarray((pmax, pmax), dtype=nl.float32, buffer=nl.psum)
+        kmax_sb = sbm.alloc_stack((pmax, 1), dtype=nl.float32, buffer=nl.sbuf)
+        rem_sb = sbm.alloc_stack((pmax, 1), dtype=nl.float32, buffer=nl.sbuf)
+        carry_sb = sbm.alloc_stack((pmax, d_head), dtype=output_sb[0].dtype, buffer=nl.sbuf)
+        nisa.memset(carry_sb, 0.0)
+    for i_tile_S in range(num_S_tiles_in_block):
+        s_tile_local_offset = i_block_S * S_BLOCK_SIZE + i_tile_S * pmax
+        s_tile_sz = min(pmax, S_shard - s_tile_local_offset)
+        s_offset = dims.S_shard_offset + s_tile_local_offset
+        tile = output_sb[i_tile_S]
+        if v_head_major:
+            nisa.dma_copy(
+                dst=v_hbm.slice(1, s_offset, s_offset + s_tile_sz).permute([1, 0, 2]),
+                src=tile.reshape_dim(1, [qk_heads + dims.num_kv_heads, d_head])
+                .slice(0, 0, s_tile_sz)
+                .slice(1, qk_heads, qk_heads + dims.num_kv_heads),
+                dge_mode=dge_mode.swdge,
+            )
+        else:
+            nisa.dma_copy(
+                dst=v_hbm.flatten_dims(start_dim=0, end_dim=1).slice(0, s_offset, s_offset + s_tile_sz),
+                src=tile[0:s_tile_sz, qk_dim : qk_dim + kv_dim],
+                dge_mode=dge_mode.swdge,
+            )
+        for transposed_sb, column_offset, dmajor_hbm in ((q_t_sb, 0, q_dmajor_hbm), (k_t_sb, q_dim, k_dmajor_hbm)):
+            _scale_and_transpose_per_head(tile, None, column_offset, s_tile_sz, cfg, dims, sbm, transposed_sb)
+            nisa.dma_copy(
+                dst=dmajor_hbm.reshape_dim(1, [dims.num_kv_heads, d_head])
+                .slice(0, 0, 1)
+                .slice(3, s_offset, s_offset + s_tile_sz)
+                .permute([0, 2, 1, 3])
+                .squeeze_dim(0),
+                src=transposed_sb.reshape_dim(1, [dims.num_kv_heads, pmax]).slice(0, 0, d_head).slice(2, 0, s_tile_sz),
+                dge_mode=dge_mode.swdge,
+            )
+        nisa.tensor_tensor(
+            dst=squared_sb[0:s_tile_sz, 0:qk_dim],
+            data1=tile[0:s_tile_sz, 0:qk_dim],
+            data2=tile[0:s_tile_sz, 0:qk_dim],
+            op=nl.multiply,
+        )
+        nisa.tensor_reduce(
+            dst=sumsq_sb[0:s_tile_sz, 0:qk_heads],
+            op=nl.add,
+            data=squared_sb.reshape_dim(1, [qk_heads, d_head]).slice(0, 0, s_tile_sz),
+            axis=[2],
+            keepdims=False,
+        )
+        nisa.nc_transpose(dst=sumsq_t_psum[0:qk_heads, 0:s_tile_sz], data=sumsq_sb[0:s_tile_sz, 0:qk_heads])
+        nisa.tensor_copy(dst=sumsq_t_sb[0:qk_heads, 0:s_tile_sz], src=sumsq_t_psum[0:qk_heads, 0:s_tile_sz])
+        nisa.dma_copy(
+            dst=qk_sumsq_hbm[0, 0:qk_heads, s_offset : s_offset + s_tile_sz],
+            src=sumsq_t_sb[0:qk_heads, 0:s_tile_sz],
+            dge_mode=dge_mode.swdge,
+        )
+        carry_end = dims.S_orig
+        if kmax_carry:
+            carry_index = div_ceil(dims.S_shard_offset, pmax) + s_tile_local_offset // pmax
+            column = dims.S_orig + carry_index
+            carry_end = column + 1
+            nisa.nc_transpose(
+                dst=kmax_t_psum[0:kv_heads, 0:s_tile_sz], data=sumsq_sb[0:s_tile_sz, dims.num_q_heads : qk_heads]
+            )
+            nisa.tensor_reduce(
+                dst=kmax_sb[0:kv_heads, 0:1],
+                op=nl.maximum,
+                data=kmax_t_psum[0:kv_heads, 0:s_tile_sz],
+                axis=[1],
+                keepdims=True,
+            )
+            nisa.tensor_scalar(
+                dst=kmax_sb[0:kv_heads, 0:1], data=kmax_sb[0:kv_heads, 0:1], op0=nl.multiply, operand0=KMAX_CARRY_SCALE
+            )
+            nisa.tensor_copy(dst=carry_sb[0:kv_heads, 0:1], src=kmax_sb[0:kv_heads, 0:1])
+            nisa.tensor_tensor(
+                dst=rem_sb[0:kv_heads, 0:1],
+                data1=kmax_sb[0:kv_heads, 0:1],
+                data2=carry_sb[0:kv_heads, 0:1],
+                op=nl.subtract,
+            )
+            nisa.tensor_copy(dst=carry_sb[0:kv_heads, 1:2], src=rem_sb[0:kv_heads, 0:1])
+            nisa.tensor_tensor(
+                dst=carry_sb[0:kv_heads, 2:3],
+                data1=rem_sb[0:kv_heads, 0:1],
+                data2=carry_sb[0:kv_heads, 1:2],
+                op=nl.subtract,
+            )
+            if dense_carry:
+                nisa.dma_copy(
+                    dst=k_dmajor_hbm.ap(
+                        pattern=[[d_head * s_pad, kv_heads], [s_pad, 3]], offset=3 * carry_index * s_pad + dims.S_orig
+                    ),
+                    src=carry_sb[0:kv_heads, 0:3],
+                    dge_mode=dge_mode.swdge,
+                )
+            else:
+                nisa.dma_copy(
+                    dst=k_dmajor_hbm.ap(pattern=[[d_head * s_pad, kv_heads], [s_pad, d_head]], offset=column),
+                    src=carry_sb[0:kv_heads, 0:d_head],
+                    dge_mode=dge_mode.swdge,
+                )
+        pad = v_hbm.shape[1] - dims.S_orig if v_head_major else 0
+        if dense_carry and s_offset + s_tile_sz == dims.S_orig:
+            missing = 3 * (dense_carries - carry_index - 1)
+            if missing > 0:
+                nisa.memset(q_t_sb, 0.0)
+                nisa.dma_copy(
+                    dst=k_dmajor_hbm.ap(
+                        pattern=[[d_head * s_pad, kv_heads], [s_pad, missing]],
+                        offset=3 * (carry_index + 1) * s_pad + dims.S_orig,
+                    ),
+                    src=q_t_sb[0:kv_heads, 0:missing],
+                    dge_mode=dge_mode.swdge,
+                )
+        elif pad > 0 and s_offset + s_tile_sz == dims.S_orig:
+            nisa.memset(q_t_sb, 0.0)
+            k_pad = v_hbm.shape[1] - carry_end
+            if k_pad > 0:
+                nisa.dma_copy(
+                    dst=k_dmajor_hbm.reshape_dim(1, [dims.num_kv_heads, d_head])
+                    .slice(0, 0, 1)
+                    .slice(3, carry_end, carry_end + k_pad)
+                    .permute([0, 2, 1, 3])
+                    .squeeze_dim(0),
+                    src=q_t_sb.reshape_dim(1, [dims.num_kv_heads, pmax]).slice(0, 0, d_head).slice(2, 0, k_pad),
+                    dge_mode=dge_mode.swdge,
+                )
+            nisa.dma_copy(
+                dst=v_hbm.slice(1, dims.S_orig, dims.S_orig + pad).permute([1, 0, 2]),
+                src=q_t_sb.reshape_dim(1, [dims.num_kv_heads, pmax]).slice(0, 0, pad).slice(2, 0, d_head),
+                dge_mode=dge_mode.swdge,
+            )
+
+
 def _scale_and_transpose_per_head(
     output_sb: nl.NkiTensor,
     inv_scale_sb: Optional[nl.NkiTensor],
@@ -1653,6 +1955,12 @@ def _qkv_cte_impl(
     q_squared_sum_hbm: Optional[nl.NkiTensor] = None,
     k_squared_sum_hbm: Optional[nl.NkiTensor] = None,
     v_squared_sum_hbm: Optional[nl.NkiTensor] = None,
+    q_dmajor_hbm: Optional[nl.NkiTensor] = None,
+    k_dmajor_hbm: Optional[nl.NkiTensor] = None,
+    qk_sumsq_hbm: Optional[nl.NkiTensor] = None,
+    v_head_major: bool = False,
+    kmax_carry: bool = False,
+    dense_carries: int = 0,
 ):
     """
     Core QKV CTE kernel implementation.
@@ -1676,6 +1984,10 @@ def _qkv_cte_impl(
         norm_eps (Optional[float]): Epsilon for normalization stability
         cos_cache_hbm (Optional[nl.NkiTensor]): [B, S, d_head], Optional RoPE cosine cache on HBM
         sin_cache_hbm (Optional[nl.NkiTensor]): [B, S, d_head], Optional RoPE sine cache on HBM
+        v_head_major (bool): With q_dmajor_hbm, output_hbm is V [h, S_pad, d_head] and K is padded to S_pad
+            (qkv_cte kv_ring_out)
+        kmax_carry (bool): With v_head_major, write the per-tile K max carries (qkv_cte kv_ring_kmax)
+        dense_carries (int): With kmax_carry, the carry count of the kv_ring_dense layout, 0 for the padded one
 
     Returns:
         nl.NkiTensor: Output tensor (same as output_hbm parameter)
@@ -2972,6 +3284,25 @@ def _qkv_cte_impl(
                     cfg=cfg,
                     dims=dims,
                     sbm=sbm,
+                )
+
+            elif q_dmajor_hbm is not None:
+                _store_qk_dmajor(
+                    output_sb=output_sb,
+                    num_S_tiles_in_block=num_S_tiles_in_block,
+                    i_block_S=i_block_S,
+                    S_BLOCK_SIZE=S_BLOCK_SIZE,
+                    S_shard=S_shard,
+                    v_hbm=output_hbm,
+                    q_dmajor_hbm=q_dmajor_hbm,
+                    k_dmajor_hbm=k_dmajor_hbm,
+                    qk_sumsq_hbm=qk_sumsq_hbm,
+                    cfg=cfg,
+                    dims=dims,
+                    sbm=sbm,
+                    v_head_major=v_head_major,
+                    kmax_carry=kmax_carry,
+                    dense_carries=dense_carries,
                 )
 
             elif cfg.output_layout == QKVOutputLayout.BSD:

@@ -106,6 +106,11 @@ flowchart LR
 On the second path the attention output is reduce-scattered over attention TP to match, and the layer ends with an
 all-gather over attention TP.
 
+A decode server runs on one node, or on two in one layout: `--nnodes 2 --tp-size 32 --dp-size 4
+--enable-dp-attention --ep-size 32`, four replicas of attention TP8 whose experts span both nodes. Each node runs the
+same launch with its `--node-rank` and decode node 0's `--dist-init-addr`. It is validated on two Trn3 Gen2 nodes;
+any other layout over several nodes is refused.
+
 The compiled shapes come from the server arguments. The prefill compiles one graph, of the chunk
 (`--chunked-prefill-size`), which must be one of the segmented kernel's KV segment tiles (512, 1024, 2048, 4096 or 8192)
 and a multiple of the attention TP size; `--cuda-graph-bs-prefill` below the chunk is refused. The decode compiles one
@@ -309,7 +314,8 @@ and sets `SGLANG_PLATFORM=neuron`. Also:
 - On a node without internet access, set `TIKTOKEN_ENCODINGS_BASE` to a directory holding `o200k_base.tiktoken`.
 - Keep the compile caches on a persistent mount ([container guide](../guides/container.md)): a warm start answers
   `/health` sooner than a cold one; the rest of a start is loading the weights and the warm-up.
-- Keep models and compile caches out of `/workspace`, where the base image installs torch-neuronx.
+- Keep models and compile caches out of `/workspace`, where an image built with `docker/build.sh` has torch-neuronx
+  installed.
 - The OpenAI Responses API (`/v1/responses`) is unavailable: SGLang's runtime set pins `openai==2.6.1`, which lacks the
   types SGLang's Responses server imports, so the server logs that it disabled the route at launch.
   `/v1/chat/completions`, `/v1/completions` and `/generate` serve as usual.

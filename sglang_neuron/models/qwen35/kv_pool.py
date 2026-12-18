@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import torch
 
-from sglang_neuron.mem_cache.memory_pool import NeuronMHATokenToKVPoolKind
+from sglang_neuron.mem_cache.memory_pool import NeuronMHATokenToKVPoolKind, _byte_rows
 from sglang_neuron.models.qwen35 import config as qwen35_config
 
 
@@ -77,6 +77,15 @@ class Qwen35SlotKVPool(NeuronMHATokenToKVPoolKind):
             self.k_stack, self.v_stack = self.k_stack[:, 0], self.v_stack[:, 0]
             self.k_buffer = [self.k_stack[i * nb:(i + 1) * nb].unsqueeze(1) for i in range(self.layer_num)]
             self.v_buffer = [self.v_stack[i * nb:(i + 1) * nb].unsqueeze(1) for i in range(self.layer_num)]
+
+    def _zero_rows(self):
+        """The zero fill's buffers (NeuronMHATokenToKVPool._zero_rows): the two layer-major stacks, layer i's page p at
+        row i * num_blocks + p, so one fill writes two tensors instead of two views a layer of each; the kv_cp write
+        sink past the layers is no page, and no fill names it."""
+        views = self.__dict__.get("_zero_row_views")
+        if views is None:
+            views = self._zero_row_views = [_byte_rows(self.k_stack), _byte_rows(self.v_stack)], self.layer_num
+        return views
 
     @property
     def k_tm(self) -> bool:

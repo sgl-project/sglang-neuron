@@ -9,7 +9,9 @@ so this pipeline has one stage that runs a chunk with ``NeuronLingBotWorldModel.
 on every rank in lockstep (as the FLUX.1-dev and Wan2.2 pipelines run ``generate``).
 
 Launch: ``--num-gpus 64 --tp-size 8`` on trn2.48xlarge at LNC 1 (the DiT's TP8 x CP8 on cores
-0-63; CP = world / TP); the role workers take cores 64-79. Sessions are served through SGLang's
+0-63; CP = world / TP); the role workers take the next 8 visible cores, 16 with
+``--lingbot-vae-grid 2x8``; with ``--lingbot-serving monolithic`` UMT5 and the VAE run on the
+DiT's own 64 cores instead (:class:`NeuronLingBotWorldV2Config`). Sessions are served through SGLang's
 ``/v1/realtime_video/generate`` WebSocket (:class:`NeuronLingBotWorldRealtimeAdapter`).
 """
 
@@ -47,7 +49,46 @@ LINGBOT_SIZE = "832x480"
 
 @dataclass
 class NeuronLingBotWorldV2Config(LingBotWorldV2CausalDMDConfig):
-    """SGLang's LingBot-World-V2 config (flow shift 5, DMD steps 1000/750/500/250) on Neuron."""
+    """SGLang's LingBot-World-V2 config (flow shift 5, DMD steps 1000/750/500/250) on Neuron,
+    with the role workers' VAE grid (``--lingbot-vae-grid``)."""
+
+    #: The VAE grid (``"2x8"``); ``None``: 2 x 4 on the role workers, 8 x 8 monolithic.
+    lingbot_vae_grid: str | None = None
+    #: ``role-workers`` (``None``) or ``monolithic`` (``role_workers.SERVING_MODES``).
+    lingbot_serving: str | None = None
+
+    @staticmethod
+    def add_pipeline_cli_args(parser):
+        """Register the LingBot-World flags (SGLang's resolved-config hook). The default is
+        ``None``, so the flag overrides the config only when it is passed."""
+        group = parser.add_argument_group("LingBot-World (Neuron)")
+        group.add_argument(
+            "--lingbot-vae-grid",
+            dest="lingbot_vae_grid",
+            type=str,
+            default=None,
+            help=(
+                "The VAE grid N_HxN_W (the condition encoder and the VAE decode share it). Role "
+                "workers (the default): 2x4 (the default) or 2x8, the grids with device runs; any "
+                "other is refused. The role workers (UMT5, tensor-parallel over them, and the "
+                "VAE) take the N_H * N_W visible NeuronCores after the DiT's --num-gpus; the "
+                "launch must make that many cores visible (NEURON_RT_VISIBLE_CORES), within the "
+                "node's. "
+                "Monolithic: 8x8 only, one grid over the DiT's 64 ranks, the frame's height padded "
+                "at the bottom within the last grid row."
+            ),
+        )
+        group.add_argument(
+            "--lingbot-serving",
+            dest="lingbot_serving",
+            choices=["role-workers", "monolithic"],
+            default=None,
+            help=(
+                "Where UMT5 and the VAE run: role-workers (the default) on their own NeuronCores "
+                "after the DiT's, beside it; monolithic on the DiT's own cores, between its graphs "
+                "(the server then takes only the DiT's --num-gpus cores)."
+            ),
+        )
 
 
 class _NeuronLingBotSession(BaseRealtimeState):
@@ -142,6 +183,23 @@ class NeuronLingBotWorldPipeline(ComposedPipelineBase):
                 f"(--num-gpus {LINGBOT_TP_SIZE * LINGBOT_CP_SIZE} --tp-size {LINGBOT_TP_SIZE}); "
                 f"got tp {tp} over {world} ranks"
             )
+        from sglang_neuron.diffusion.models.lingbot_world import role_workers as rw
+
+        # Checked on every rank before any core loads (DiT rank 0 starts the role workers): the
+        # serving mode, the grid, and that the launch's visible cores hold the DiT's and the role
+        # workers'.
+        config = server_args.pipeline_config
+        spec = getattr(config, "lingbot_vae_grid", None)
+        monolithic = rw.serving_mode(getattr(config, "lingbot_serving", None)) == "monolithic"
+        width, height = (int(v) for v in LINGBOT_SIZE.split("x"))
+        geometry = {"ar_diffusion_height": height, "ar_diffusion_width": width}
+        if monolithic:
+            grid = rw.DEFAULT_MONOLITHIC_VAE_GRID if spec is None else rw.parse_vae_grid(spec)
+            vae_grid = rw.check_monolithic_vae_grid(grid, geometry, ranks=world)
+            rw.check_monolithic_cores(dit_cores=world)
+        else:
+            vae_grid = rw.check_vae_grid(rw.parse_vae_grid(spec), geometry)
+            rw.role_cores(vae_grid, dit_cores=world)
         runtime.set_worker_device()
         runtime.initialize_model_groups(
             tensor_parallel_size=tp, context_parallel_size=world // tp, cfg_parallel_size=1
@@ -155,7 +213,10 @@ class NeuronLingBotWorldPipeline(ComposedPipelineBase):
         torch.set_default_dtype(torch.bfloat16)
         try:
             model = NeuronLingBotWorldModel(
-                model_path, timing_file=envs.SGLANG_NEURON_LINGBOT_TIMING_FILE
+                model_path,
+                timing_file=envs.SGLANG_NEURON_LINGBOT_TIMING_FILE,
+                vae_grid=vae_grid,
+                monolithic=monolithic,
             )
             model.load_weights()
         finally:

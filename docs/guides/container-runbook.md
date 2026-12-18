@@ -4,7 +4,7 @@ From a checkout of this repository to a serving model and an accuracy check, wit
 reference is [docker/README.md](../../docker/README.md); the model recipes hold every flag's reasoning.
 
 ```
-1. build the images            docker/build.sh                  (any host with Docker)
+1. build the images            docker/build.sh                  (a Linux x86_64 host with Docker)
 2. put them on the Neuron hosts docker save | docker load        (or your own registry)
 3. one node, a small model     Qwen3-8B on 4 NeuronCores         (does the image serve here?)
 4. prefill/decode              GPT-OSS-120B or GLM-5.2, two nodes, the balancer in front
@@ -35,7 +35,7 @@ docker save sglang-neuron:<tag> | ssh <neuron host> docker load
 ```
 
 or push it to a registry of your own (`docker tag`, `docker push`). Each host also needs the Neuron driver Neuron SDK
-2.33.0 lists (`aws-neuronx-dkms` 2.31.7.0 or later); on a host that just booted, wait until `ls /dev/neuron*` lists
+2.34.1 lists (`aws-neuronx-dkms` 2.32.6.0 or later); on a host that just booted, wait until `ls /dev/neuron*` lists
 the devices.
 
 ## The pieces every server's `docker run` takes
@@ -58,7 +58,8 @@ ENVS="-e TORCH_NEURONX_NEFF_CACHE_DIR=/cache/neff -e TORCH_NEURONX_HLO_CACHE_DIR
 - The cache mount: the first start of a model compiles its programs, and a later start at the same path loads them;
   a cache moved to another path compiles again. A cache built by an image with other kernel sources is refused: give
   each image version its own directory, and give it tens of GB.
-- Mount nothing at `/workspace` and start nothing there: the base image's torch-neuronx is installed from it.
+- Mount nothing at `/workspace` and start nothing there: an image built on the Neuron SDK torch-neuronx container
+  (`docker/build.sh`) has torch-neuronx installed from it.
 - On a node without internet access: `-e HF_HUB_OFFLINE=1`, and the checkpoints and tokenizer files local.
 - A server answers `GET /health` with 200 once it has warmed up; its log then says `The server is fired up and ready
   to roll!`. The waits below poll until then (a cold start compiles every program first): if a container exits instead,
@@ -414,7 +415,7 @@ The table at [the end](#when-it-does-not-work) holds what every section shares. 
 
 ## 5. Check accuracy
 
-Before the servers stop, each example's `run_gsm8k.sh` scores the first 100 GSM8K questions against them; the model's
+With a server running, each example's `run_gsm8k.sh` scores the first 100 GSM8K questions against them; the model's
 README gives the accuracy to expect ([checking accuracy](../../examples/README.md#check-accuracy)). The one-node server
 of section 3 listens on port 30000, a prefill/decode pair's balancer on 8000 (the script's default):
 
@@ -428,7 +429,7 @@ docker run --rm --network host $IMAGE /opt/sglang-neuron/examples/gpt_oss_120b/r
 | what you see | why | what to do |
 |---|---|---|
 | a server exits at start with `the compile cache ... was built from other NKI kernel sources` | the cache directory belongs to another image version | give this image its own `$CACHE` directory |
-| `ModuleNotFoundError: No module named 'torch_neuronx'` | a volume is mounted at `/workspace`, or Python was started there | mount data elsewhere and keep the working directory off `/workspace` |
+| `ModuleNotFoundError: No module named 'torch_neuronx'` | in an image built with `docker/build.sh`, a volume is mounted at `/workspace`, or Python was started there | mount data elsewhere and keep the working directory off `/workspace` |
 | the decode logs NUMA warnings and the KV transfer falls back or fails | the container lacks `CAP_SYS_NICE` | add `--cap-add SYS_NICE` |
 | EFA / libfabric errors at start, or requests hang in transfer | the EFA devices, `IPC_LOCK` or `memlock` are missing | pass every `/dev/infiniband/uverbs*`, `--cap-add IPC_LOCK --ulimit memlock=-1` |
 | the decode cannot reach the prefill's bootstrap, so requests fail or time out | the wrong `--host`, or traffic blocked between the nodes | give each server its own reachable address; allow all traffic between the two nodes (the security group's rule for itself) |

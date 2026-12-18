@@ -296,6 +296,54 @@ def before_launch() -> None:
         inflight.popleft().synchronize()
 
 
+def max_inflight_launches() -> int:
+    """The in-flight bound a thread's launches keep to (SGLANG_NEURON_MAX_INFLIGHT_LAUNCHES, 2 when unset)."""
+    return _max_inflight()
+
+
+def pending_launches() -> tuple:
+    """The events of this thread's launches in the in-flight window, oldest first (none in a CPU-mode process). A
+    launch leaves the window through a wait that covers it (``before_launch``, ``wait_launch``, ``reserve_launches``,
+    ``wait_launches``)."""
+    if not on_device():
+        return ()
+    return tuple(_inflight())
+
+
+def free_launch_slots() -> int:
+    """The launches this thread can start before ``before_launch`` waits for the oldest: the bound minus the launches
+    in its in-flight window (a finished launch still counts until a wait covers it); the bound in a CPU-mode
+    process."""
+    if not on_device():
+        return _max_inflight()
+    return _max_inflight() - len(_inflight())
+
+
+def reserve_launches(launches: int) -> None:
+    """Wait for this thread's oldest launches until ``launches`` more fit in the in-flight bound (every one when
+    ``launches`` is the bound or more)."""
+    if not on_device():
+        return
+    inflight = _inflight()
+    while inflight and _max_inflight() - len(inflight) < launches:
+        inflight.popleft().synchronize()
+
+
+def wait_launch(launch_event) -> None:
+    """Until the launch whose ``after_launch`` returned ``launch_event`` has finished. The graphs run in launch order on
+    the default stream, so it and every earlier launch of this thread leave the in-flight window; later launches stay.
+    An event no longer in the window (a wait already covered it) is waited for and changes nothing."""
+    if launch_event is None:
+        return
+    launch_event.synchronize()
+    if not on_device():
+        return
+    inflight = _inflight()
+    if any(event is launch_event for event in inflight):
+        while inflight.popleft() is not launch_event:
+            pass
+
+
 def wait_uploads() -> None:
     """Make the default stream (the graphs) wait, with one event, for the uploads this thread put on the side stream
     since the last submit. A readback the copy thread queued in between only waits on a finished graph, so it costs
@@ -349,6 +397,17 @@ def last_launch_event() -> Optional[Any]:
         return None
     inflight = _inflight()
     return inflight[-1] if inflight else None
+
+
+def queued_event() -> Optional[Any]:
+    """An event after everything this thread has queued on the default stream so far, launches and the work between
+    them (a freed page's zero fill), or None in a CPU-mode process. Not a launch: it takes no place in the in-flight
+    window and no part in the launch counts."""
+    if not on_device():
+        return None
+    import torch_neuronx
+
+    return _default(torch_neuronx.current_device()).record_event()
 
 
 def after_launch() -> Optional[Any]:

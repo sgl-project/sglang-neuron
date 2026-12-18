@@ -3318,7 +3318,7 @@ def _exp_impl(
         f"exp tile size must match the K tile size, got {atp.exp_inst_elems=}, {_K_TILE_SZ=}",
     )
 
-    # trn3 B1 has the Vector-Engine nisa.exponential, which subtracts max_value directly, whereas
+    # trn3 has the Vector-Engine nisa.exponential, which subtracts max_value directly, whereas
     # nisa.activation on the Scalar Engine adds a bias. mm1_running_max is stored pre-negated
     # (mm1_section_max is reduced with negate=True), so the Scalar path uses it as-is and the Vector
     # path needs it flipped back to a true max. Hoisted out of the tile loop: it is per Q group.

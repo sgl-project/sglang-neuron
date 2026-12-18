@@ -42,21 +42,27 @@ the decode over ZMQ.
 
 ## Building
 
-In the serving container (it has git, gcc, g++, patchelf, binutils and the EFA headers under `/opt/amazon/efa`), with
-the Python the servers run first on `PATH`: the script builds for the `python3` it finds there, and names the wheel
-after the CUDA major of that Python's torch (`nixl_cu13` for the container's torch 2.14.0+cu130), the module NIXL's
-meta package imports. `<out dir>` must not exist.
+Build it in the serving container, on either arch. The build needs git, the system's gcc, g++, patchelf and binutils in
+`/usr/bin` (it compiles with those whatever else is on `PATH`), the EFA installer's libfabric under `/opt/amazon/efa`,
+and hwloc's and numa's development files (`libhwloc-dev`, `libnuma-dev`, which it finds through that gcc's multiarch
+directory); the script checks for them before it builds. Put the Python the servers run first on `PATH`: the script
+builds for the `python3` it finds there. The wheel is `nixl_cu13` on every base, though it links no CUDA: NIXL's meta
+package imports that module under a CUDA 13 torch, and under a CPU torch the first of `nixl_cu13`, `nixl_cu12` and
+`nixl_rocm` it finds (`sglang_neuron/distributed/nixl_build.py` names it for the plugin). `<out dir>` must not exist.
 
 ```bash
 NIXL_WHEELS=<dir> bash tools/build_nixl.sh <out dir>
 ```
 
 `NIXL_WHEELS` holds the build tools and the `nixl` 1.5.0 meta wheel that `tools/build_nixl.sh` pins by sha256
-(`TOOL_WHEELS` and `META_WHEEL`). On a machine with PyPI, with those lines in `req.txt`:
+(`TOOL_WHEELS` and `META_WHEEL`). pkgconf and ninja carry a binary, so each pins one file per arch; the others are pure
+Python, one file for both. On a machine with PyPI, with those lines in `req.txt`, for the build's arch (both arches can
+share one directory):
 
 ```bash
+ARCH=x86_64  # or aarch64
 pip download --no-deps --require-hashes -r req.txt --only-binary=:all: --implementation cp --python-version 3.14 \
-  --platform manylinux_2_28_x86_64 --platform manylinux2014_x86_64 --platform manylinux_2_17_x86_64 --platform any \
+  --platform manylinux_2_28_$ARCH --platform manylinux2014_$ARCH --platform manylinux_2_17_$ARCH --platform any \
   -d <dir>
 ```
 

@@ -24,6 +24,8 @@ import torch
 logger = logging.getLogger(__name__)
 
 _configured_local_rank: int | None = None
+#: The launch's core list, kept by configure_worker (launch_cores).
+_launch_core_list: list[int] | None = None
 _rank_tensors: list[torch.Tensor] = []
 
 
@@ -52,6 +54,17 @@ def freeze_gc_heap() -> None:
 
     gc.collect()
     gc.freeze()
+
+
+def launch_cores() -> list[int] | None:
+    """The server's NeuronCores as the launch named them (``cpu_placement.server_cores``), also
+    after :func:`configure_worker` has narrowed this process's ``NEURON_RT_VISIBLE_CORES`` to its
+    own core; ``None`` when the launch named none (every core of the node in order)."""
+    if _configured_local_rank is not None:
+        return None if _launch_core_list is None else list(_launch_core_list)
+    from sglang_neuron.cpu_placement import server_cores
+
+    return server_cores()
 
 
 def worker_core(local_rank: int) -> int:
@@ -172,7 +185,11 @@ def configure_worker(local_rank: int) -> torch.device:
                 f"not {local_rank}"
             )
         return neuron_device()
+    global _launch_core_list
     core = worker_core(local_rank)
+    from sglang_neuron.cpu_placement import server_cores
+
+    _launch_core_list = server_cores()  # before this process's list is narrowed to its core
     limit_worker_threads()
     os.environ["NEURON_RT_VISIBLE_CORES"] = str(core)
     # SGLANG_NEURON_PROFILE_CORE=<core>[,...] (with PROFILE_DIR): the runtime's system trace on those cores' workers

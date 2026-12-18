@@ -39,8 +39,7 @@ KV_STATIC_SCALE = 2.0**-6
 """The decode kernel's static KV scale, 2^-6. The writer multiplies the latent and k_pe by ``1 / KV_STATIC_SCALE`` (no
 amax, no reciprocal, no factor word); the readers fold the constant into the softmax scale (scores) and into the
 p-transpose eviction (context). It is part of the cache format: every writer and reader of one cache, on every node,
-uses the same value. The plugin's ``models.glm52.layout.decode.gk_geometry.KV_SCALE`` is the same value
-(``tests/unit/models/glm52/layout/test_static_kv_scale.py`` holds them equal)."""
+uses the same value. The plugin's ``models.glm52.layout.decode.gk_geometry.KV_SCALE`` is the same value."""
 
 
 """

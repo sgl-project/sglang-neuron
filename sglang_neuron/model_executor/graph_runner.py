@@ -98,9 +98,8 @@ COMPILER_ARGS = [
     f"--hbm-scratchpad-page-size={SCRATCHPAD_PAGE_MB}",
 ]
 
-# The live context of synthetic decode rows (warm-up, and an idle DP rank's dummy step), every page on the reserved
-# block. A one-token context makes an idle DP rank's dummy step slower than the real ranks' steps, and every rank then
-# waits for it.
+# The live context of the GLM-5.2 GK decode's MTP dummy rows (models/glm52/decode/runtime.py), every page on the
+# reserved block. The platform's own decode dummies are one-token rows on block 0 (_synthetic_inputs).
 DUMMY_LIVE_CTX = 1024
 
 # torch-neuronx's backend option that makes a graph whose lowering or execution fails raise, where it would otherwise
@@ -268,6 +267,23 @@ def check_prefill_tiles(token_buckets) -> None:
             "the segmented prefill kernel compiles silently and generates garbage on an unsupported tile; choose the "
             "chunk from that set (--chunked-prefill-size)"
         )
+
+
+def zero_reserved_kv_page(runtime) -> None:
+    """Zero the reserved page of ``runtime``'s KV pool where the pool offers it (NeuronMHATokenToKVPool
+    .zero_reserved_page): the pool itself, the full-attention pool of a hybrid linear one, and both pools of a hybrid
+    sliding-window one (SGLang's SWAKVPool, whose window tables map an evicted page to page 0); a runtime without a
+    pool, or another pool, keeps its own."""
+    from sglang_neuron.mem_cache.memory_pool import full_attention_pool
+
+    pool = getattr(getattr(runtime, "model_runner", None), "token_to_kv_pool", None)
+    if pool is None:
+        return
+    pools = [full_attention_pool(pool), getattr(pool, "full_kv_pool", None), getattr(pool, "swa_kv_pool", None)]
+    for each in {id(each): each for each in pools if each is not None}.values():
+        zero = getattr(each, "zero_reserved_page", None)
+        if zero is not None:
+            zero()
 
 
 class NeuronModelRuntime:
@@ -741,6 +757,9 @@ class NeuronModelRuntime:
             if targets and armed:
                 # and the tensors the graph declares it writes (a model's KV caches beside its kernels' outputs)
                 check_in_place(written, targets, kind)
+        # the warm-up's dummies wrote the reserved slot 0, which the decode kernel's -1 columns can gather (masked); the
+        # page goes back to zeros before the runtime serves (with the fill the pool compiled as it was built)
+        zero_reserved_kv_page(self)
         if group is not None:
             # every shape warmed with a recorded NEFF on every rank, one program per shape on all of them
             spmd_check.check(group, self.tp_size)
@@ -758,7 +777,8 @@ class NeuronModelRuntime:
 
     def _synthetic_inputs(self, kind: str, bucket: int, context: Optional[int] = None) -> dict:
         """Warm-up and idle-rank dummy inputs. KV writes land only in SGLang's reserved page 0 (slot 0) and reads only
-        touch block 0, so a dummy never disturbs live requests."""
+        touch block 0, so a dummy never disturbs live requests; a decode dummy attends only its own token, so what it
+        writes there stays finite."""
         if kind == "prefill":
             T = bucket
             # the table of the warmed context bucket (the server's longest context by default): a wider one would hold
@@ -789,18 +809,18 @@ class NeuronModelRuntime:
                                                            device=dev) for name, spec in kinds.items()})
             return out
         bs = bucket
-        seq_len = min(DUMMY_LIVE_CTX, context or self.buckets.max_model_len)
-        # laid out like a real row's table: the reserved block for the live pages, -1 after them (a table of block 0 in
-        # every column makes the attention read all of it, and an idle rank then holds up every rank's step)
-        live_pages = -(-seq_len // self.block_size)
+        # Position 0 over the reserved block, like a batch's padding rows: a dummy attends only its own token, so its
+        # slot-0 K/V depends on nothing written before. Dummies that attended page 0 as a prior fed each other's slot-0
+        # K/V back until it went non-finite (Trn3, SDK 2.34), and the decode kernel's -1 columns gather pool pages,
+        # page 0 among them, under the mask of every row whose table runs past its pages.
         block_table = torch.full((bs, self.buckets.max_blocks(context)), -1, dtype=torch.int32)
-        block_table[:, :live_pages] = 0
+        block_table[:, 0] = 0
         md = NeuronForwardMetadata(
             is_prefill=False, batch_size=bs, num_tokens=bs,
             block_table=block_table,
             slot_mapping=torch.zeros(bs, dtype=torch.long),
-            seq_lens=torch.full((bs,), seq_len, dtype=torch.long),
-            positions=torch.full((bs,), seq_len - 1, dtype=torch.long),
+            seq_lens=torch.ones(bs, dtype=torch.long),
+            positions=torch.zeros(bs, dtype=torch.long),
             cached_seq_len=0,
         )
         out = self.build_model_inputs(md, token_ids=torch.ones(bs, dtype=torch.int32), bucket=bs, context=context)
@@ -1047,10 +1067,17 @@ class NeuronModelRuntime:
             block_table = torch.full((B, bucket_blocks), -1, dtype=torch.int32)
             w = min(md.block_table.shape[1], bucket_blocks)
             block_table[:n, :w] = md.block_table[:, :w]
-            # padded rows: position 0 over SGLang's reserved page 0, so every row has exactly one valid key; a fully
-            # masked row would fault the decode kernel. Under DCP only rank 0 holds that key, and the other ranks'
-            # IDLE_SINK keeps their empty row finite and out of the merge (decode_context_parallel.group_sinks)
-            block_table[n:, 0] = 0
+            # padded rows: position 0, so every row has exactly one valid key (its own token); a fully masked row would
+            # fault the decode kernel. Under DCP only rank 0 holds that key, and the other ranks' IDLE_SINK keeps their
+            # empty row finite and out of the merge (decode_context_parallel.group_sinks). A padded row writes slot 0
+            # but names the first real row's first block: the decode kernel attends the batch in one masked tile, where
+            # a masked NaN reaches every row. On the transformer core, whose paged inputs repeat a real row's first
+            # block past its prior, no row of a batch with a real row then reads page 0. A kernel that takes -1 columns
+            # gathers pool pages spread over the cache for them (page 0 among them, page 0 alone for a cache under 128
+            # blocks), so it relies on every page staying finite: zeroed at build, on free and, for page 0, after the
+            # warm-up (NeuronMHATokenToKVPool.zero_reserved_page). Under DCP padded rows keep block 0.
+            real_first = int(md.block_table[0, 0]) if n else -1
+            block_table[n:, 0] = real_first if real_first >= 0 and getattr(self, "dcp", None) is None else 0
             cached, kv_segment = 0, 0
             padded_reqs = B
             max_query_len = 1

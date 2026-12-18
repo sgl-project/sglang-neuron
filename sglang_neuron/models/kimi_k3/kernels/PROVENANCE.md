@@ -11,13 +11,13 @@
 Both parts were forked from Kimi-K3 kernels written in the Neuron kernel library's layout (an `nkilib` tree of `core/`,
 `experimental/` and `models/` packages). Here they take this package's layout: each part's sub-packages by function
 (below), the library's folder names and model-family names dropped. They are maintained here, not refreshed from
-elsewhere: each part's `MANIFEST.json` records every file's sha256, `tests/unit/models/kimi_k3/test_kernel_manifests.py`
+elsewhere: each part's `MANIFEST.json` records every file's sha256, `python tools/kimi_k3/kernel_manifests.py --check`
 holds the kernels to it, and every change since the fork is listed below. After an edit, list it here and rewrite the
 manifest (`python tools/kimi_k3/kernel_manifests.py --write <decode|prefill>`).
 
-The kernels run on the pinned Neuron SDK 2.33.0 (`sglang_neuron/release/neuron_sdk.toml`) with the compiler options of
+The kernels run on the pinned Neuron SDK release (`sglang_neuron/release/neuron_sdk.toml`) with the compiler options of
 the served programs. Neither part ships a prebuilt device library or depends on a private one: `tools/neuron_release.py
-guard` (run by `tests/unit/release/test_guard.py`) checks the package and the served NEFFs. Nothing here imports the
+guard` checks the package and the served NEFFs. Nothing here imports the
 serving image's `nkilib`: the library modules the kernels need are vendored with them, and the modules import each
 other by relative imports.
 
@@ -115,5 +115,24 @@ builds the scan constants itself); and the other blockwise MoE forms (`moe_cte.p
   `prefill/moe/bwmm_shard_on_I.py`. Four attribute docstrings move to right after the assignment that they document
   (`decode/tkg_moe.py` `ROUTER_DTYPES`; `decode/tkg_mla_paged.py` `_DEEP_SUMS`, `_WGATE_EARLY_FORMS` and
   `_MX_SCALE_PLAN_SLOT`). Lines are added, removed and moved. No code changed.
+- `decode/`: the kernels trace on nki 0.8 as well as on nki 0.7. nki 0.8 refuses an SBUF access that skips partitions
+  (a partition step), so `utils/nki_compat.py` states whether the tracing nki takes one (`PARTITION_STEP_ACCESS`,
+  nki older than 0.8). Where it does not, each DMA that wrote or read every 32nd partition (the MX scale rows over
+  the 4 quadrants, the MLA own-row tiles, the token and gate tables of the dynamic routed MoE) is issued as DMAs over
+  consecutive partitions: one DMA for each quadrant (`moe/routed/moe_routed.py` `_load_scale_rows`,
+  `_load_scale_rows_of` and the expert stream's `_load_scale_rows`; `multinode/tkg_moe_routed_tiles.py`
+  `_scale_row_loads`), or one for each row (`tkg_mla_block.py`, `multinode/tkg_moe_routed_dynamic.py`). The same
+  bytes go to the same partitions. On nki 0.7 the instructions do not change.
+- `decode/`: on nki 0.8, the MX scale-row loads on hardware DGE take 2 neighboring partitions in each of the 4
+  quadrants per DMA, a multi-row partition (`utils/nki_compat.py` `quadrant_pairs`, `ap(partition_axes=...)`),
+  instead of 4 neighboring partitions of one quadrant: one DMA for each pair of rows r, r + 1
+  (`moe/routed/moe_routed.py` `_load_scale_rows` across the quadrants on a hardware-DGE queue,
+  `_load_scale_rows_of`, the expert pipeline's `_load_scale_rows`; `multinode/tkg_moe_routed_tiles.py`
+  `_scale_row_loads` for a runtime expert id and whole quadrants). The loads on the static queue keep one DMA for
+  each quadrant. The same bytes go to the same partitions. On nki 0.7 the instructions do not change.
 
 No kernel arithmetic, kernel name or environment variable name is changed.
+
+For the 0.2.0 public release, the `is_trn3_b1` docstrings (`decode/utils/kernel_helpers.py`,
+`prefill/utils/kernel_helpers.py`, `prefill/moe/utils/kernel_helpers.py`) and the `prefill/utils/trn_target.py`
+docstring name only released targets. No code changed.

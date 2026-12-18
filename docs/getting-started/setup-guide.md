@@ -6,14 +6,15 @@ environment you build by hand, for working on the plugin itself.
 ## Use the container
 
 The image `public.ecr.aws/neuron/pytorch-inference-sglang-neuron:<tag>` holds SGLang at `43881a7`, the plugin, the
-Neuron SDK 2.33.0 libraries and compiler, and NIXL for prefill/decode disaggregation. It sets `SGLANG_PLATFORM=neuron`,
-so a server starts with SGLang's own launcher and no other setup.
+Neuron SDK libraries and compiler, and NIXL for prefill/decode disaggregation. The published 0.2.0 image, one tag for
+x86_64 and aarch64, and an image built from this checkout both have Neuron SDK 2.34.1. It sets
+`SGLANG_PLATFORM=neuron`, so a server starts with SGLang's own launcher and no other setup.
 
 What the host needs:
 
-- A Trainium instance (Trn3 for the language models, trn2.48xlarge for the diffusion pipelines; each
-  [recipe](../model-recipes/index.md) names its own).
-- The Neuron driver of Neuron SDK 2.33.0 (`aws-neuronx-dkms` 2.31.7.0 or later): `ls /dev/neuron*` lists the devices.
+- A Trainium instance (Trn3 for the language models, Trn3 Gen2 also for Qwen3-0.6B, Qwen3-8B, GLM-4-9B, Qwen3-30B-A3B
+  and GPT-OSS-120B, trn2.48xlarge for the diffusion pipelines; each [recipe](../model-recipes/index.md) names its own).
+- The Neuron driver of Neuron SDK 2.34.1 (`aws-neuronx-dkms` 2.32.6.0 or later): `ls /dev/neuron*` lists the devices.
   On an instance that just booted, wait until it does.
 - Docker, and the checkpoints on a local disk.
 - For prefill/decode over two nodes: EFA (`/dev/infiniband/uverbs*`) between the nodes.
@@ -54,32 +55,32 @@ leave `NIXL_PLUGIN_DIR` unset ([NIXL patches](../../patches/nixl/README.md) says
 
 ### The validated release
 
-The plugin is pinned to Neuron SDK 2.33.0. `sglang_neuron/release/neuron_sdk.toml` names it: each package below with the URL
-it is published at and its sha256 (the wheel's or the .deb's, as the index lists it), the libraries' own sha256, and
-the release's container by digest. GLM-5.2's hardware gates ran on it, with the two deviations
-below ([Measured](../model-recipes/glm52.md#measured)). GPT-OSS's gates ran on
-an earlier, pre-release build of the same compiler line, neuronx-cc 2.28.4568.0, the oldest its sampling tail accepts
+The plugin is pinned to Neuron SDK 2.34.1, one pin an architecture: `sglang_neuron/release/neuron_sdk.toml` (amd64)
+and `sglang_neuron/release/neuron_sdk_arm64.toml` (arm64) each name every package below with the URL it is published at
+and its sha256 (the wheel's or the .deb's, as the index lists it), the libraries' own sha256, and the release's
+container by digest. The release builds neuronx-cc and torch-neuronx once an architecture, from one source each, so
+the two pins differ in those builds and in their files; a launch and the check read the machine's own. The hardware
+gates ran in the 0.2.0 image, on both architectures. GPT-OSS's sampling tail needs neuronx-cc 2.28.4568.0 or later
 (`SORTED_TOPK_MIN_COMPILER` in `sglang_neuron/ops/gpt_oss_giga_tail.py`).
 
 | Package | Version | Published at |
 |---|---|---|
-| neuronx-cc | 2.28.7631.0+8f7b0cf5 | pip.repos.neuron.amazonaws.com |
-| nki | 0.7.0+37713544100.gfede04bb | pip.repos.neuron.amazonaws.com |
-| aws-neuronx-runtime-lib | 2.35.30.0-d2725ccb8 | apt.repos.neuron.amazonaws.com |
-| aws-neuronx-collectives | 2.35.43.0-354ad3064 | apt.repos.neuron.amazonaws.com |
-| aws-neuronx-tools | 2.33.38.0-f874d5618 | apt.repos.neuron.amazonaws.com |
-| aws-neuronx-dkms (the host's driver) | 2.31.7.0 or later | apt.repos.neuron.amazonaws.com |
+| neuronx-cc (amd64) | 2.29.40821.0+49bd17bc | pip.repos.neuron.amazonaws.com |
+| neuronx-cc (arm64) | 2.29.40821.0+49bd17bc | pip.repos.neuron.amazonaws.com |
+| nki | 0.8.1+48175565016.gc1567cff | pip.repos.neuron.amazonaws.com |
+| aws-neuronx-runtime-lib | 2.36.47.0-16ab5d80c | apt.repos.neuron.amazonaws.com |
+| aws-neuronx-collectives | 2.36.15.0-8875d385c | apt.repos.neuron.amazonaws.com |
+| aws-neuronx-tools | 2.34.58.0-e55ceef94 | apt.repos.neuron.amazonaws.com |
+| aws-neuronx-dkms (the host's driver) | 2.32.6.0 or later | apt.repos.neuron.amazonaws.com |
 
-The release's own torch-neuronx container,
-`public.ecr.aws/neuron/torch-neuronx:2.14.0-neuronx-py314-sdk2.33.0-ubuntu26.04` at digest
-`sha256:b4648437b8c7dbfa2acde18301a4bb4ae9658da5a412da75c59693ed4fd308ec`, carries these packages, with
-torch-neuronx 2.14.3.0.1+b1b6c66 built from the release's public source (the published wheels are 2.14.3.0.282). A
-launch takes any build of the 2.14.3 line. Pull the container by the digest: a tag can be moved. The SGLang-Neuron
-image is built on this container, so it runs these packages and its torch-neuronx 2.14.3.0.1+b1b6c66, with NIXL added.
+The published 0.2.0 image installs these packages from the release's repositories, with torch 2.14.0+cpu and the
+release's torch-neuronx of the 2.14.3.1 line (2.14.3.1.63833+0992ca3 on amd64, 2.14.3.1.16495+0992ca3 on arm64, one
+source), and adds NIXL. A launch takes any build of the 2.14.3.1 line. An image built from this checkout
+(`docker/build.sh`) starts from the release's own torch-neuronx container,
+`public.ecr.aws/neuron/torch-neuronx:2.14.3.1-neuronx-py314-sdk2.34.1-ubuntu26.04`, pulled by the digest the pin
+names ([image]): a tag can be moved.
 
-This guide runs as written in that container: the setup script, `tools/neuron_release.py check` and a Qwen3-0.6B TP4
-server at the flags of [its recipe](../model-recipes/qwen3.md) answering a greedy request, on a trn3 node. On a node
-without PyPI access, give the script a wheelhouse (below).
+On a node without PyPI access, give the setup script a wheelhouse (below).
 
 A GLM-5.2 launch, prefill or decode, refuses a neuronx-cc, nki, runtime or collectives library other than the pinned
 ones, naming the pinned package; it reads the versions only. To check an environment's installed files against the
@@ -90,12 +91,10 @@ pin's hashes, run it with the launch's environment, from a checkout of this repo
 python tools/neuron_release.py check    # one line per package, exit status 1 when any differs
 ```
 
-The hardware gates ran the pinned packages in an Ubuntu 24.04 container (glibc 2.39) with Python 3.14.6 and torch
-2.14.0+cu130, and two packages beside the release (`deviations` in the pin, each with its reason):
+Beside the release, the image runs one package the release does not ship (`deviations` in the pin, with its reason):
 
-| Package | Version | Why not the release's |
+| Package | Version | Why |
 |---|---|---|
-| torch-neuronx | 2.14.3.0.2115+149b6fca1 | the release's builds (the 2.14.3.0.282 wheels, the container's 2.14.3.0.1) need glibc 2.43 (Ubuntu 26.04) |
 | NIXL (nixl-cu13) | 1.5.0 | the release ships no NIXL; the PD transfer registers its KV regions with it |
 
 ### Why SGLang runs from a source checkout

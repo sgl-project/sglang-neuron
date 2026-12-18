@@ -122,7 +122,9 @@ client and prints the accuracy, about 0.92 ([examples/qwen3_8b](../../examples/q
 node:
 
 ```bash
-docker run --rm --network host $IMAGE bash /opt/sglang-neuron/examples/qwen3_8b/run_gsm8k.sh
+git clone --branch v0.2.0 https://github.com/sgl-project/sglang-neuron.git
+docker run --rm --network host -v $PWD/sglang-neuron:/opt/sglang-neuron:ro $IMAGE \
+  bash /opt/sglang-neuron/examples/qwen3_8b/run_gsm8k.sh
 ```
 
 On a host without internet access, give it a copy of GSM8K's `test.jsonl`:

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """A per-input binding cache for torch-neuronx's compiled-graph executor.
 
-torch-neuronx's ``Executor`` redoes all of its input handling in Python on every call: it prepares each input
+torch-neuronx's ``Executor`` redoes its input handling in Python on every call: it prepares each input that needs it
 (``_prepare_inputs``: copies scalars and CPU tensors to the device, makes inputs contiguous, views 64-bit integers as
 32 bits) and validates every mutated input's copy-back target before and after the run (``_validate_copy_back_targets``,
 ``_writeback_shadowed_aliases``). A serving graph has hundreds of inputs (weights, KV pools, packed tables) and a step
@@ -11,8 +11,9 @@ What the cache does:
 
 * Per executor and input position it keeps the last input object and its prepared tensor, when preparation returned
   the input itself or a view of it (no copy). The same object next time reuses the prepared tensor. Anything else goes
-  through torch-neuronx's own per-input preparation (``_prepare_one``), and inputs that get copied are prepared on
-  every call.
+  through the executor's own per-input preparation (``Executor._prepare_input``, which ``_prepare_inputs`` runs for
+  each input that needs preparing and which returns any other input as it is), and inputs that get copied are prepared
+  on every call.
 * An executor with an input that torch-neuronx's weight-layout optimization relayouts is left to torch-neuronx's
   ``_prepare_inputs`` on every call, since the relayout isn't cached here. The serving graphs don't enable it.
 * The copy-back checks are skipped when every copy-back input and output is the same object the previous call checked,
@@ -21,9 +22,7 @@ What the cache does:
 * After ``arm_writeback``, this thread's next call records its copy-back targets and whether the NEFF wrote each in
   place (``take_writeback``). A PP stage uses it to prove its forward wrote the boundary into its seam slot.
 * If an executor's first call finds no tensor dump policy (TORCH_NEURONX_DYNAMO_TENSOR_DUMPS), it drops its tensor
-  dumper, which would otherwise reread the environment twice per call to dump nothing. The same call reads
-  TORCH_NEURONX_DYNAMO_DISABLE_CPU_AUTOCOPY once for the executor's per-input preparations, which torch-neuronx's own
-  preparation rereads on every call.
+  dumper, which would otherwise reread the environment twice per call to dump nothing.
 
 The cache keys on object identity, and holds the previous call's inputs, so an input's id cannot be reused while it is
 cached; it keeps the previous step's per-step inputs alive one extra step. A cached input whose storage were replaced
@@ -31,11 +30,12 @@ under the same object (``set_``, ``resize_``, ``param.data = other``) would be s
 never does that to a graph input, and a KV cache bind calls ``invalidate``, so the next call prepares every input
 again.
 
-The wrapped methods' sources, and those of the methods whose protocol the cache relies on (``Executor.__call__``: the
-order of the three, the tensor dumper and the copy-back map; ``_allocate_output``: an aliased output is its input's
-prepared tensor; ``_process_outputs``: an output is returned as allocated unless its dtype is restored), are checked
-against the torch-neuronx build this was written for (torch_pins.TORCH_NEURONX_BUILD): on another build the cache
-refuses to install, naming the method, rather than skip checks that build may have changed.
+The wrapped methods' sources, and those of the methods the cache calls or whose protocol it relies on
+(``_prepare_input``: a miss's preparation; ``Executor.__call__``: the order of the three, the tensor dumper and the
+copy-back map; ``_allocate_output``: an aliased output is its input's prepared tensor; ``_process_outputs``: an output
+is returned as allocated unless its dtype is restored), are checked against the torch-neuronx build this was written
+for (torch_pins.TORCH_NEURONX_BUILD): on another build the cache refuses to install, naming the method, rather than
+skip checks that build may have changed.
 
 Once an executor has prepared a call's inputs, it hands its NEFF cache key to this thread's next submit
 (``submitting``): ``Executor.__call__`` then allocates the outputs and calls ``execute_compiled_graph``, so a
@@ -55,22 +55,11 @@ logger = logging.getLogger(__name__)
 
 # md5 of each wrapped method's dedented source in torch_pins.TORCH_NEURONX_BUILD
 _SOURCES = {
-    "_prepare_inputs": "854811810186d81c4a61e9e0b87f473b",
-    "_validate_copy_back_targets": "75186816b9e63cf3bb82c293d031a692",
-    "_writeback_shadowed_aliases": "5bc1bbe059d51113e776c49a5c071f07",
-    # not wrapped: the call protocol the cache relies on
-    "__call__": "5b2ca9388610897872693f4590e0a7ab",
-    "_allocate_output": "74c8f1351a8bec153bbb27191a4cb30d",
-    "_process_outputs": "d83d5d1cd4586794123effd230c90ad5",
-}
-# The same for torch-neuronx 2.14.3.1 (Neuron SDK 2.34.0, its container's 2.14.3.1.4+c2c6277). It prepares only the
-# inputs that need it (_C._graph_inputs_to_prepare), what _prepare_inputs below does by binding, so its own method is
-# kept and only announced; _validate_copy_back_targets and _writeback_shadowed_aliases gained fast paths that keep the
-# contract the wrappers rely on (the copy-back targets validated, each result written back or already in place).
-_SOURCES_2_14_3_1 = {
     "_prepare_inputs": "f5712a26b54c2b604157ad1d326f8cf0",
     "_validate_copy_back_targets": "9747112abcf2a04e8dcc91731c7b7048",
     "_writeback_shadowed_aliases": "b8f73cc99415b95b7ed724b93bbfb592",
+    # not wrapped: the per-input preparation a miss calls, and the call protocol the cache relies on
+    "_prepare_input": "90ba81096cb2d60a94980cb7456fe166",
     "__call__": "c8b358ce4dd6f5252062211d8ebe707d",
     "_allocate_output": "74c8f1351a8bec153bbb27191a4cb30d",
     "_process_outputs": "d83d5d1cd4586794123effd230c90ad5",
@@ -124,34 +113,6 @@ def _same_storage(inp, prepared) -> bool:
     return prepared._base is root
 
 
-def _prepare_one(executor, inp, index: int, device_str: str, disable_cpu_autocopy: bool):
-    """One input of torch-neuronx's Executor._prepare_inputs (its loop body without the weight-layout relayout, which
-    the caller leaves to the original)."""
-    import torch
-
-    if not isinstance(inp, torch.Tensor):
-        tensor = torch.tensor(inp, device=device_str)
-    elif inp.device.type == "cpu":
-        if disable_cpu_autocopy:
-            raise RuntimeError(f"Input tensor at index {index} is on cpu device, expected neuron. "
-                               "Move tensor to Neuron device first with tensor.to('neuron')")
-        tensor = inp.to(device_str)
-    else:
-        tensor = inp
-    if not tensor.is_contiguous():
-        tensor = tensor.contiguous()
-    if tensor.dtype in executor.INT_64_TO_32:
-        if tensor.dim() == 0:
-            tensor = tensor.reshape(1).view(executor.INT_64_TO_32[tensor.dtype])
-        else:
-            tensor = tensor.view(executor.INT_64_TO_32[tensor.dtype])
-    elif tensor.dtype == torch.float64:
-        tensor = tensor.to(torch.float32)
-    elif tensor.dtype == torch.complex128:
-        tensor = tensor.to(torch.complex64)
-    return tensor
-
-
 def _prepare_inputs(original):
     def prepare(self, inputs, device_id):
         _current(self)
@@ -164,11 +125,6 @@ def _prepare_inputs(original):
                 # the dumper rereads its policy from the environment on every call, twice; with none set at the
                 # executor's first call it dumps nothing, and the serving process's environment does not change
                 self._tensor_dumper = None
-            # torch-neuronx's own preparation rereads this on every call; the serving process's environment does not
-            # change, so a miss (every step's own inputs miss) uses the executor's first reading
-            from torch_neuronx.neuron_dynamo_backend.settings import _getenv_bool
-
-            self._sgn_no_autocopy = _getenv_bool("TORCH_NEURONX_DYNAMO_DISABLE_CPU_AUTOCOPY", False)
             prepared = original(self, inputs, device_id)
             self._sgn_prepared = [(inp, p) if i not in wlo and _same_storage(inp, p) else None
                                   for i, (inp, p) in enumerate(zip(inputs, prepared))]
@@ -183,28 +139,14 @@ def _prepare_inputs(original):
             self._sgn_prepared = None
             return prepare(self, inputs, device_id)
         device_str = _device_str(device_id)
-        no_autocopy = self._sgn_no_autocopy
         prepared = [None if entry is None else entry[1] for entry in cache]
         for i in misses:
-            p = _prepare_one(self, inputs[i], i, device_str, no_autocopy)
+            p = self._prepare_input(i, inputs[i], device_str)
             prepared[i] = p
             cache[i] = (inputs[i], p) if _same_storage(inputs[i], p) else None
         return prepared
 
     return prepare
-
-
-def _noting_first_call(prepare):
-    """torch-neuronx 2.14.3.1's own _prepare_inputs, noting each executor's first call for the SPMD check (which the
-    binding cache's _prepare_inputs does on the older builds)."""
-    def prepare_noted(self, inputs, device_id):
-        prepared = prepare(self, inputs, device_id)
-        if "_sgn_noted" not in self.__dict__:
-            self._sgn_noted = True
-            spmd_check.note_first_call(self)
-        return prepared
-
-    return prepare_noted
 
 
 def _announcing(prepare):
@@ -289,7 +231,7 @@ def check_call_protocol() -> None:
     ``torch_neuronx._C.execute_compiled_graph`` by module attribute, which backend.device_io.add_pre_execute wraps."""
     from torch_neuronx.neuron_dynamo_backend.executor import Executor
 
-    if _md5(Executor, "__call__") not in (_SOURCES["__call__"], _SOURCES_2_14_3_1["__call__"]):
+    if _md5(Executor, "__call__") != _SOURCES["__call__"]:
         raise RuntimeError("torch-neuronx's Executor.__call__ differs from the build the plugin's pre-execute hook "
                            f"was written for (torch-neuronx {torch_pins.TORCH_NEURONX_BUILD}: it calls "
                            "torch_neuronx._C.execute_compiled_graph by module attribute); re-validate "
@@ -303,18 +245,13 @@ def install() -> None:
         return
     from torch_neuronx.neuron_dynamo_backend.executor import Executor
 
-    found = {name: _md5(Executor, name) for name in _SOURCES}
-    native_prepare = found == _SOURCES_2_14_3_1
-    if not native_prepare:
-        changed = [name for name, want in _SOURCES.items() if found[name] != want]
-        if changed:
-            raise RuntimeError(f"torch-neuronx's Executor.{', Executor.'.join(changed)} differ from the builds the "
-                               f"plugin's executor binding cache was written for (torch-neuronx "
-                               f"{torch_pins.TORCH_NEURONX_BUILD} and 2.14.3.0.2115); re-validate "
-                               "sglang_neuron/backend/executor_cache.py against this torch-neuronx")
-    # 2.14.3.1 prepares only the inputs that need it itself: keep its method, announced for the program-switch fence
-    Executor._prepare_inputs = _announcing(_noting_first_call(Executor._prepare_inputs) if native_prepare
-                                           else _prepare_inputs(Executor._prepare_inputs))
+    changed = [name for name, want in _SOURCES.items() if _md5(Executor, name) != want]
+    if changed:
+        raise RuntimeError(f"torch-neuronx's Executor.{', Executor.'.join(changed)} differ from the build the "
+                           f"plugin's executor binding cache was written for (torch-neuronx "
+                           f"{torch_pins.TORCH_NEURONX_BUILD}); re-validate sglang_neuron/backend/executor_cache.py "
+                           "against this torch-neuronx")
+    Executor._prepare_inputs = _announcing(_prepare_inputs(Executor._prepare_inputs))
     Executor._validate_copy_back_targets = _validate_copy_back_targets(Executor._validate_copy_back_targets)
     Executor._writeback_shadowed_aliases = _writeback_shadowed_aliases(Executor._writeback_shadowed_aliases)
     _installed = True

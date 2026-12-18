@@ -209,9 +209,9 @@ def register_hooks(registry, hook_type) -> None:
         pd_rebootstrap_cached_tokens.register(registry, around)
         # the decode request table's reset drains a model's recurrent-state pool first
         decode_state_drain.register(registry, around)
-        if policy.decode_layout:
-            # the pools of a declared decode layout announce their drafter-row form and state page rule, outside the
-            # DCP registration registered above
+        if policy.decode_layout and policy.dcp_size > 1:
+            # the pools of a declared DCP decode layout announce their drafter-row form and state page rule, wrapped
+            # outside dcp_page_transfer's decode hooks above, whose source pins cover these targets
             from sglang_neuron.sglang_patches import decode_pool_frames
 
             decode_pool_frames.register(registry, around)
@@ -230,12 +230,9 @@ def register_hooks(registry, hook_type) -> None:
 
 
 def _set_nixl_progress_delay(delay_us: int) -> None:
-    import importlib
+    from sglang_neuron.distributed import nixl_build
 
-    from sglang_neuron.disaggregation.nixl_backend import nixl_backend_module
-
-    # NIXL's meta package imports the variant of the CUDA major the installed torch was built for (nixl_backend)
-    bind = importlib.import_module(f"{nixl_backend_module()}._api").nixlBind
+    bind = nixl_build.api().nixlBind
     if getattr(bind, "_neuron_progress_delay", False):
         return
     agent = bind.nixlAgent

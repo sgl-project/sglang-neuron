@@ -28,11 +28,13 @@
 * The reduce-scatter can run the AdaLN that follows it as an epilogue, on each chunk's rows as they
   arrive. Nothing hides the last chunk's collective otherwise, and the epilogue's consumer would
   have had to wait for the whole scattered result.
-* On MXFP8 the whole SwiGLU FFN runs as one kernel (``allgather_mlp_reduce_scatter_mx``): its
+* On MXFP8 the whole SwiGLU FFN can run as one kernel (``allgather_mlp_reduce_scatter_mx``): its
   intermediate rows stay in SBUF, and each gather chunk's rows feed the reduce-scatter chunk that
   sends them back.
 * Every statically addressed DMA runs on the hardware DGE, as nkilib's kernels issue theirs; the
   ring's runtime-indexed loads and stores keep the default.
+* The gathers' ring order (this rank's index in its replica group, then the ranks after it) comes
+  from the caller as ``ring_ranks`` ([1, R] int32).
 """
 
 from functools import partial
@@ -46,7 +48,8 @@ from nki.collectives import ReplicaGroup
 from nkilib.core.utils.allocator import sizeinbytes
 from nkilib.core.utils.kernel_assert import kernel_assert
 from nkilib.core.utils.kernel_helpers import div_ceil
-from .adaln_quant import _is_table, adaln_epilogue
+
+from sglang_neuron.diffusion.kernels.flux.adaln_quant import _is_table, adaln_epilogue
 
 _P = nl.tile_size.pmax
 _COL_TILE = nl.tile_size.gemm_stationary_fmax
@@ -236,22 +239,24 @@ def _store_rows(res, out, out_by_rank, members, rows, row_off, slice_rows, col_s
 
 
 @nki.jit
-def allgather_matmul(x: nl.NkiTensor, w: nl.NkiTensor, groups: tuple) -> nl.NkiTensor:
+def allgather_matmul(x: nl.NkiTensor, w: nl.NkiTensor, groups: tuple, ring_ranks: nl.NkiTensor) -> nl.NkiTensor:
     """``all_gather(x) @ w`` over a replica group.
 
     Args:
         x (nl.NkiTensor): [m, K], this rank's rows; m divides by the LNC program count.
         w (nl.NkiTensor): [K, N], this rank's weight columns; N divides by the LNC program count.
         groups (tuple): Every replica group's ranks, in ``all_gather`` order.
+        ring_ranks (nl.NkiTensor): [1, R] int32, ``(i + j) % R`` at column j for this rank's index i in
+            its replica group.
 
     Returns:
         out (nl.NkiTensor): [R * m, N] in shared HBM, group rank i's rows at [i * m, (i + 1) * m).
     """
-    return _allgather_matmul(x, [w], None, groups)
+    return _allgather_matmul(x, [w], None, groups, ring_ranks)
 
 
 @nki.jit
-def allgather_swiglu(x: nl.NkiTensor, w_gate: nl.NkiTensor, w_up: nl.NkiTensor, groups: tuple) -> nl.NkiTensor:
+def allgather_swiglu(x: nl.NkiTensor, w_gate: nl.NkiTensor, w_up: nl.NkiTensor, groups: tuple, ring_ranks: nl.NkiTensor) -> nl.NkiTensor:
     """``silu(all_gather(x) @ w_gate) * (all_gather(x) @ w_up)`` over a replica group.
 
     Args:
@@ -259,15 +264,17 @@ def allgather_swiglu(x: nl.NkiTensor, w_gate: nl.NkiTensor, w_up: nl.NkiTensor, 
         w_gate (nl.NkiTensor): [K, N], this rank's gate columns; N divides by the LNC program count.
         w_up (nl.NkiTensor): [K, N], this rank's up columns.
         groups (tuple): Every replica group's ranks, in ``all_gather`` order.
+        ring_ranks (nl.NkiTensor): [1, R] int32, ``(i + j) % R`` at column j for this rank's index i in
+            its replica group.
 
     Returns:
         out (nl.NkiTensor): [R * m, N] in shared HBM, group rank i's rows at [i * m, (i + 1) * m).
     """
     kernel_assert(tuple(w_up.shape) == tuple(w_gate.shape), f"w_up is {w_up.shape} but w_gate is {w_gate.shape}")
-    return _allgather_matmul(x, [w_gate, w_up], None, groups)
+    return _allgather_matmul(x, [w_gate, w_up], None, groups, ring_ranks)
 
 
-def _allgather_matmul(x, weights, scales, groups, prologue=None, down=None):
+def _allgather_matmul(x, weights, scales, groups, ring_ranks, prologue=None, down=None):
     """``all_gather(x)`` times ``weights`` (one, or SwiGLU's gate and up) on the BF16 matmul, or with ``scales`` (each
     weight's column dequant scales) on the MX matmul; with ``prologue`` (:func:`allgather_qkv_norm_rope`), a fused
     [Q | K | V] weight's attention prologue runs in the eviction; with ``down`` (:func:`allgather_mlp_reduce_scatter_mx`),
@@ -352,10 +359,9 @@ def _allgather_matmul(x, weights, scales, groups, prologue=None, down=None):
     # static order.
     # The ring ranks live in 1x1 SBUF index tiles that each DMA reads its offset from: registers would
     # stay live across the graph's kernels, and each engine sequencer has 64.
-    me = ncc.self_index_in_replica_group(group)
     ring = [nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf) for _ in range(num_ranks)]
     for i, tile in enumerate(ring):
-        nisa.scalar_store(tile, (me + i) % num_ranks if i else me)
+        nisa.dma_copy(dst=tile, src=ring_ranks.ap(pattern=[[num_ranks, 1], [1, 1]], offset=i))
     me, remote = ring[0], ring[1:]
     if down is None:
         out_by_rank = out.reshape((num_ranks, rows_per_rank, total_cols))
@@ -777,6 +783,54 @@ _MX_SCALE_PARTITIONS = 4
 _MX_BANK_COLS = 2 * _ROW_TILE
 
 
+def _mx_sbuf_bytes(contraction: int, cols: int, num_weights: int) -> int:
+    """Per-partition SBUF of one program's MXFP8 gather pass (:func:`_sbuf_bytes` on the MX matmul): the FP8 words and
+    FP32 column scales of its weight shares, the _ROW_BUFFERS MXFP8 row tiles in flight with their MX scales, its own
+    BF16 rows and their MX lanes, the SwiGLU's second FP32 group, the BF16 result and the neutral MX scales. The
+    kernel asserts only its PSUM banks, so callers check this against the SBUF before launching it."""
+    k_tiles = div_ceil(contraction, _MX_TILE)
+    return (
+        4 * num_weights * (k_tiles + 1) * cols
+        + 5 * _ROW_BUFFERS * k_tiles * _COL_TILE
+        + 2 * (contraction + k_tiles * _MX_TILE)
+        + 8 * (num_weights - 1) * _OUT_GROUP_COLS
+        + 2 * cols
+        + _OUT_GROUP_COLS
+    )
+
+
+def _mx_scatter_bytes(contraction: int, cols: int, transpose_a: bool) -> int:
+    """Per-partition SBUF of ``matmul_reduce_scatter_mx`` with ``a`` loaded per row block (:func:`_mx_scatter_blocks`):
+    the FP8 words and FP32 column scales of this program's weight columns, one block's BF16 MX lanes, MXFP8 words and
+    MX scales, and its BF16 rows as loaded, the BF16 result and zero tiles, and the neutral MX scales of a BF16
+    bank's columns."""
+    k_tiles = div_ceil(contraction, _MX_TILE)
+    return (
+        4 * (k_tiles + 1) * cols
+        + 2 * k_tiles * _MX_TILE
+        + 5 * k_tiles * _COL_TILE
+        + (2 * k_tiles * _MX_TILE if transpose_a else 2 * contraction)
+        + 2 * (cols + _ROW_TILE)
+        + _MX_BANK_COLS
+    )
+
+
+def _mx_down_bytes(half: int, down_cols: int) -> int:
+    """The SBUF :func:`_mx_down_scatter` adds per partition to its gather pass (:func:`_mx_sbuf_bytes` of gate and up):
+    the FP8 words and FP32 column scales of this program's down columns, a SwiGLU tile's BF16 MX lanes, MXFP8 words and
+    MX scales, the BF16 result tile, and the gather's neutral MX scales widened to a BF16 bank."""
+    half_tiles = div_ceil(half, _MX_TILE)
+    down_tiles = 2 * half_tiles
+    return (
+        4 * (down_tiles + 1) * down_cols
+        + 2 * half_tiles * _MX_TILE
+        + 5 * down_tiles * _COL_TILE
+        + 2 * down_cols
+        + _MX_BANK_COLS
+        - _OUT_GROUP_COLS
+    )
+
+
 def _mx_slice_layout(contraction: int, k_tiles: int, rows: int):
     """One gathered MXFP8 slice of ``rows`` rows as FP8 bytes, only what the matmul reads: the full contraction tiles'
     words ([tile, 128, rows], 4 bytes each), a partial last tile's on its depth, then each quadrant's 4 scale
@@ -816,7 +870,7 @@ def _mx_depth(contraction: int, k: int) -> int:
 
 def _mx_neutral_scales(cols):
     """The MX block scales of ``cols`` weight columns, whose scale is per column: every 32-value group at 2^0."""
-    from nkilib.core.qkv.qkv_cte import MX_NEUTRAL_SCALE
+    from sglang_neuron.diffusion.kernels.wan.qkv_cte import MX_NEUTRAL_SCALE
 
     scales = nl.ndarray((_P, cols), dtype=nl.uint8, buffer=nl.sbuf)
     nisa.memset(scales, MX_NEUTRAL_SCALE)
@@ -1109,7 +1163,7 @@ def _qk_norm_rope(res, tile_rows, num_heads, head_dim, gamma_sb, eps_sb, cos_sb,
 
 
 @nki.jit
-def allgather_matmul_mx(x: nl.NkiTensor, w: nl.NkiTensor, w_scale: nl.NkiTensor, groups: tuple) -> nl.NkiTensor:
+def allgather_matmul_mx(x: nl.NkiTensor, w: nl.NkiTensor, w_scale: nl.NkiTensor, groups: tuple, ring_ranks: nl.NkiTensor) -> nl.NkiTensor:
     """``all_gather(x) @ w`` over a replica group, on MXFP8: the rows are quantized before the gather and move as
     FP8 words and block scales, one FP8 collective per row chunk.
 
@@ -1118,11 +1172,29 @@ def allgather_matmul_mx(x: nl.NkiTensor, w: nl.NkiTensor, w_scale: nl.NkiTensor,
         w (nl.NkiTensor): [K / 4, N, 4] FP8, this rank's weight columns; N divides by the LNC program count.
         w_scale (nl.NkiTensor): [1, N] FP32 dequant scale per column.
         groups (tuple): Every replica group's ranks, in ``all_gather`` order.
+        ring_ranks (nl.NkiTensor): [1, R] int32, ``(i + j) % R`` at column j for this rank's index i in
+            its replica group.
 
     Returns:
         out (nl.NkiTensor): [R * m, N] BF16 in shared HBM, group rank i's rows at [i * m, (i + 1) * m).
     """
-    return _allgather_matmul(x, [w], [w_scale], groups)
+    return _allgather_matmul(x, [w], [w_scale], groups, ring_ranks)
+
+
+@nki.jit
+def allgather_swiglu_mx(
+    x: nl.NkiTensor,
+    w_gate: nl.NkiTensor,
+    gate_scale: nl.NkiTensor,
+    w_up: nl.NkiTensor,
+    up_scale: nl.NkiTensor,
+    groups: tuple,
+    ring_ranks: nl.NkiTensor,
+) -> nl.NkiTensor:
+    """``silu(all_gather(x) @ w_gate) * (all_gather(x) @ w_up)`` over a replica group, on MXFP8 (as
+    :func:`allgather_matmul_mx`; ``w_up`` / ``up_scale`` are shaped as ``w_gate`` / ``gate_scale``)."""
+    kernel_assert(tuple(w_up.shape) == tuple(w_gate.shape), f"w_up is {w_up.shape} but w_gate is {w_gate.shape}")
+    return _allgather_matmul(x, [w_gate, w_up], [gate_scale, up_scale], groups, ring_ranks)
 
 
 @nki.jit
@@ -1130,6 +1202,7 @@ def allgather_qkv_norm_rope(
     x: nl.NkiTensor,
     w: nl.NkiTensor,
     groups: tuple,
+    ring_ranks: nl.NkiTensor,
     q_gamma: nl.NkiTensor,
     k_gamma: nl.NkiTensor,
     num_heads: int,
@@ -1139,7 +1212,7 @@ def allgather_qkv_norm_rope(
     sin: nl.NkiTensor,
 ) -> nl.NkiTensor:
     """:func:`allgather_qkv_norm_rope_mx` on the BF16 matmul: ``w`` is [K, N] BF16, as for :func:`allgather_matmul`."""
-    return _allgather_matmul(x, [w], None, groups, (q_gamma, k_gamma, num_heads, head_dim, eps, cos, sin))
+    return _allgather_matmul(x, [w], None, groups, ring_ranks, (q_gamma, k_gamma, num_heads, head_dim, eps, cos, sin))
 
 
 @nki.jit
@@ -1148,6 +1221,7 @@ def allgather_qkv_norm_rope_mx(
     w: nl.NkiTensor,
     w_scale: nl.NkiTensor,
     groups: tuple,
+    ring_ranks: nl.NkiTensor,
     q_gamma: nl.NkiTensor,
     k_gamma: nl.NkiTensor,
     num_heads: int,
@@ -1165,6 +1239,8 @@ def allgather_qkv_norm_rope_mx(
         w (nl.NkiTensor): [K / 4, N, 4] FP8 fused Q|K|V columns, N = 3 * num_heads * head_dim.
         w_scale (nl.NkiTensor): [1, N] FP32 dequant scale per column.
         groups (tuple): Every replica group's ranks, in ``all_gather`` order.
+        ring_ranks (nl.NkiTensor): [1, R] int32, ``(i + j) % R`` at column j for this rank's index i in
+            its replica group.
         q_gamma / k_gamma (nl.NkiTensor): [1, head_dim] FP32 RMSNorm weights, one per head.
         num_heads (int): Heads in the Q (and K) block.
         head_dim (int): Channels per head.
@@ -1176,7 +1252,7 @@ def allgather_qkv_norm_rope_mx(
     Returns:
         out (nl.NkiTensor): [R * m, N] BF16 in shared HBM, Q and K normed and roped, V as projected.
     """
-    return _allgather_matmul(x, [w], [w_scale], groups, (q_gamma, k_gamma, num_heads, head_dim, eps, cos, sin))
+    return _allgather_matmul(x, [w], [w_scale], groups, ring_ranks, (q_gamma, k_gamma, num_heads, head_dim, eps, cos, sin))
 
 
 @nki.jit
@@ -1289,6 +1365,7 @@ def allgather_mlp_reduce_scatter_mx(
     w_down: nl.NkiTensor,
     down_scale: nl.NkiTensor,
     groups: tuple,
+    ring_ranks: nl.NkiTensor,
     adaln=None,
     residual: nl.NkiTensor = None,
     mul: nl.NkiTensor = None,
@@ -1297,17 +1374,18 @@ def allgather_mlp_reduce_scatter_mx(
     row_indices: nl.NkiTensor = None,
 ) -> nl.NkiTensor:
     """``reduce_scatter((silu(all_gather(x) @ w_gate) * (all_gather(x) @ w_up)) @ w_down)`` over a replica group on
-    MXFP8: :func:`_allgather_matmul`'s gather and SwiGLU and :func:`matmul_reduce_scatter_mx` in one kernel, so the
-    intermediate rows never leave SBUF (:func:`_mx_down_scatter`).
+    MXFP8: :func:`allgather_swiglu_mx` and :func:`matmul_reduce_scatter_mx` in one kernel, so the intermediate rows
+    never leave SBUF (:func:`_mx_down_scatter`).
 
     Args:
         x (nl.NkiTensor): [m, K] BF16, this rank's rows; m divides by the 2 LNC programs and K by 128.
-        w_gate / w_up (nl.NkiTensor): [K / 4, I, 4] FP8, this rank's intermediate columns; I splits over the 2 LNC
-            programs, each half ending in a 128-partition MX tile (I / 2 mod 512 is 0 or above 256).
+        w_gate / w_up (nl.NkiTensor): [K / 4, I, 4] FP8, this rank's intermediate columns.
         gate_scale / up_scale (nl.NkiTensor): [1, I] FP32 dequant scale per column.
         w_down (nl.NkiTensor): [I / 4, N, 4] FP8, this rank's intermediate rows; N divides by the 2 LNC programs.
         down_scale (nl.NkiTensor): [1, N] FP32 dequant scale per column.
         groups (tuple): Every replica group's ranks, in ``all_gather`` order.
+        ring_ranks (nl.NkiTensor): [1, R] int32, ``(i + j) % R`` at column j for this rank's index i in
+            its replica group.
         adaln, residual, mul, add, gate, row_indices: the epilogue on this rank's m rows, as
             :func:`matmul_reduce_scatter`.
 
@@ -1316,7 +1394,7 @@ def allgather_mlp_reduce_scatter_mx(
     """
     kernel_assert(tuple(w_up.shape) == tuple(w_gate.shape), f"w_up is {w_up.shape} but w_gate is {w_gate.shape}")
     down = (w_down, down_scale, adaln, residual, mul, add, gate, row_indices)
-    return _allgather_matmul(x, [w_gate, w_up], [gate_scale, up_scale], groups, down=down)
+    return _allgather_matmul(x, [w_gate, w_up], [gate_scale, up_scale], groups, ring_ranks, down=down)
 
 
 def _mx_down_scatter(x, down, gathered, schedule, rows, half, num_ranks, programs, program, group, neutral):

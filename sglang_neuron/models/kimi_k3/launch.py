@@ -171,21 +171,16 @@ def nixl_problems() -> list:
     import importlib.util
     from pathlib import Path
 
+    from sglang_neuron.distributed import nixl_build
     from sglang_neuron.distributed.pp_seam import NIXL_0009_MARKER
 
     try:
-        import torch
-
-        from sglang_neuron.disaggregation.nixl_backend import nixl_backend_module
-
-        variant = nixl_backend_module(torch.version.cuda)
-        spec = importlib.util.find_spec(variant)
-    except (ImportError, AttributeError, ValueError):
+        spec = importlib.util.find_spec(nixl_build.BACKEND)
+    except ValueError:  # a module object without a spec in sys.modules
         spec = None
     if spec is None or spec.origin is None:
         return ["no NIXL on the path: put the NIXL overlay tools/build_nixl.sh builds ahead of SGLang on PYTHONPATH"]
-    plugin = Path(spec.origin).resolve().parent.parent / f".{variant}.mesonpy.libs" / "plugins" / \
-        "libplugin_LIBFABRIC.so"
+    plugin = nixl_build.plugin_path(spec.origin)
     try:
         patched = NIXL_0009_MARKER in plugin.read_bytes()
     except OSError:

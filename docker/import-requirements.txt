@@ -1,0 +1,7 @@
+# Packages SGLang imports that its runtime set does not name, so the image adds them by hand. The input of
+# docker/lock_requirements.sh, locked with SGLang's runtime set.
+#
+# triton: SGLang imports it whenever it starts (sglang/srt/utils/common.py). A CUDA torch brought it; the SDK 2.34
+# containers carry torch's CPU build, and xgrammar requires it on x86_64 only, so on arm64 nothing else installs it.
+# The version is the one the CUDA torch of the SDK 2.33 container brought.
+triton==3.8.0

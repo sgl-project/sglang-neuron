@@ -26,14 +26,15 @@ def deinterleave_perm(head_dim: int) -> torch.Tensor:
 
 
 def deinterleave_qk_columns(
-    tensor: torch.Tensor, q_size: int, kv_size: int, head_dim: int
+    tensor: torch.Tensor, q_size: int, kv_size: int, head_dim: int, dim: int = -1
 ) -> torch.Tensor:
     """Apply :func:`deinterleave_perm` to the Q and K channel blocks of a fused-QKV tensor laid
     out ``[..., I]`` with ``I = q_size + 2*kv_size`` columns ordered ``[Q | K | V]``.
 
     Permutes each Q and K head's ``head_dim`` lanes; leaves V untouched. Operates on the last
     dimension so it applies uniformly to a ``[H, I]`` weight, a ``[1, I]`` bias, etc. Q and K get
-    the identical permutation, so the attention scores ``Q·Kᵀ`` are invariant.
+    the identical permutation, so the attention scores ``Q·Kᵀ`` are invariant. ``dim`` selects
+    another channel dimension, such as dim 0 of a checkpoint's ``[I, H]`` weight.
     """
     device = tensor.device
     perm = deinterleave_perm(head_dim).to(device)
@@ -41,8 +42,8 @@ def deinterleave_qk_columns(
     # index_select, instead of separate reshape/index_select/cat allocations per block.
     q_idx = torch.arange(q_size, device=device).reshape(-1, head_dim)[:, perm].flatten()
     k_idx = q_size + torch.arange(kv_size, device=device).reshape(-1, head_dim)[:, perm].flatten()
-    v_idx = torch.arange(q_size + kv_size, tensor.shape[-1], device=device)
-    return tensor.index_select(-1, torch.cat((q_idx, k_idx, v_idx)))
+    v_idx = torch.arange(q_size + kv_size, tensor.shape[dim], device=device)
+    return tensor.index_select(dim, torch.cat((q_idx, k_idx, v_idx)))
 
 
 def deinterleave_gamma_row(gamma: torch.Tensor, head_dim: int) -> torch.Tensor:

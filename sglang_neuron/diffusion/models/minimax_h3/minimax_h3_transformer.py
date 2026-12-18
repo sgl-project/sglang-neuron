@@ -3,11 +3,18 @@
 
 TP on raw ``nn.Parameter`` with the shared loaders and NKI kernels. The block stack runs on each
 rank's CP slice of the packed sequence, 1/TP of it per rank under ``tp_sequence_parallel``.
+
+Under SP the FGCC kernels (``kernels/fgcc.py``) hide the all-gather behind the Q/K/V and
+FFN gate/up matmuls and the reduce-scatter behind the o- and down projections, and both gated
+residual adds, norm2's modulation with the first, ride the epilogue of the reduce-scatter that ends
+their sub-layer (``AdaLNEpilogue``). With ``--quantization fp8`` (Trn3) the projections quantize
+online as they load (``quantization/minimax_h3_fp8_modules.py``) and the FGCC kernels run on MXFP8.
 """
 
 import logging
 import math
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
@@ -22,6 +29,7 @@ from diffusers.models.transformers.transformer_minimax_h3 import (
 from diffusers.models.transformers.transformer_minimax_h3 import (
     MiniMaxH3Transformer3DModel as DiffusersMiniMaxH3Transformer3DModel,
 )
+from sglang.srt.layers.quantization.utils import is_layer_skipped
 
 from sglang_neuron.diffusion.attention.cp_attention import nki_attention, o_proj
 from sglang_neuron.diffusion.distributed.groups import (
@@ -32,6 +40,7 @@ from sglang_neuron.diffusion.distributed.groups import (
 )
 from sglang_neuron.diffusion.distributed.parallel_state import (
     get_cp_replica_groups,
+    get_replica_groups,
     register_replica_groups,
 )
 from sglang_neuron.diffusion.distributed.tp_loaders import (
@@ -40,15 +49,18 @@ from sglang_neuron.diffusion.distributed.tp_loaders import (
     col_weight_loader,
     row_weight_loader,
 )
+from sglang_neuron.diffusion.kernels.kernel_choice import device_reason, record_kernel_choice
 from sglang_neuron.diffusion.models.minimax_h3.ring_attention import cp_ring_self_attention
 from sglang_neuron.diffusion.models.minimax_h3.sequence_parallel import (
     sp_entry,
     sp_exit,
     sp_padded_len,
 )
+from sglang_neuron.diffusion.neuron_api import wrap_nki_kernel
 from sglang_neuron.diffusion.quantization.adaln_kernels import adaln_modulate
 from sglang_neuron.diffusion.vn.functional.mlp import mlp
 from sglang_neuron.diffusion.vn.utils.hardware_config import get_logical_nc_config
+from sglang_neuron.diffusion.vn.utils.neuron_utils import can_run_kernel
 from sglang_neuron.diffusion.vn.utils.shard_loaders import fused_qkv_weight_loader
 from sglang_neuron.utils.checkpoints import SafetensorsCheckpoint
 from sglang_neuron.utils.weight_loader import (
@@ -64,6 +76,25 @@ logger = logging.getLogger(__name__)
 _RING_MAX_SCORE_NATS = 255.0
 
 _FP32_MODULES = frozenset(DiffusersMiniMaxH3Transformer3DModel._keep_in_fp32_modules)
+
+
+class AdaLNEpilogue(NamedTuple):
+    """The AdaLN that follows a row-sharded projection, for its reduce-scatter to run on each chunk
+    of rows it receives: ``Norm(residual + gate * scattered) * mul + add``.
+
+    ``mul`` / ``add`` / ``gate`` are one row per token, or with ``row_indices`` (one table row per
+    token) tables the kernel gathers from; without ``mul`` / ``add`` (and with
+    ``norm_type="none"``) the epilogue is the plain gated residual add, whose outputs both hold the
+    sum.
+    """
+
+    residual: torch.Tensor
+    gate: torch.Tensor
+    norm_type: str = "none"
+    eps: float = 0.0
+    mul: torch.Tensor | None = None
+    add: torch.Tensor | None = None
+    row_indices: torch.Tensor | None = None
 
 
 @dataclass
@@ -90,14 +121,68 @@ class MiniMaxH3Config:
     tp_sequence_parallel: bool = True
     # Reuse a schedule's block_modulations across requests (NeuronMiniMaxH3Model.denoise).
     adaln_cache: bool = True
+    # Run the blocks' SP projections on the FGCC kernels where their gates allow; False keeps
+    # sp_entry / sp_exit around every projection (``--pipeline-config
+    # '{"transformer_overrides": {"fgcc": false}}'``).
+    fgcc: bool = True
 
     def __post_init__(self):
         assert 2 * MINIMAX_H3_MODALITY_NUM * self.rope_freq_dim <= self.attention_head_dim
 
 
+# The one ``--quantization`` method the Neuron DiT runs.
+FP8_QUANTIZATION = "fp8"
+
+
+def _platform_family() -> str:
+    from sglang_neuron.backend.stack import get_platform_target, normalize_target_family
+
+    return normalize_target_family(get_platform_target())
+
+
+def _select_fp8_modules(cfg: MiniMaxH3Config, ignored_layers: list[str]) -> frozenset[str]:
+    """The modules ``--quantization fp8`` quantizes: those holding the linears SGLang's H3 DiT
+    quantizes (``condition_proj``, the token refiner's and the blocks' attention and MLP, the blocks'
+    and ``final_layer``'s AdaLN projections), each module unless SGLang's ``is_layer_skipped``
+    keeps one of its linears unquantized under ``ignored_layers`` (on SGLang's names)."""
+    linears = {
+        "context_embedder": ["condition_proj"],
+        "norm_out.linear": ["final_layer.adaln_proj.linear"],
+    }
+    blocks = [(f"transformer_blocks.{i}", f"blocks.{i}") for i in range(cfg.num_layers)]
+    refiners = [
+        (f"token_refiner.refiner_blocks.{i}", f"token_refiner.blocks.{i}")
+        for i in range(cfg.num_refiner_layers)
+    ]
+    for ours, theirs in blocks + refiners:
+        linears[f"{ours}.attn"] = [f"{theirs}.attn.qkv_proj", f"{theirs}.attn.out_proj"]
+        linears[f"{ours}.ff"] = [f"{theirs}.mlp.fc1", f"{theirs}.mlp.fc2"]
+    for ours, theirs in blocks:
+        linears[f"{ours}.adaln_proj"] = [f"{theirs}.adaln_proj.linear"]
+    return frozenset(
+        module
+        for module, names in linears.items()
+        if not any(is_layer_skipped(n, ignored_layers) for n in names)
+    )
+
+
+def _validate_quantization(quantization: str) -> None:
+    """Reject what the Neuron DiT cannot run: methods other than ``fp8``, and hosts other than
+    Trn3."""
+    if quantization != FP8_QUANTIZATION:
+        raise NotImplementedError(
+            f"MiniMax-H3 on Neuron supports quantization {FP8_QUANTIZATION!r} only, got "
+            f"{quantization!r}"
+        )
+    family = _platform_family()
+    if family != "trn3":
+        raise ValueError(f"MiniMax-H3 FP8 runs on Trn3 only, got platform target {family!r}")
+
+
 class MiniMaxH3SwiGLU(nn.Module):
     """Upstream ``FeedForward(activation_fn="swiglu", bias=False)``, TP-sharded on
-    ``vn.functional.mlp``, which computes ``silu(x @ gate) * (x @ up)``."""
+    ``vn.functional.mlp``, which computes ``silu(x @ gate) * (x @ up)``; under SP on the FGCC
+    all-gather + SwiGLU and down + reduce-scatter kernels, which FP8 weights run as one kernel."""
 
     def __init__(self, dim: int, ffn_dim: int):
         super().__init__()
@@ -118,11 +203,76 @@ class MiniMaxH3SwiGLU(nn.Module):
         set_weight_loader(self.up_proj_weight, with_rank_override(proj_loader, tp_rank))
         self.down_proj_weight = nn.Parameter(torch.empty(inner_per_rank, dim))
         set_weight_loader(self.down_proj_weight, row_weight_loader(inner_per_rank, tp_size))
+        # FP8 weights' column scales (minimax_h3_fp8_modules); BF16 has none.
+        self.gate_proj_scale = self.up_proj_scale = self.down_proj_scale = None
+        self.tp_replica_groups = None
+        if tp_size > 1:
+            self.tp_replica_groups = get_replica_groups(tp_size, get_cp_group().world_size)[0]
 
-    def forward(self, x: torch.Tensor, sp_lengths: tuple[int, int] | None = None) -> torch.Tensor:
-        # SP: rows are independent, so the padded gathered rows go through untrimmed.
+    def forward(
+        self,
+        x: torch.Tensor,
+        sp_lengths: tuple[int, int] | None = None,
+        adaln: AdaLNEpilogue | None = None,
+    ) -> torch.Tensor:
+        """The SwiGLU FFN with its TP collectives. With ``adaln`` (the gated residual add that
+        follows it, no norm or modulation at this site) the return is the block's new hidden
+        states."""
+        # SP: rows are independent, so the FFN runs on all the (padded) gathered rows and
+        # reduce-scatters them back without trimming.
+        if (
+            sp_lengths is not None
+            and self.tp_replica_groups is not None
+            and self.down_proj_scale is not None
+            and _can_use_sp_mlp_kernel(
+                "minimax_h3_sp_mlp",
+                x,
+                self.gate_proj_weight,
+                self.up_proj_weight,
+                self.down_proj_weight,
+            )
+        ):
+            out = _sp_mlp_reduce_scatter_mx(x, self, adaln)
+            return out if adaln is None else out[0]
+        if (
+            sp_lengths is not None
+            and self.tp_replica_groups is not None
+            and _can_use_sp_gather_kernel(
+                "minimax_h3_sp_ffn", x, self.gate_proj_weight, self.up_proj_weight
+            )
+            and _can_use_sp_scatter_kernel(
+                "minimax_h3_sp_ffn", x, self.down_proj_weight, sp_lengths[1], self.tp_size
+            )
+        ):
+            hidden = _sp_gather_matmul(
+                x,
+                self.gate_proj_weight,
+                self.tp_replica_groups,
+                self.up_proj_weight,
+                self.gate_proj_scale,
+                self.up_proj_scale,
+            )
+            out = _sp_matmul_reduce_scatter(
+                hidden,
+                self.down_proj_weight,
+                self.tp_replica_groups,
+                sp_lengths[1],
+                adaln=adaln,
+                scale=self.down_proj_scale,
+            )
+            return out if adaln is None else out[0]
         if sp_lengths is not None:
             x = sp_entry(x, self.tp_group, self.tp_size, True)
+        out = sp_exit(self._mlp(x), self.tp_group, self.tp_size, sp_lengths is not None)
+        if adaln is None:
+            return out
+        gate = adaln.gate
+        if adaln.row_indices is not None:
+            gate = gate.index_select(0, adaln.row_indices)
+        return (adaln.residual.float() + gate.float() * out.float()).type_as(adaln.residual)
+
+    def _mlp(self, x: torch.Tensor) -> torch.Tensor:
+        """This rank's partial SwiGLU of ``x``'s rows, before the TP reduction."""
         shape = x.shape
         x = x.reshape(-1, shape[-1])
         num_rows = x.shape[0]
@@ -138,8 +288,293 @@ class MiniMaxH3SwiGLU(nn.Module):
             self.up_proj_weight,
             self.down_proj_weight,
         )
-        out = out[:num_rows].reshape(*shape[:-1], out.shape[-1])
-        return sp_exit(out, self.tp_group, self.tp_size, sp_lengths is not None)
+        return out[:num_rows].reshape(*shape[:-1], out.shape[-1])
+
+
+@torch._dynamo.assume_constant_result
+def _is_trn2_or_trn3() -> bool:
+    return _platform_family() in ("trn2", "trn3")
+
+
+# The FGCC kernels' per-partition SBUF on the LNC 2 launch, nl.tile_size.sbuf_fmax_bytes there: the
+# gates run before tracing, where it is unavailable, and size the kernels with fgcc.py's functions.
+_FGCC_SBUF_BYTES = 224 * 1024 - 16384 - 8
+
+
+def _can_use_sp_gather_kernel(
+    name: str, x: torch.Tensor, *weights: torch.Tensor, eviction_bytes: int = 0
+) -> bool:
+    """Whether ``allgather_matmul`` (or ``allgather_swiglu`` for two ``weights``) runs on a rank's
+    rows of ``x``: each LNC core takes half the rows and half of every weight's columns, and keeps
+    its share of the weights resident in SBUF and its accumulators in PSUM. ``eviction_bytes``: the
+    SBUF a fused eviction adds per partition."""
+    if not can_run_kernel(x):
+        return record_kernel_choice(name, False, device_reason(x))
+    if not _is_trn2_or_trn3():
+        return record_kernel_choice(name, False, "platform is not trn2 or trn3", by_design=True)
+    if x.shape[0] != 1:
+        return record_kernel_choice(name, False, "batch != 1")
+
+    lnc = get_logical_nc_config()
+    if lnc != 2:
+        return record_kernel_choice(name, False, "the FGCC kernels launch at LNC 2 only")
+    from sglang_neuron.diffusion.kernels import fgcc
+
+    # FP8 weights ([K / 4, N, 4], minimax_h3_fp8_modules) run the MXFP8 kernels.
+    mx = weights[0].dim() == 3
+    contraction, columns = (
+        (4 * weights[0].shape[0], weights[0].shape[1]) if mx else weights[0].shape
+    )
+    if x.shape[1] % lnc:
+        return record_kernel_choice(name, False, "rows do not split over the LNC cores")
+    if columns % lnc:
+        return record_kernel_choice(name, False, "weight columns do not split over the LNC cores")
+    cols = columns // lnc
+    if len(weights) * math.ceil(cols / fgcc._OUT_GROUP_COLS) > fgcc._PSUM_BANKS:
+        return record_kernel_choice(name, False, "a core's weight columns exceed the PSUM banks")
+    if mx:
+        nbytes = fgcc._mx_sbuf_bytes(contraction, cols, len(weights))
+    else:
+        nbytes = fgcc._sbuf_bytes(contraction, cols, weights[0].element_size(), len(weights))
+    if nbytes + eviction_bytes > _FGCC_SBUF_BYTES:
+        return record_kernel_choice(name, False, "a core's weight share does not fit SBUF")
+    return record_kernel_choice(name, True, "eligible")
+
+
+def _can_use_sp_scatter_kernel(
+    name: str,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    padded_len: int,
+    tp_size: int,
+    transpose_a: bool = False,
+) -> bool:
+    """Whether ``matmul_reduce_scatter`` runs ``a @ weight`` (``a`` K-major with ``transpose_a``)
+    scattered over ``padded_len`` rows: the rows split over the ranks, the weight's columns over the
+    LNC cores, and one core's share stays resident in SBUF beside at least one row block of ``a``."""
+    if not can_run_kernel(x):
+        return record_kernel_choice(name, False, device_reason(x))
+    if not _is_trn2_or_trn3():
+        return record_kernel_choice(name, False, "platform is not trn2 or trn3", by_design=True)
+    if x.shape[0] != 1:
+        return record_kernel_choice(name, False, "batch != 1")
+
+    lnc = get_logical_nc_config()
+    if lnc != 2:
+        return record_kernel_choice(name, False, "the FGCC kernels launch at LNC 2 only")
+    from sglang_neuron.diffusion.kernels import fgcc
+
+    # FP8 weights ([K / 4, N, 4], minimax_h3_fp8_modules) run the MXFP8 kernel.
+    mx = weight.dim() == 3
+    contraction, columns = (4 * weight.shape[0], weight.shape[1]) if mx else weight.shape
+    if padded_len % tp_size:
+        return record_kernel_choice(name, False, "padded rows do not split over the TP ranks")
+    if columns % lnc:
+        return record_kernel_choice(name, False, "weight columns do not split over the LNC cores")
+    cols = columns // lnc
+    # One row block of ``a`` beside the weight share: the kernel's plan when ``a`` is not resident.
+    if mx:
+        nbytes = fgcc._mx_scatter_bytes(contraction, cols, transpose_a)
+    else:
+        nbytes = fgcc._scatter_bytes(
+            contraction, padded_len, cols, weight.element_size(), transpose_a, a_resident=False
+        )
+    if nbytes > _FGCC_SBUF_BYTES:
+        return record_kernel_choice(name, False, "a core's weight share does not fit SBUF")
+    return record_kernel_choice(name, True, "eligible")
+
+
+def _can_use_sp_mlp_kernel(
+    name: str,
+    x: torch.Tensor,
+    gate_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    down_weight: torch.Tensor,
+) -> bool:
+    """Whether ``allgather_mlp_reduce_scatter_mx`` runs a rank's rows of ``x`` through the FP8
+    SwiGLU FFN: ``_can_use_sp_gather_kernel``'s gate/up pass with the down projection's share, its
+    column scales and one SwiGLU tile's buffers resident beside it, and its PSUM banks beside the
+    gate/up ones."""
+    if get_logical_nc_config() != 2:
+        return record_kernel_choice(name, False, "the FGCC kernels launch at LNC 2 only")
+    from sglang_neuron.diffusion.kernels import fgcc
+
+    lnc = 2
+    # Each core's half of the intermediate columns, MX-tiled on its own; the down projection's
+    # columns split over the cores.
+    half = gate_weight.shape[1] // lnc
+    down_cols = down_weight.shape[1] // lnc
+    half_tiles = math.ceil(half / fgcc._MX_TILE)
+    # The MX matmul pads a half's last tile to 128 partitions only from 65 lanes up.
+    if (half - (half_tiles - 1) * fgcc._MX_TILE) // 4 <= fgcc._P // 2:
+        return record_kernel_choice(name, False, "a core's intermediate half ends in a short tile")
+    # The gate/up FP32 banks, and the down projection's BF16 banks.
+    banks = 2 * math.ceil(half / fgcc._OUT_GROUP_COLS) + math.ceil(down_cols / fgcc._MX_BANK_COLS)
+    if banks > fgcc._PSUM_BANKS:
+        return record_kernel_choice(name, False, "the gate/up and down banks exceed PSUM")
+    down_bytes = fgcc._mx_down_bytes(half, down_cols)
+    return _can_use_sp_gather_kernel(name, x, gate_weight, up_weight, eviction_bytes=down_bytes)
+
+
+def _tp_ring_ranks() -> torch.Tensor:
+    """The FGCC gathers' ring order, ``[1, TP]`` int32 on the device: this rank's index in its TP
+    replica group, then the ranks after it, wrapping."""
+    group = get_tp_group()
+    rank = group.rank_in_group_tensor.reshape(1, 1)
+    offsets = torch.arange(group.world_size, dtype=torch.int32, device=rank.device)
+    return ((rank + offsets[None]) % group.world_size).to(torch.int32)
+
+
+def _sp_gather_matmul(
+    hidden_states, weight, tp_replica_groups, up_weight=None, scale=None, up_scale=None
+):
+    """``sp_all_gather_seq(hidden_states) @ weight``, or with ``up_weight`` its SwiGLU
+    ``silu(... @ weight) * (... @ up_weight)``, on the FGCC kernel; with ``scale`` (FP8 weights
+    and their column scales, see ``minimax_h3_fp8_modules``) on its MXFP8 variant."""
+    from sglang_neuron.diffusion.kernels.fgcc import (
+        allgather_matmul,
+        allgather_matmul_mx,
+        allgather_swiglu,
+        allgather_swiglu_mx,
+    )
+
+    _, rows, dim = hidden_states.shape
+    x = hidden_states.reshape(rows, dim)
+    if up_weight is None:
+        kernel, weights = (
+            (allgather_matmul, (weight,))
+            if scale is None
+            else (allgather_matmul_mx, (weight, scale))
+        )
+    elif scale is None:
+        kernel, weights = allgather_swiglu, (weight, up_weight)
+    else:
+        kernel, weights = allgather_swiglu_mx, (weight, scale, up_weight, up_scale)
+    out = wrap_nki_kernel(kernel, supported_lnc=(2,))(
+        x, *weights, groups=tp_replica_groups, ring_ranks=_tp_ring_ranks()
+    )
+    return out.unsqueeze(0)
+
+
+def _sp_gather_qkv_norm_rope(hidden_states, attn, rotary_emb):
+    """``attn``'s ``_sp_gather_matmul`` of its fused Q/K/V with its per-head Q/K RMSNorm and partial
+    RoPE in the kernel's eviction. The kernel reads ``rotary_emb`` (the CP slice's real rows) by
+    gathered row, so the tables are padded to the gathered rows."""
+    from sglang_neuron.diffusion.kernels.fgcc import (
+        allgather_qkv_norm_rope,
+        allgather_qkv_norm_rope_mx,
+    )
+
+    _, rows, dim = hidden_states.shape
+    gathered = rows * attn.tp_size
+    cos, sin = (
+        F.pad(t.to(hidden_states.dtype), (0, 0, 0, gathered - t.shape[0])) for t in rotary_emb
+    )
+    kernel, weights = (
+        (allgather_qkv_norm_rope, (attn.qkv_proj_weight,))
+        if attn.qkv_proj_scale is None
+        else (allgather_qkv_norm_rope_mx, (attn.qkv_proj_weight, attn.qkv_proj_scale))
+    )
+    out = wrap_nki_kernel(kernel, supported_lnc=(2,))(
+        hidden_states.reshape(rows, dim),
+        *weights,
+        groups=attn.tp_replica_groups,
+        ring_ranks=_tp_ring_ranks(),
+        q_gamma=attn.norm_q.weight.float()[None],
+        k_gamma=attn.norm_k.weight.float()[None],
+        num_heads=attn.num_heads,
+        head_dim=attn.head_dim,
+        eps=attn.norm_q.eps,
+        cos=cos,
+        sin=sin,
+    )
+    return out.unsqueeze(0)
+
+
+def _epilogue_args(adaln: AdaLNEpilogue | None) -> dict:
+    """The FGCC reduce-scatters' AdaLN epilogue arguments for ``adaln`` (none without it)."""
+    from nkilib.core.utils.common_types import NormType
+
+    from sglang_neuron.diffusion.kernels.flux.adaln_quant import AdaLNQuantKernelArgs
+
+    if adaln is None:
+        return {}
+    epilogue = {
+        "adaln": AdaLNQuantKernelArgs(
+            norm_type={"rms_norm": NormType.RMS_NORM, "none": NormType.NO_NORM}[adaln.norm_type],
+            eps=adaln.eps,
+        ),
+        "residual": adaln.residual.squeeze(0),
+        "mul": adaln.mul,
+        "add": adaln.add,
+        "gate": adaln.gate,
+    }
+    if adaln.row_indices is not None:
+        epilogue["row_indices"] = adaln.row_indices.reshape(-1, 1).to(torch.int32)
+    return epilogue
+
+
+def _scatter_result(out, adaln: AdaLNEpilogue | None):
+    """A reduce-scatter kernel's output with the batch dim back: one tensor, or with ``adaln`` the
+    ``(residual_out, modulated)`` pair."""
+    if adaln is None:
+        return out.unsqueeze(0)
+    residual_out, modulated = out
+    return residual_out.unsqueeze(0), modulated.unsqueeze(0)
+
+
+def _sp_matmul_reduce_scatter(
+    a,
+    weight,
+    tp_replica_groups,
+    padded_len,
+    transpose_a=False,
+    adaln: AdaLNEpilogue | None = None,
+    scale=None,
+):
+    """``sp_exit(a @ weight, padded_len)`` (``a.mT`` with ``transpose_a``) on the FGCC kernel, or
+    with ``scale`` (an FP8 weight's column scales) on its MXFP8 variant; with ``adaln`` the return
+    is the epilogue's ``(residual_out, modulated)`` pair."""
+    from sglang_neuron.diffusion.kernels.fgcc import (
+        matmul_reduce_scatter,
+        matmul_reduce_scatter_mx,
+    )
+
+    kernel, weights = (
+        (matmul_reduce_scatter, (weight,))
+        if scale is None
+        else (matmul_reduce_scatter_mx, (weight, scale))
+    )
+    out = wrap_nki_kernel(kernel, supported_lnc=(2,))(
+        a.squeeze(0),
+        *weights,
+        groups=tp_replica_groups,
+        padded_rows=padded_len,
+        transpose_a=transpose_a,
+        **_epilogue_args(adaln),
+    )
+    return _scatter_result(out, adaln)
+
+
+def _sp_mlp_reduce_scatter_mx(x, ff, adaln: AdaLNEpilogue | None = None):
+    """``ff``'s FP8 SwiGLU FFN of the TP group's gathered rows of ``x``, reduce-scattered back to
+    this rank's rows, as one kernel (``allgather_mlp_reduce_scatter_mx``), so the SwiGLU rows stay
+    in SBUF; with ``adaln`` the return is the epilogue's ``(residual_out, modulated)`` pair."""
+    from sglang_neuron.diffusion.kernels.fgcc import allgather_mlp_reduce_scatter_mx
+
+    out = wrap_nki_kernel(allgather_mlp_reduce_scatter_mx, supported_lnc=(2,))(
+        x.squeeze(0),
+        ff.gate_proj_weight,
+        ff.gate_proj_scale,
+        ff.up_proj_weight,
+        ff.up_proj_scale,
+        ff.down_proj_weight,
+        ff.down_proj_scale,
+        groups=ff.tp_replica_groups,
+        ring_ranks=_tp_ring_ranks(),
+        **_epilogue_args(adaln),
+    )
+    return _scatter_result(out, adaln)
 
 
 class MiniMaxH3Attention(nn.Module):
@@ -172,6 +607,9 @@ class MiniMaxH3Attention(nn.Module):
         self.cp_replica_groups = None
         if self.cp_size > 1:
             self.cp_replica_groups = get_cp_replica_groups(tp_size, self.cp_size)
+        self.tp_replica_groups = None
+        if tp_size > 1:
+            self.tp_replica_groups = get_replica_groups(tp_size, cp_group.world_size)[0]
 
         self.qkv_split = [tp_inner, 2 * tp_inner]
         self.qkv_proj_weight = nn.Parameter(torch.empty(dim, 3 * tp_inner))
@@ -191,6 +629,8 @@ class MiniMaxH3Attention(nn.Module):
 
         self.o_proj_weight = nn.Parameter(torch.empty(tp_inner, dim))
         set_weight_loader(self.o_proj_weight, row_weight_loader(tp_inner, tp_size))
+        # FP8 weights' column scales (minimax_h3_fp8_modules); BF16 has none.
+        self.qkv_proj_scale = self.o_proj_scale = None
         # The checkpoint's to_out has no bias; o_proj takes one.
         self.register_buffer("o_proj_bias", torch.zeros(1, dim), persistent=False)
 
@@ -202,6 +642,105 @@ class MiniMaxH3Attention(nn.Module):
         g_k = self.norm_k.weight.detach().to("cpu", torch.float32).abs().max()
         self.ring_bound_holds = float(self.head_dim**0.5 * g_q * g_k) <= _RING_MAX_SCORE_NATS
 
+    def project_qkv(
+        self, hidden_states: torch.Tensor, sp_lengths: tuple[int, int] | None = None
+    ) -> torch.Tensor:
+        """Fused Q/K/V of the rows this rank attends: under SP, the TP group's gathered rows
+        without the SP padding, so pad rows are never keys."""
+        if (
+            sp_lengths is not None
+            and self.tp_replica_groups is not None
+            and _can_use_sp_gather_kernel("minimax_h3_sp_qkv", hidden_states, self.qkv_proj_weight)
+        ):
+            qkv = _sp_gather_matmul(
+                hidden_states,
+                self.qkv_proj_weight,
+                self.tp_replica_groups,
+                scale=self.qkv_proj_scale,
+            )
+            return qkv[:, : sp_lengths[0]]
+        if sp_lengths is not None:
+            hidden_states = sp_entry(
+                hidden_states, self.tp_group, self.tp_size, True, sp_lengths[0]
+            )
+        return self._qkv(hidden_states)
+
+    def _qkv(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """This rank's fused Q/K/V of ``hidden_states``: a matmul, as the fused width
+        (3 x 7168 / TP) does not fit vn.functional.qkv_proj's NKI kernel in SBUF at any TP size the
+        56 heads allow on 64 cores."""
+        return torch.matmul(hidden_states, self.qkv_proj_weight)
+
+    def _fuses_qk_prologue(self, hidden_states, rotary_emb, sp_lengths) -> bool:
+        """Whether the SP QKV gather also runs the Q/K norm and RoPE (``_sp_gather_qkv_norm_rope``)."""
+        name = "minimax_h3_sp_qkv_norm_rope"
+        if sp_lengths is None or self.tp_replica_groups is None or rotary_emb is None:
+            return record_kernel_choice(name, False, "not the SP gather with RoPE", True)
+        rotary = rotary_emb[0].shape[-1]
+        # FP32 gammas, epsilon and the three head-wide norm and RoPE tiles; BF16 scratch, cos and
+        # sin rows.
+        eviction_bytes = (
+            4 * (self.num_heads * self.head_dim + 1 + 3 * self.head_dim)
+            + 2 * self.head_dim
+            + 4 * rotary
+        )
+        return _can_use_sp_gather_kernel(
+            name, hidden_states, self.qkv_proj_weight, eviction_bytes=eviction_bytes
+        )
+
+    def project_out(
+        self,
+        attn: torch.Tensor,
+        sp_lengths: tuple[int, int] | None = None,
+        adaln: AdaLNEpilogue | None = None,
+    ) -> torch.Tensor:
+        """o_proj of the d-major attention output, then its TP reduction (under SP, the
+        reduce-scatter of the padded rows). The SP kernel skips the zero ``o_proj_bias``. With
+        ``adaln`` the return is its ``(residual_out, modulated)`` pair, which the unfused path
+        computes with the standalone AdaLN kernel."""
+        if (
+            sp_lengths is not None
+            and self.tp_replica_groups is not None
+            and _can_use_sp_scatter_kernel(
+                "minimax_h3_sp_out",
+                attn,
+                self.o_proj_weight,
+                sp_lengths[1],
+                self.tp_size,
+                transpose_a=True,
+            )
+        ):
+            return _sp_matmul_reduce_scatter(
+                attn.flatten(1, 2),
+                self.o_proj_weight,
+                self.tp_replica_groups,
+                sp_lengths[1],
+                transpose_a=True,
+                adaln=adaln,
+                scale=self.o_proj_scale,
+            )
+        out = self._o_proj(attn)
+        if sp_lengths is not None:
+            out = sp_exit(out, self.tp_group, self.tp_size, True, sp_lengths[1])
+        else:
+            out = sp_exit(out, self.tp_group, self.tp_size, False)
+        if adaln is None:
+            return out
+        return adaln_modulate(
+            out,
+            adaln.mul,
+            adaln.add,
+            eps=adaln.eps,
+            norm_type=adaln.norm_type,
+            residual=adaln.residual,
+            gate=adaln.gate,
+            row_indices=adaln.row_indices,
+        )
+
+    def _o_proj(self, attn: torch.Tensor) -> torch.Tensor:
+        """This rank's partial o_proj of the d-major attention output, before the TP reduction."""
+        return o_proj(attn, self.o_proj_weight, self.o_proj_bias)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -209,24 +748,24 @@ class MiniMaxH3Attention(nn.Module):
         kv_valid=None,
         num_pad: int = 0,
         sp_lengths: tuple[int, int] | None = None,
+        adaln: AdaLNEpilogue | None = None,
     ) -> torch.Tensor:
-        # SP: gather the TP group's rows and drop the SP padding, so pad rows are never keys.
-        if sp_lengths is not None:
-            hidden_states = sp_entry(
-                hidden_states, self.tp_group, self.tp_size, True, sp_lengths[0]
-            )
-        # A matmul: the fused width (3 x 7168 / TP) does not fit vn.functional.qkv_proj's NKI
-        # kernel in SBUF at any TP size the 56 heads allow on 64 cores.
-        qkv = torch.matmul(hidden_states, self.qkv_proj_weight)
+        """``adaln`` is passed through to :meth:`project_out`, whose return it then takes."""
+        fused = self._fuses_qk_prologue(hidden_states, rotary_emb, sp_lengths)
+        if fused:
+            qkv = _sp_gather_qkv_norm_rope(hidden_states, self, rotary_emb)[:, : sp_lengths[0]]
+        else:
+            qkv = self.project_qkv(hidden_states, sp_lengths)
         q, k, v = (
             t.unflatten(2, (self.num_heads, self.head_dim))
             for t in torch.tensor_split(qkv, self.qkv_split, dim=-1)
         )
 
-        q = self.norm_q(q)
-        k = self.norm_k(k)
+        if not fused:
+            q = self.norm_q(q)
+            k = self.norm_k(k)
 
-        if rotary_emb is not None:
+        if rotary_emb is not None and not fused:
             cos, sin = rotary_emb
             q = _apply_rotary_emb(q, cos, sin)
             k = _apply_rotary_emb(k, cos, sin)
@@ -255,10 +794,7 @@ class MiniMaxH3Attention(nn.Module):
             q, k, v = (t.transpose(1, 2) for t in (q, k, v))
             attn = nki_attention(q, k, v, self.scale)
 
-        out = o_proj(attn, self.o_proj_weight, self.o_proj_bias)
-        if sp_lengths is not None:
-            return sp_exit(out, self.tp_group, self.tp_size, True, sp_lengths[1])
-        return sp_exit(out, self.tp_group, self.tp_size, False)
+        return self.project_out(attn, sp_lengths, adaln)
 
 
 class MiniMaxH3AdaLayerNormModulation(nn.Module):
@@ -340,8 +876,9 @@ def _local_rows(
     """This rank's CP slice of the packed sequence, the rows it keeps and, under SP (``tp_rank``
     given), the CP slice's ``(real, padded)`` length.
 
-    Under SP a rank keeps 1/TP of the CP slice padded to a multiple of TP; the pad rows repeat
-    the slice's last row and never reach Q/K/V.
+    Under SP a rank keeps 1/TP of the CP slice padded to a multiple of TP x LNC (each rank's rows
+    split over its LNC cores in the SP FGCC kernels); the pad rows repeat the slice's last row and
+    never reach Q/K/V.
     """
     if seq_len % cp_size:
         raise ValueError(f"The packed sequence ({seq_len} rows) does not divide CP {cp_size}.")
@@ -350,7 +887,7 @@ def _local_rows(
     cp_rows = cp_start + torch.arange(cp_len, device=device)
     if tp_rank is None:
         return cp_rows, cp_rows, None
-    padded_len = sp_padded_len(cp_len, tp_size)
+    padded_len = sp_padded_len(cp_len, tp_size * get_logical_nc_config())
     sp_len = padded_len // tp_size
     sp_rows = (tp_rank * sp_len + torch.arange(sp_len, device=device)).clamp(max=cp_len - 1)
     return cp_rows, cp_start + sp_rows, (cp_len, padded_len)
@@ -366,19 +903,47 @@ def _packed_sources(
     return torch.zeros_like(order).index_copy_(0, order, positions)
 
 
-class MiniMaxH3Block(nn.Module):
-    """Upstream ``MiniMaxH3TransformerBlock`` built from the TP modules above."""
+def _leaf_classes(fp8: frozenset[str]):
+    """The attention and FFN classes of a block whose FP8 leaves are ``fp8``."""
+    if not fp8:
+        return MiniMaxH3Attention, MiniMaxH3SwiGLU
+    # The FP8 leaves subclass the ones above, so their import waits for this module.
+    from sglang_neuron.diffusion.quantization.minimax_h3_fp8_modules import (
+        MiniMaxH3AttentionFP8,
+        MiniMaxH3SwiGLUFP8,
+    )
 
-    def __init__(self, cfg: MiniMaxH3Config):
+    return (
+        MiniMaxH3AttentionFP8 if "attn" in fp8 else MiniMaxH3Attention,
+        MiniMaxH3SwiGLUFP8 if "ff" in fp8 else MiniMaxH3SwiGLU,
+    )
+
+
+class MiniMaxH3Block(nn.Module):
+    """Upstream ``MiniMaxH3TransformerBlock`` built from the TP modules above; ``fp8``: which of
+    ``attn``, ``ff`` and ``adaln_proj`` are FP8."""
+
+    def __init__(self, cfg: MiniMaxH3Config, fp8: frozenset[str] = frozenset()):
         super().__init__()
         dim = cfg.hidden_size
-        self.adaln_proj = MiniMaxH3AdaLayerNormModulation(cfg.time_embed_dim, dim)
+        attn_cls, ff_cls = _leaf_classes(fp8)
+        if "adaln_proj" in fp8:
+            from sglang_neuron.diffusion.quantization.minimax_h3_fp8_modules import (
+                MiniMaxH3AdaLayerNormModulationFP8,
+            )
+
+            self.adaln_proj = MiniMaxH3AdaLayerNormModulationFP8(cfg.time_embed_dim, dim)
+        else:
+            self.adaln_proj = MiniMaxH3AdaLayerNormModulation(cfg.time_embed_dim, dim)
         self.norm1 = nn.RMSNorm(dim, eps=cfg.norm_eps)
         self.norm2 = nn.RMSNorm(dim, eps=cfg.norm_eps)
-        self.attn = MiniMaxH3Attention(
+        self.attn = attn_cls(
             dim, cfg.num_attention_heads, cfg.attention_head_dim, eps=cfg.qk_norm_eps
         )
-        self.ff = MiniMaxH3SwiGLU(dim, cfg.ffn_dim)
+        self.ff = ff_cls(dim, cfg.ffn_dim)
+        if not cfg.fgcc:
+            # The FGCC sites run only with the TP replica groups.
+            self.attn.tp_replica_groups = self.ff.tp_replica_groups = None
 
     def forward(
         self,
@@ -395,14 +960,15 @@ class MiniMaxH3Block(nn.Module):
         else None.
 
         The norms and modulation run the AdaLN NKI kernel, the attention's gated residual add
-        fused into norm2. Both residual adds accumulate in FP32 and round once to BF16 (upstream
-        adds in BF16).
+        fused into norm2: under SP into its o-projection's reduce-scatter (``AdaLNEpilogue``), as
+        the FFN's gated residual add is into the down projection's. Both residual adds accumulate
+        in FP32 and round once to BF16 (upstream adds in BF16).
 
         ``modulation`` holds one row per (timestep, modality) -- a handful of rows, not one per
-        token -- and ``adaln_indices`` picks each token's row. The kernel gathers those rows per
-        token tile (``row_indices``), so the five tensors it consumes are never expanded to the
-        full ``(rows, hidden)`` in DRAM. The MLP gate is the exception: its residual add is a
-        framework op, so that one row set is still expanded here.
+        token -- and ``adaln_indices`` picks each token's row. The kernels gather those rows per
+        token tile (``row_indices``), so the tensors they consume are never expanded to the full
+        ``(rows, hidden)`` in DRAM. Off the SP kernels the FFN's gated residual add is a framework
+        op, so its gate is expanded there.
         """
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = modulation
 
@@ -415,21 +981,27 @@ class MiniMaxH3Block(nn.Module):
             fold_mul=False,
             row_indices=adaln_indices,
         )
-        attn_out = self.attn(h, rotary_emb, kv_valid, num_pad, sp_lengths)
-        hidden_states, h = adaln_modulate(
-            attn_out,
-            self._mul(self.norm2, scale_mlp),
-            shift_mlp,
-            eps=self.norm2.eps,
-            norm_type="rms_norm",
-            residual=hidden_states,
-            gate=gate_msa,
-            row_indices=adaln_indices,
+        hidden_states, h = self.attn(
+            h,
+            rotary_emb,
+            kv_valid,
+            num_pad,
+            sp_lengths,
+            AdaLNEpilogue(
+                residual=hidden_states,
+                gate=gate_msa,
+                norm_type="rms_norm",
+                eps=self.norm2.eps,
+                mul=self._mul(self.norm2, scale_mlp),
+                add=shift_mlp,
+                row_indices=adaln_indices,
+            ),
         )
-        ff_out = self.ff(h, sp_lengths)
-        gate_mlp = gate_mlp.index_select(0, adaln_indices)
-        # Not fused: it would carry into the next block's norm1.
-        return (hidden_states.float() + gate_mlp.float() * ff_out.float()).type_as(hidden_states)
+        return self.ff(
+            h,
+            sp_lengths,
+            AdaLNEpilogue(residual=hidden_states, gate=gate_mlp, row_indices=adaln_indices),
+        )
 
     @staticmethod
     def _mul(norm, scale):
@@ -438,17 +1010,19 @@ class MiniMaxH3Block(nn.Module):
 
 
 class _RefinerBlock(nn.Module):
-    """Upstream ``MiniMaxH3TokenRefinerBlock`` built from the TP modules above."""
+    """Upstream ``MiniMaxH3TokenRefinerBlock`` built from the TP modules above; ``fp8``: which of
+    ``attn`` and ``ff`` are FP8."""
 
-    def __init__(self, cfg: MiniMaxH3Config):
+    def __init__(self, cfg: MiniMaxH3Config, fp8: frozenset[str] = frozenset()):
         super().__init__()
         dim = cfg.hidden_size
+        attn_cls, ff_cls = _leaf_classes(fp8)
         self.norm1 = nn.RMSNorm(dim, eps=cfg.norm_eps)
-        self.attn = MiniMaxH3Attention(
+        self.attn = attn_cls(
             dim, cfg.num_attention_heads, cfg.attention_head_dim, eps=cfg.qk_norm_eps, use_cp=False
         )
         self.norm2 = nn.RMSNorm(dim, eps=cfg.norm_eps)
-        self.ff = MiniMaxH3SwiGLU(dim, cfg.ffn_dim)
+        self.ff = ff_cls(dim, cfg.ffn_dim)
 
     def forward(self, hidden_states):
         hidden_states = hidden_states + self.attn(self.norm1(hidden_states))
@@ -456,13 +1030,12 @@ class _RefinerBlock(nn.Module):
 
 
 class _TokenRefiner(nn.Module):
-    """Upstream ``MiniMaxH3TokenRefiner`` built from ``_RefinerBlock``."""
+    """Upstream ``MiniMaxH3TokenRefiner`` built from ``_RefinerBlock``; ``fp8``: each block's FP8
+    leaves."""
 
-    def __init__(self, cfg: MiniMaxH3Config):
+    def __init__(self, cfg: MiniMaxH3Config, fp8: list[frozenset[str]]):
         super().__init__()
-        self.refiner_blocks = nn.ModuleList(
-            [_RefinerBlock(cfg) for _ in range(cfg.num_refiner_layers)]
-        )
+        self.refiner_blocks = nn.ModuleList([_RefinerBlock(cfg, f) for f in fp8])
         self.final_norm = nn.RMSNorm(cfg.hidden_size, eps=cfg.final_norm_eps)
 
     def forward(self, hidden_states):
@@ -474,7 +1047,15 @@ class _TokenRefiner(nn.Module):
 class MiniMaxH3Transformer3DModel(nn.Module):
     """Neuron MiniMax-H3 DiT (the checkpoint's ``transformer``)."""
 
-    def __init__(self, **kwargs):
+    def __init__(
+        self,
+        quantization: str | None = None,
+        quantization_ignored_layers: list[str] | None = None,
+        **kwargs,
+    ):
+        """``quantization``: the DiT's online quantization (``"fp8"``, or None for BF16), with its
+        ignored layers on SGLang's H3 DiT names, as the pipeline resolves them from SGLang's flags
+        (``minimax_h3_pipeline.transformer_quantization``)."""
         super().__init__()
         # Drop diffusers-only config keys.
         known = {f for f in MiniMaxH3Config.__dataclass_fields__ if not f.startswith("_")}
@@ -491,6 +1072,12 @@ class MiniMaxH3Transformer3DModel(nn.Module):
         self.tp_size = get_tensor_model_parallel_world_size()
         self.tp_coord = get_tp_group()
         self.sequence_parallel = cfg.tp_sequence_parallel and self.tp_size > 1
+        if self.sequence_parallel and not cfg.fgcc:
+            record_kernel_choice("minimax_h3_sp_fgcc", False, "fgcc is off in the config", True)
+        fp8 = frozenset()
+        if quantization is not None:
+            _validate_quantization(quantization)
+            fp8 = _select_fp8_modules(cfg, quantization_ignored_layers or [])
 
         register_replica_groups(
             tp_size=get_tensor_model_parallel_world_size(),
@@ -500,7 +1087,13 @@ class MiniMaxH3Transformer3DModel(nn.Module):
         video_in = cfg.in_channels * math.prod(cfg.patch_size)
         self.proj_in = nn.Linear(video_in, dim, bias=True)
         self.audio_proj_in = nn.Linear(cfg.audio_in_channels, dim, bias=True)
-        self.context_embedder = nn.Linear(cfg.text_dim, dim, bias=True)
+        linear_fp8 = None
+        if fp8:
+            from sglang_neuron.diffusion.quantization.minimax_h3_fp8_modules import (
+                MiniMaxH3LinearFP8 as linear_fp8,
+            )
+        context_cls = linear_fp8 if "context_embedder" in fp8 else nn.Linear
+        self.context_embedder = context_cls(cfg.text_dim, dim)
         self.time_proj = Timesteps(
             num_channels=cfg.freq_dim, flip_sin_to_cos=True, downscale_freq_shift=0
         )
@@ -511,15 +1104,29 @@ class MiniMaxH3Transformer3DModel(nn.Module):
         )
         self.rope = MiniMaxH3RotaryPosEmbed(cfg.rope_freq_dim, cfg.rope_theta)
 
-        self.token_refiner = _TokenRefiner(cfg)
+        def leaves(block: str, names: tuple[str, ...]) -> frozenset[str]:
+            return frozenset(n for n in names if f"{block}.{n}" in fp8)
+
+        self.token_refiner = _TokenRefiner(
+            cfg,
+            [
+                leaves(f"token_refiner.refiner_blocks.{i}", ("attn", "ff"))
+                for i in range(cfg.num_refiner_layers)
+            ],
+        )
 
         self.transformer_blocks = nn.ModuleList(
-            [MiniMaxH3Block(cfg) for _ in range(cfg.num_layers)]
+            [
+                MiniMaxH3Block(cfg, leaves(f"transformer_blocks.{i}", ("attn", "ff", "adaln_proj")))
+                for i in range(cfg.num_layers)
+            ]
         )
 
         self.norm_out = MiniMaxH3AdaLayerNormOut(
             hidden_size=dim, time_embed_dim=cfg.time_embed_dim, eps=cfg.final_norm_eps
         )
+        if "norm_out.linear" in fp8:
+            self.norm_out.linear = linear_fp8(cfg.time_embed_dim, 2 * dim)
         self.proj_out = nn.Linear(dim, video_in, bias=True)
         self.audio_proj_out = nn.Linear(dim, cfg.audio_in_channels, bias=True)
 
@@ -573,7 +1180,7 @@ class MiniMaxH3Transformer3DModel(nn.Module):
         rotary_emb = self.rope(position_ids.index_select(0, cp_rows))
 
         text_embeds = self.context_embedder(
-            encoder_hidden_states.to(self.context_embedder.weight.dtype)
+            encoder_hidden_states.to(self.context_embedder.bias.dtype)
         )
         text_embeds = self.token_refiner(text_embeds)
         sources = _packed_sources(text_indices, video_indices, audio_indices).index_select(
@@ -602,16 +1209,18 @@ class MiniMaxH3Transformer3DModel(nn.Module):
                 sp_lengths,
             )
 
-        # norm_out and the heads are per row, so the ranks gather the heads' outputs rather
-        # than the 42x wider hidden states.
+        # The ranks TP-gather norm_out's rows, and each projects its CP slice's rows: no
+        # collective reads the heads' output.
         hidden_states = self.norm_out(hidden_states, temb, timestep_indices).to(
             self.proj_out.weight.dtype
         )
+        if self.sequence_parallel:
+            hidden_states = sp_entry(
+                hidden_states, self.tp_coord.device_group, self.tp_size, True, sp_lengths[0]
+            )
         output = torch.cat(
             [self.proj_out(hidden_states), self.audio_proj_out(hidden_states)], dim=-1
         )
-        if self.sequence_parallel:
-            output = sp_entry(output, self.tp_coord.device_group, self.tp_size, True, sp_lengths[0])
         if self.cp_size > 1:
             output = self.cp_group.all_gather(output.contiguous(), dim=1)
         video_output, audio_output = output.split(
@@ -705,6 +1314,11 @@ class MiniMaxH3Transformer3DModel(nn.Module):
             for kind in ("weight", "bias"):
                 b = f"transformer_blocks.{i}.adaln_proj"
                 mappings[f"{b}.{kind}"] = f"{b}.linear.{kind}"
+        # An FP8 weight's column scales quantize from the same checkpoint weight.
+        for name, _ in self.named_parameters():
+            if name.endswith("scale"):
+                weight = name.removesuffix("scale") + "weight"
+                mappings[name] = mappings.get(weight, weight)
 
         # Promote the ``_keep_in_fp32_modules`` tensors (rope.inv_freq included) to FP32 before
         # the loaders capture each parameter's dtype.

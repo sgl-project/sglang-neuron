@@ -35,7 +35,7 @@ Features, APIs and supported models can change in later releases.
 | `Qwen3MoeForCausalLM` | `Qwen/Qwen3-30B-A3B` | TP4 EP4 | aggregated, disaggregated | [Qwen3-MoE](docs/model-recipes/qwen3-moe.md) |
 | `Glm4ForCausalLM` | `zai-org/GLM-4-9B-0414` | TP4 | aggregated, disaggregated | [GLM-4](docs/model-recipes/glm-4.md) |
 | `DeepseekV2ForCausalLM` | `deepseek-ai/DeepSeek-V2-Lite` | TP4 | aggregated, disaggregated | MLA over a paged MLA KV pool ([DeepSeek-V2](docs/model-recipes/deepseek-v2.md)) |
-| `GlmMoeDsaForCausalLM` | `amd/GLM-5.2-MXFP4` | Prefill of four pipeline stages at TP32 or sixteen at TP8; giga-kernel decode at TP128 with 32 slots of 128k or 1M positions | disaggregated (1P1D) | MLA with DeepSeek sparse attention; async MTP speculative decoding; requires the Neuron SDK 2.33.0 packages ([GLM-5.2](docs/model-recipes/glm52.md)) |
+| `GlmMoeDsaForCausalLM` | `amd/GLM-5.2-MXFP4` | Prefill of four pipeline stages at TP32 or sixteen at TP8; giga-kernel decode at TP128 with 32 slots of 128k or 1M positions | disaggregated (1P1D) | MLA with DeepSeek sparse attention; async MTP speculative decoding; requires the Neuron SDK 2.34.1 packages ([GLM-5.2](docs/model-recipes/glm52.md)) |
 | `KimiK3ForConditionalGeneration` | `moonshotai/Kimi-K3` | Prefill PP8 x TP16 x DCP16 on one node; decode over two nodes, 8 DP-attention groups of attention TP32, EP256, DCP32 | disaggregated | MXFP4 experts (`compressed-tensors`), FP8 KV cache; DSPARK speculative decoding; the kimi-prompt prefix cache on the prefill ([Kimi-K3](docs/model-recipes/kimi-k3.md)) |
 | `Qwen3_5MoeForCausalLM` | Qwen3.5-397B-A17B, a text-only view of its FP8 checkpoint | TP128 as eight DP-attention replicas of attention TP16, EP128, one rank per physical core; the PD decode can split each replica's KV over its 16 ranks (`SGLANG_NEURON_QWEN35_KV_CP=16`) | aggregated, disaggregated (1P1D) | Gated DeltaNet and gated attention layers; a whole-model megakernel (`--enable-nvidia-megakernel`) over a per-rank weight pack with MXFP8 experts; the chunk-keyed prefix cache; greedy sampling ([Qwen3.5 radix](docs/model-recipes/qwen35-radix.md), [Qwen3.5 PD](docs/model-recipes/qwen35-pd.md)) |
 
@@ -53,15 +53,16 @@ runtime. In the container image each recipe's "In the container image" section g
 |---|---|---|---|---|
 | `FluxPipeline` (text-to-image) | `black-forest-labs/FLUX.1-dev` | TP8 x CP8 (64 logical cores) | trn2.48xlarge | [FLUX.1-dev](docs/model-recipes/flux1-dev.md) |
 | `MiniMaxH3ModularPipeline` (text and keyframes to video and audio) | `MiniMaxAI/MiniMax-H3` | TP8 x CP8 (64 logical cores) | trn2.48xlarge | [MiniMax-H3](docs/model-recipes/minimax-h3.md) |
-| `WanPipeline` (text-to-video), `WanImageToVideoPipeline` (image-to-video) | `Wan-AI/Wan2.2-T2V-A14B-Diffusers`, `Wan-AI/Wan2.2-I2V-A14B-Diffusers` | TP4 x CP8 x CFG2 (64 logical cores) | trn2.48xlarge | BF16, 81 frames at 480 x 832, 720 x 1280 and 1072 x 1920, gated by SSIM against reference goldens ([Wan2.2 A14B](docs/model-recipes/wan22.md)) |
+| `WanPipeline` (text-to-video), `WanImageToVideoPipeline` (image-to-video) | `Wan-AI/Wan2.2-T2V-A14B-Diffusers`, `Wan-AI/Wan2.2-I2V-A14B-Diffusers` | TP4 x CP8 x CFG2 (64 logical cores) | trn2.48xlarge, trn3.48xlarge | BF16, 81 frames at 480 x 832, 720 x 1280 and 1072 x 1920, gated by SSIM against reference goldens ([Wan2.2 A14B](docs/model-recipes/wan22.md)) |
 | `Flux3ActionPipeline` (robot actions from camera frames, state and an instruction) | `black-forest-labs/flux-3-action-droid` | `sd` and `gd` at TP4 and TP4 x CP2, `base` at TP4 x CFG2 (4 or 8 logical cores) | trn2.48xlarge | BF16, served over SGLang's OpenPI WebSocket and HTTP action API ([FLUX.3-Action](docs/model-recipes/flux3-action.md)) |
-| `LingBotWorldCausalDMDPipeline` (real-time image-to-world) | `robbyant/lingbot-world-v2-14b-causal-fast-diffusers` | DiT TP8 x CP8 at LNC 1 (64 cores) + 16 cores for UMT5 and the VAE | trn2.48xlarge | BF16 at 480 x 832 over `/v1/realtime_video/generate` ([LingBot-World-V2](docs/model-recipes/lingbot-world-v2.md)) |
+| `LingBotWorldCausalDMDPipeline` (real-time image-to-world) | `robbyant/lingbot-world-v2-14b-causal-fast-diffusers` | DiT TP8 x CP8 at LNC 1 (64 cores) + 8 cores for UMT5 and the VAE (`--lingbot-vae-grid 2x4`; 16 with `2x8`), or 64 cores in all with `--lingbot-serving monolithic`. Validated role-worker grids: 2 x 4 (72 cores) and 2 x 8 (80 cores) | trn2.48xlarge, trn3.48xlarge | BF16 at 480 x 832 over `/v1/realtime_video/generate` ([LingBot-World-V2](docs/model-recipes/lingbot-world-v2.md)) |
 
 ## Requirements
 
-- A Trn3 instance for the LLMs, or a trn2.48xlarge for the diffusion models, with the Neuron driver
-  `aws-neuronx-dkms` 2.31.7.0 or later, and Docker Engine for the container image.
-- Neuron SDK 2.33.0. [The validated release](docs/getting-started/setup-guide.md#the-validated-release) lists each
+- A Trn3 instance for the LLMs, or a Trn3 Gen2 instance (aarch64) for Qwen3-0.6B, Qwen3-8B, GLM-4-9B,
+  Qwen3-30B-A3B and GPT-OSS-120B, or a trn2.48xlarge for the diffusion models, with the Neuron driver
+  `aws-neuronx-dkms` 2.32.6.0 or later, and Docker Engine for the container image.
+- Neuron SDK 2.34.1. [The validated release](docs/getting-started/setup-guide.md#the-validated-release) lists each
   package version.
 - For disaggregated serving: EFA between the nodes.
 - To build from source: Python 3.11 or later, SGLang at commit `43881a7` (the plugin stops the launch on any other
@@ -78,23 +79,25 @@ Neuron publishes the plugin's image in the Amazon ECR Public Gallery as
 [pytorch-inference-sglang-neuron](https://gallery.ecr.aws/neuron/pytorch-inference-sglang-neuron):
 
 ```bash
-docker pull public.ecr.aws/neuron/pytorch-inference-sglang-neuron:v0.1.0-neuron-py314-sdk-2.33.0-ubuntu26.04
+docker pull public.ecr.aws/neuron/pytorch-inference-sglang-neuron:0.2.0-neuronx-py314-sdk2.34.1-ubuntu26.04
 ```
 
-The image has SGLang, the plugin, the Neuron SDK and the patched NIXL installed, and this repository's docs, examples
-and plugin sources under `/opt/sglang-neuron`. The [Quickstart](#quickstart) runs a model in it;
+The image has SGLang, the plugin, the Neuron SDK and the patched NIXL installed; the example scripts are in this
+repository, mounted into the container. The [Quickstart](#quickstart) runs a model in it;
 [examples/README.md](examples/README.md#start-the-image) starts the container on one node and on a prefill/decode
 pair, and the [container guide](docs/guides/container.md) explains each `docker run` option. To build the image
-yourself from a checkout, run `docker/build.sh` ([docker/README.md](docker/README.md#build)).
+yourself from a checkout, run `docker/build.sh` ([docker/README.md](docker/README.md#build)). The published image is
+the plugin's 0.2.0 release, part of Neuron 2.34.1, with one tag for x86_64 and aarch64; this checkout pins the same
+Neuron SDK release.
 
 ### From source
 
-The plugin runs in the Neuron SDK 2.33.0 PyTorch container, which ships `torch` and `torch-neuronx`. Pull it by digest,
+The plugin runs in the Neuron SDK 2.34.1 PyTorch container, which ships `torch` and `torch-neuronx`. Pull it by digest,
 because a tag can be moved:
 
 ```bash
 docker run --rm -it --privileged --network host --shm-size=16g -v /path/to/work:/work \
-  public.ecr.aws/neuron/torch-neuronx@sha256:b4648437b8c7dbfa2acde18301a4bb4ae9658da5a412da75c59693ed4fd308ec \
+  public.ecr.aws/neuron/torch-neuronx@sha256:b348b5ff5df62eba946f671e7ffd298fd0fd5ae34862529208854aeb4b5a12a8 \
   /bin/bash
 ```
 
@@ -130,7 +133,7 @@ image and serve Qwen3-8B on four NeuronCores. The [container guide](docs/guides/
 `docker run` option. In bash (the commands rely on bash splitting `$DEVICES` into separate arguments):
 
 ```bash
-IMAGE=public.ecr.aws/neuron/pytorch-inference-sglang-neuron:v0.1.0-neuron-py314-sdk-2.33.0-ubuntu26.04
+IMAGE=public.ecr.aws/neuron/pytorch-inference-sglang-neuron:0.2.0-neuronx-py314-sdk2.34.1-ubuntu26.04
 MODELS=/path/to/models                    # holds Qwen3-8B, mounted at /models
 CACHE=/path/to/cache                      # the compile cache: the first start compiles, later starts reuse it
 docker pull $IMAGE
@@ -206,9 +209,10 @@ close to a cold prefill's but not bit-identical. Two other backends are availabl
 
 Pipeline parallelism runs on GPT-OSS servers, the GLM-5.2 PD prefill and the Kimi-K3 PD prefill
 ([Pipeline parallelism](docs/design/pipeline-parallelism.md)). Speculative decoding runs on the GLM-5.2 decode
-(`NEURON_MTP`) and the Kimi-K3 decode (DSPARK). Each server runs on one node, except the Kimi-K3 decode, which
-spans two. [Parallelism](docs/design/parallelism.md) covers TP, EP, data parallelism (`--dp-size`), DP attention
-and context parallelism.
+(`NEURON_MTP`) and the Kimi-K3 decode (DSPARK). Each server runs on one node, except the two-node decodes of Kimi-K3
+and GPT-OSS (GPT-OSS's: `--nnodes 2 --tp-size 32 --dp-size 4 --enable-dp-attention --ep-size 32`, on Trn3 Gen2).
+[Parallelism](docs/design/parallelism.md) covers TP, EP, data parallelism (`--dp-size`), DP attention and context
+parallelism.
 
 ### What a launch refuses
 
@@ -219,7 +223,7 @@ The plugin refuses what its runtime does not serve and names the setting at faul
 - a page size other than 128 tokens (the GLM-5.2 prefill takes 1,024 or 256, and Qwen3.5 takes 256, 512, 1,024 or
   2,048);
 - pipeline parallelism or speculative decoding on a model other than the ones above;
-- a server over more than one node, except the Kimi-K3 decode;
+- a server over more than one node, except the two-node decodes of Kimi-K3 and GPT-OSS;
 - LoRA, `--enable-mixed-chunk`, embedding servers and SGLang's weight-update endpoints.
 
 The full list is in [the runtime doc](docs/design/runtime.md#what-a-launch-refuses), and

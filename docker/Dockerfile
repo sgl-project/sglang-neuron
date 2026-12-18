@@ -12,9 +12,9 @@
 # Inputs from the context are bind-mounted into the steps that read them, and every pip step writes its cache to a
 # tmpfs, so no build input or leftover lands in a layer.
 
-# The Neuron SDK 2.34.0 release container, by digest (sglang_neuron/release/neuron_sdk.toml [image]). It carries the
-# pinned neuronx-cc, nki, runtime, collectives and tools, torch 2.14.0+cpu (the same torch revision as 2.33.0's cu130
-# build, built without CUDA) and torch-neuronx 2.14.3.1.4+c2c6277 (the 2.14.3 line neuron_sdk.toml enforces). Every stage starts from it, so the build tools and the image see one Python,
+# The Neuron SDK 2.34.1 release container, by digest (sglang_neuron/release/neuron_sdk.toml [image]). It carries the
+# pinned neuronx-cc, nki, runtime, collectives and tools, torch 2.14.0+cpu and the release's torch-neuronx (the
+# 2.14.3.1 line neuron_sdk.toml enforces). Every stage starts from it, so the build tools and the image see one Python,
 # one torch and one glibc. Its torch-neuronx is an editable install from /workspace/torch_neuronx, so a volume mounted at
 # /workspace hides it (docker/README.md, "Known limitations").
 ARG BASE=public.ecr.aws/neuron/torch-neuronx@sha256:b348b5ff5df62eba946f671e7ffd298fd0fd5ae34862529208854aeb4b5a12a8
@@ -32,17 +32,57 @@ ARG BUILD_DATE=unknown
 # (docker/lock_requirements.sh pins it by sha256 in docker/torchvision-lock.txt).
 ARG TORCHVISION_VERSION=0.29.0
 ARG TORCHVISION_INDEX=https://download.pytorch.org/whl/cpu
+# The stack.toml of a validation stack, as a path in the checkout, that the image check holds the image to
+# (docker/build.sh --stack); empty for the packaged release pin.
+ARG SDK_PIN=
+# Where the stages read the checkout from: `context`, Docker's build context, or `archive`, a `git archive` of the
+# commit in the build context `checkout-archive` (a directory holding checkout.tar). A builder whose build context is
+# not the checkout, or whose contexts lose file modes, takes the archive, whose tar headers keep the modes
+# (docker/README.md, "Other builders").
+ARG SRC=context
+# The image a build without --target makes: qa, or public with --build-arg IMAGE=public (for a builder that takes no
+# --target).
+ARG IMAGE=qa
+
+
+# ---- the checkout every stage reads its files from: the src stage ----
+FROM scratch AS src-context
+COPY . /
+
+# Empty unless the build passes the archive (`--build-context checkout-archive=<dir>`), so a build without it stops at
+# the check below rather than looking for an image named checkout-archive.
+FROM scratch AS checkout-archive
+
+# the archive unpacked with its modes, root-owned as the context's copy is
+FROM ${BASE} AS src-archive-unpack
+RUN --mount=type=bind,from=checkout-archive,target=/archive \
+    test -f /archive/checkout.tar || { echo "SRC=archive needs --build-context checkout-archive=<dir>" >&2; exit 1; }; \
+    mkdir /checkout && tar -xf /archive/checkout.tar -C /checkout --no-same-owner
+
+FROM scratch AS src-archive
+COPY --from=src-archive-unpack /checkout /
+
+FROM src-${SRC} AS src
+
+
+# ---- the dependency locks the stages install from: docker/*-lock.txt ----
+# A lock holds the files pip picks for its base. A build on a validation stack's base (docker/build.sh --stack <dir>)
+# passes that stack's own locks, generated in its base, as this stage (`--build-context locks=<dir>/locks`).
+FROM scratch AS locks
+COPY --from=src /docker/requirements-lock.txt /docker/qa-requirements-lock.txt /docker/torchvision-lock.txt \
+     /docker/wheel-build-lock.txt /
 
 
 # ---- build stage: the patched NIXL 1.5.0 (patches/nixl + tools/build_nixl.sh) ----
 FROM ${BASE} AS nixl-build
 WORKDIR /build
 # The build tools and the nixl 1.5.0 meta wheel at the sha256 pins build_nixl.sh carries (read from the script, so the
-# hashes live in one place). The base already has the compilers, binutils, patchelf, git and the EFA headers the build
-# needs. The script checks the patched source tree, the three patch markers in the plugin and that nothing links etcd.
+# hashes live in one place). The base already has what the build needs: the compilers, binutils, patchelf and git,
+# EFA's headers and libfabric, and hwloc's and numa's development files. The script checks each, and the patched source
+# tree, before it builds, and after it the three patch markers in the plugin and that nothing links etcd.
 # Only the script and the patch series are mounted, so an edit elsewhere in the repository does not rebuild NIXL.
-RUN --mount=type=bind,source=tools/build_nixl.sh,target=/build/tools/build_nixl.sh \
-    --mount=type=bind,source=patches/nixl,target=/build/patches/nixl \
+RUN --mount=type=bind,from=src,source=tools/build_nixl.sh,target=/build/tools/build_nixl.sh \
+    --mount=type=bind,from=src,source=patches/nixl,target=/build/patches/nixl \
     sed -n '/^TOOL_WHEELS="/,/"$/p;/^META_WHEEL=/p' tools/build_nixl.sh | sed 's/^[A-Z_]*="//; s/"$//' > nixl_wheels.txt \
  && python3 -m pip download --quiet --no-deps --require-hashes --only-binary=:all: -r nixl_wheels.txt -d /build/wheels \
  && mkdir -p /opt/nixl \
@@ -54,7 +94,7 @@ FROM ${BASE} AS sglang-wheel
 ARG SGLANG_COMMIT
 ARG SGLANG_VERSION
 # The wheels' build tools in a throwaway venv: the base's Python is not touched, and they never reach the image.
-RUN --mount=type=bind,source=docker/wheel-build-lock.txt,target=/tmp/wheel-build-lock.txt \
+RUN --mount=type=bind,from=locks,source=wheel-build-lock.txt,target=/tmp/wheel-build-lock.txt \
     --mount=type=tmpfs,target=/root/.cache \
     python3 -m venv /opt/buildenv \
  && /opt/buildenv/bin/pip install --quiet --no-cache-dir --no-deps --require-hashes -r /tmp/wheel-build-lock.txt
@@ -71,7 +111,7 @@ RUN cd /src/sglang/python && cp ../README.md ../LICENSE . \
     /opt/buildenv/bin/pip wheel --quiet --no-deps --no-build-isolation -w /wheels .
 # SGLang's runtime set at SGLang's own pins (pyproject_other.toml's runtime_common, less the optional serving modes),
 # the list scripts/setup_sglang_main_env.sh installs; the tool uses the standard library only.
-RUN --mount=type=bind,source=tools/sglang_runtime_requirements.py,target=/tmp/sglang_runtime_requirements.py \
+RUN --mount=type=bind,from=src,source=tools/sglang_runtime_requirements.py,target=/tmp/sglang_runtime_requirements.py \
     python3 /tmp/sglang_runtime_requirements.py /src/sglang/python > /wheels/sglang-runtime-requirements.txt
 
 
@@ -80,7 +120,7 @@ FROM ${BASE} AS plugin-wheel
 COPY --from=sglang-wheel /opt/buildenv /opt/buildenv
 # --no-deps: the wheel declares `sglang`, which comes from the wheel above, never from PyPI; no build isolation, so the
 # build downloads nothing. The checkout is copied (not mounted): setuptools writes its build tree beside the sources.
-COPY . /src/plugin
+COPY --from=src / /src/plugin
 RUN /opt/buildenv/bin/pip wheel --quiet --no-deps --no-build-isolation -w /wheels /src/plugin
 
 
@@ -110,11 +150,11 @@ RUN --mount=type=bind,from=torch-neuronx,target=/torch-neuronx \
 # docker/requirements-lock.txt names, by sha256, with nothing resolved at build time (docker/lock_requirements.sh writes
 # it from SGLang's runtime set and SGLang Diffusion's packages, docker/diffusion-requirements.txt). torch and
 # torch-neuronx are not touched.
-RUN --mount=type=bind,source=docker/requirements-lock.txt,target=/tmp/requirements-lock.txt \
+RUN --mount=type=bind,from=locks,source=requirements-lock.txt,target=/tmp/requirements-lock.txt \
     --mount=type=tmpfs,target=/root/.cache \
     python3 -m pip install --quiet --no-cache-dir --no-deps --require-hashes -r /tmp/requirements-lock.txt
 # torchvision's CPU build (SGLang imports it), by sha256 and without dependencies, so it cannot bring another torch
-RUN --mount=type=bind,source=docker/torchvision-lock.txt,target=/tmp/torchvision-lock.txt \
+RUN --mount=type=bind,from=locks,source=torchvision-lock.txt,target=/tmp/torchvision-lock.txt \
     --mount=type=tmpfs,target=/root/.cache \
     python3 -m pip install --quiet --no-cache-dir --no-deps --require-hashes --index-url ${TORCHVISION_INDEX} \
     -r /tmp/torchvision-lock.txt
@@ -132,20 +172,20 @@ RUN --mount=type=bind,from=nixl-build,source=/opt/nixl/overlay_cu13,target=/nixl
           /nixl/.nixl_cu13.mesonpy.libs /nixl/nixl_ep /nixl/nixl_meta_utils.py "$SP"/
 # The NIXL notice: where the image's NIXL comes from, its patches and its licenses (shipped on purpose; the audit checks
 # them)
-COPY patches/nixl/*.patch patches/nixl/README.md /usr/share/doc/sglang-neuron/nixl/
-COPY docker/nixl-notice.md /usr/share/doc/sglang-neuron/nixl/NOTICE.md
+COPY --from=src /patches/nixl/*.patch /patches/nixl/README.md /usr/share/doc/sglang-neuron/nixl/
+COPY --from=src /docker/nixl-notice.md /usr/share/doc/sglang-neuron/nixl/NOTICE.md
 # The repository's public part beside the install, read-only, at its repository paths: the commit's README.md, LICENSE,
 # pyproject.toml, docs/, examples/, the plugin's sources (sglang_neuron/: the installed package's files and the kernels'
 # records the wheel leaves out), the NIXL patches with their README, and the one tool an example needs (the GLM-5.2 1M
-# weight store's builder, standard library only). Not tests/, docker/, scripts/, the NIXL series' tests or any other
+# weight store's builder, standard library only). Not docker/, scripts/ or any other
 # tool (root-owned, the context's 644 / 755 modes). The check below proves the copy is the commit's files and its
 # sglang_neuron/ the installed package; the gate allows nothing else under /opt/sglang-neuron in this image.
-COPY README.md LICENSE pyproject.toml /opt/sglang-neuron/
-COPY docs /opt/sglang-neuron/docs
-COPY examples /opt/sglang-neuron/examples
-COPY sglang_neuron /opt/sglang-neuron/sglang_neuron
-COPY patches/nixl/README.md patches/nixl/*.patch /opt/sglang-neuron/patches/nixl/
-COPY tools/glm52/build_latent_store.py /opt/sglang-neuron/tools/glm52/build_latent_store.py
+COPY --from=src /README.md /LICENSE /pyproject.toml /opt/sglang-neuron/
+COPY --from=src /docs /opt/sglang-neuron/docs
+COPY --from=src /examples /opt/sglang-neuron/examples
+COPY --from=src /sglang_neuron /opt/sglang-neuron/sglang_neuron
+COPY --from=src /patches/nixl/README.md /patches/nixl/*.patch /opt/sglang-neuron/patches/nixl/
+COPY --from=src /tools/glm52/build_latent_store.py /opt/sglang-neuron/tools/glm52/build_latent_store.py
 # SGLang serves on the Neuron platform in this image (the plugin's platform entry point), with no flag from the user
 ENV SGLANG_PLATFORM=neuron
 # The base's library path less its leading empty entry, which makes the loader search the working directory first
@@ -155,15 +195,17 @@ ENV LD_LIBRARY_PATH=/opt/aws/neuron/lib:/opt/amazon/efa/lib:/opt/amazon/efa/lib6
 # torch-neuronx source pins hold on the container's builds; NIXL is exactly the patched nixl + nixl-cu13 1.5.0, found
 # through the plugin's own loaders (kimi_k3.launch.nixl_problems, the PP seam's 0009 check, the PD progress-delay
 # hook); pip finds nothing broken beyond its two known lines, and SGLang's runtime set is satisfied; SGLang's serving
-# modules import; the Neuron SDK parts match the release pin and the plugin passes the source guard; /opt/sglang-neuron
-# holds the checkout's public part above, byte for byte and root-owned, and its sglang_neuron/ is the installed package.
+# modules import; the Neuron SDK parts match the release pin (or SDK_PIN's validation stack) and the plugin passes the
+# source guard; /opt/sglang-neuron holds the checkout's public part above, byte for byte and root-owned, and its
+# sglang_neuron/ is the installed package.
 # Whatever the imports cache (SGLang's inductor cache under $HOME, torch-neuronx's HLO cache under /tmp) goes to a
 # tmpfs, so the check leaves nothing in the image.
-RUN --mount=type=bind,source=.,target=/src \
+ARG SDK_PIN
+RUN --mount=type=bind,from=src,target=/src \
     --mount=type=bind,from=sglang-wheel,source=/wheels,target=/sglang-wheels \
     --mount=type=tmpfs,target=/tmp \
     HOME=/tmp/check-home python3 /src/docker/check_image.py --checkout /src --sglang-commit ${SGLANG_COMMIT} \
-    --runtime-requirements /sglang-wheels/sglang-runtime-requirements.txt
+    --runtime-requirements /sglang-wheels/sglang-runtime-requirements.txt ${SDK_PIN:+--pin /src/${SDK_PIN}}
 # The base starts its training-container script and polls a health endpoint the server does not serve: the image
 # runs a plain shell (`python -m sglang.launch_server ...` is the user's command) with no health check.
 ENTRYPOINT []
@@ -171,15 +213,17 @@ CMD ["/bin/bash"]
 HEALTHCHECK NONE
 # What the image is built from (docker inspect; the release notes). created and description replace the ones the base
 # inherits from its Ubuntu image; the base's other labels and environment stay as the Neuron SDK container sets them.
-# The commit and the date are declared here, after every RUN, so they key no build step.
+# The commit, the date and the Neuron SDK (the release, or a validation stack's name: docker/build.sh --stack) are
+# declared here, after every RUN, so they key no build step.
 ARG SGLANG_NEURON_COMMIT
 ARG BUILD_DATE
+ARG NEURON_SDK=2.34.1
 LABEL org.opencontainers.image.title="sglang-neuron" \
-      org.opencontainers.image.description="SGLang with the SGLang-Neuron plugin on the AWS Neuron SDK 2.34.0 container" \
+      org.opencontainers.image.description="SGLang with the SGLang-Neuron plugin on AWS Neuron SDK ${NEURON_SDK}" \
       org.opencontainers.image.created="${BUILD_DATE}" \
-      org.opencontainers.image.version="0.1.0" \
+      org.opencontainers.image.version="0.2.0" \
       org.opencontainers.image.revision="${SGLANG_NEURON_COMMIT}" \
-      com.amazonaws.neuron.sdk="2.34.0" \
+      com.amazonaws.neuron.sdk="${NEURON_SDK}" \
       com.amazonaws.sglang-neuron.sglang-commit="${SGLANG_COMMIT}"
 
 
@@ -188,12 +232,12 @@ FROM public AS qa
 ARG SGLANG_COMMIT
 # The whole checkout, sglang_neuron/ included. A Python started in the checkout imports this sglang_neuron/ ahead of
 # the installed one, which is harmless: the check below proves the install equals this copy byte for byte.
-COPY . /opt/sglang-neuron/src
-# The QA dependencies (pytest and its plugins, lm-eval with its OpenAI-compatible client, torchmetrics and boto3):
+COPY --from=src / /opt/sglang-neuron/src
+# The QA dependencies (pytest and its plugins, lm-eval with its OpenAI-compatible client, torchmetrics and accelerate):
 # exactly the files docker/qa-requirements-lock.txt names, by sha256, resolved against the public image's packages, so
 # QA adds packages and changes none; the step proves it. Two of them publish only source archives, built here with the
 # base's setuptools.
-RUN --mount=type=bind,source=docker/qa-requirements-lock.txt,target=/tmp/qa-requirements-lock.txt \
+RUN --mount=type=bind,from=locks,source=qa-requirements-lock.txt,target=/tmp/qa-requirements-lock.txt \
     --mount=type=tmpfs,target=/root/.cache \
     --mount=type=tmpfs,target=/tmp/qa \
     python3 -m pip list --format=freeze > /tmp/qa/public.txt \
@@ -207,10 +251,16 @@ assert not changed, f"the QA step changed packages of the public image: {changed
 print(f"qa: {len(qa) - len(public)} packages added, none of the public image changed")'
 # The image check again, with the QA dependencies installed, plus an import of each of them (torchmetrics
 # imports torch, so with the device backend's autoload off: the build has no Neuron device)
+ARG SDK_PIN
 RUN --mount=type=bind,from=sglang-wheel,source=/wheels,target=/sglang-wheels \
     --mount=type=tmpfs,target=/tmp \
     HOME=/tmp/check-home python3 /opt/sglang-neuron/src/docker/check_image.py --checkout /opt/sglang-neuron/src \
     --sglang-commit ${SGLANG_COMMIT} --runtime-requirements /sglang-wheels/sglang-runtime-requirements.txt \
+    ${SDK_PIN:+--pin /opt/sglang-neuron/src/${SDK_PIN}} \
  && TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c \
-    "import pytest, xdist, pytest_timeout, tenacity, lm_eval.models.api_models, torchmetrics, boto3"
+    "import pytest, xdist, pytest_timeout, tenacity, lm_eval.models.api_models, torchmetrics"
 LABEL com.amazonaws.sglang-neuron.qa-tests="/opt/sglang-neuron/src"
+
+
+# ---- the image a build without --target makes (ARG IMAGE) ----
+FROM ${IMAGE} AS image

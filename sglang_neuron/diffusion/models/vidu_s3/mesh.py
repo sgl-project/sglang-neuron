@@ -15,8 +15,17 @@ def validate(server_args, upstream_validate) -> None:
     TP shards the DiTs (and folds T5Gemma, whose 8 KV heads bound it); the rest of the world is SGLang's Ulysses group,
     which splits each TP rank's heads. ``upstream_validate`` (SGLang's check, fba287ba) then runs on a 4-GPU view.
     """
+    import os
+
     from sglang_neuron.diffusion.models.vidu_s3 import stage_split
 
+    num_gpus = server_args.num_gpus
+    if (stage_split.ENV not in os.environ and server_args.model_variant.endswith("-pro") and HEADS % num_gpus
+            and num_gpus % 2 == 0 and HEADS % (num_gpus // 2) == 0):
+        # Pro's backbone cannot split its heads over the whole world but can over each half: the two-stage pipeline
+        # is the only mesh that serves it there, so it is the default (the workers, started after this check,
+        # inherit the switch; VIDU_RT_STAGES=0 refuses the launch instead)
+        os.environ[stage_split.ENV] = "1"
     if not stage_split.enabled():
         return _validate(server_args, upstream_validate)
     # Each half of the world builds the mesh (stage_split): check one half's, at its SP degree.

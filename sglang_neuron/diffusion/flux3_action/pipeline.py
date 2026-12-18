@@ -25,6 +25,7 @@ from sglang.multimodal_gen.runtime.distributed.cfg_parallel_utils import run_cfg
 from sglang.multimodal_gen.runtime.distributed.parallel_state import get_cfg_group
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+from sglang.multimodal_gen.runtime.models.dits.flux3 import Flux3Fp8RowwiseLinear
 from sglang.multimodal_gen.runtime.pipelines import flux3_action as upstream
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages import flux3_action as stages
 from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
@@ -37,9 +38,10 @@ from sglang_neuron.diffusion import runtime
 from sglang_neuron.diffusion.compile_backend import compile_graph
 from sglang_neuron.diffusion.distributed.parallel_state import register_replica_groups
 from sglang_neuron.diffusion.flux3_action import vae as neuron_vae
-from sglang_neuron.diffusion.flux3_action.dit import NeuronFlux3Transformer
+from sglang_neuron.diffusion.flux3_action.dit import NeuronFlux3Transformer, fp8_mlp_blocks
 from sglang_neuron.diffusion.flux3_action.sampler import device_unipc
 from sglang_neuron.diffusion.flux3_action.text_encoder import NeuronFlux3TextEncoder
+from sglang_neuron.diffusion.quantization import fp8
 
 WORKER_CPU_THREADS = 4  # torch / OpenMP threads per worker (runtime.configure_worker starts each at 1)
 
@@ -103,6 +105,13 @@ class NeuronFlux3ActionObservationEncodingStage(stages.Flux3ActionObservationEnc
     come from the Neuron VAE graph (``vae.tokens``), which casts and builds the canvas; the stream ids stay on the host
     (the RoPE tables are cached by them) and the zero timestep stays on the device."""
 
+    def _encode_streams(self, video, frame_ids, action, action_ids, zero):
+        """The conditioning streams through their mode blocks, as one graph."""
+        names = ["video_cond", f"{self.config.action_modality}_cond"]
+        ropes = [self.transformer.rope(frame_ids), self.transformer.rope(action_ids)]
+        conditioning = self.transformer.encode_streams(names, [video, action], zero, ropes)
+        return tuple(t for s in conditioning for t in stages._state_tensors(s))
+
     def forward(self, batch, server_args):
         start = time.perf_counter()
         cfg = self.config
@@ -132,8 +141,8 @@ class NeuronFlux3ActionDenoisingStage(stages.Flux3ActionDenoisingStage):
     gathers both (in place of SGLang's eager ``run_cfg_parallel`` gather)."""
 
     def _target_streams(self, samples, ropes, t, *, order):
-        return [self.transformer.encode_stream(name=name, x=x, ids=None, timesteps=t, rope=rope)
-                for name, x, rope in zip(order, samples, ropes, strict=True)]
+        """The noised streams through their mode blocks, as one graph."""
+        return self.transformer.encode_streams(order, samples, t, ropes)
 
     def forward(self, batch, server_args):
         cfg = self.config
@@ -239,26 +248,35 @@ class NeuronFlux3ActionPipeline(upstream.Flux3ActionPipeline):
     @staticmethod
     def _load_transformer(server_args, config, package):
         """SGLang's DiT on the Neuron block: SGLang reads and TP-partitions the checkpoint on the host, the blocks
-        convert to the kernels' layout, and the block chains run compiled (``NeuronFlux3Transformer``). The Neuron
-        block runs the bf16 package only; a quantized (FP8r) package raises ``NotImplementedError``."""
-        if config.quantization is not None:
+        convert to the kernels' layout, and the block chains run compiled (``NeuronFlux3Transformer``). An FP8r package
+        loads through SGLang's FP8r loader: the MLPs of ``fp8_mlp_blocks`` run on the FP8 kernel, and every other FP8
+        linear on its weight dequantized to bf16."""
+        weights = str(package / "model.safetensors")
+        if config.quantization == "fp8r":
+            with torch.device("meta"), upstream.set_default_torch_dtype(torch.bfloat16):
+                transformer = NeuronFlux3Transformer(config=config.dit_config, hf_config={})
+            upstream.load_fp8r_checkpoint(transformer, upstream.load_file(weights, device="cpu"))
+            kept = [linear for block in fp8_mlp_blocks(transformer) for linear in (block.mlp_in, block.mlp_out)]
+            fp8.dequantize_linears(transformer, Flux3Fp8RowwiseLinear, keep=kept)
+        elif config.quantization is not None:
             raise NotImplementedError(
-                f"FLUX.3-Action {config.quantization} packages are not supported on Neuron; use the bf16 package"
+                f"FLUX.3-Action {config.quantization} packages are not supported on Neuron; use a bf16 or fp8r "
+                "package")
+        else:
+            transformer = upstream.maybe_load_fsdp_model(
+                model_cls=NeuronFlux3Transformer,
+                init_params={"config": config.dit_config, "hf_config": {}},
+                weight_dir_list=[weights],
+                device=torch.device("cpu"),
+                hsdp_replicate_dim=server_args.hsdp_replicate_dim,
+                hsdp_shard_dim=server_args.hsdp_shard_dim,
+                param_dtype=upstream.resolve_component_precision(server_args, "transformer"),
+                reduce_dtype=torch.float32,
+                component_starts_on_cpu=True,
+                fsdp_inference=False,
+                pin_cpu_memory=False,
+                strict=True,
             )
-        transformer = upstream.maybe_load_fsdp_model(
-            model_cls=NeuronFlux3Transformer,
-            init_params={"config": config.dit_config, "hf_config": {}},
-            weight_dir_list=[str(package / "model.safetensors")],
-            device=torch.device("cpu"),
-            hsdp_replicate_dim=server_args.hsdp_replicate_dim,
-            hsdp_shard_dim=server_args.hsdp_shard_dim,
-            param_dtype=upstream.resolve_component_precision(server_args, "transformer"),
-            reduce_dtype=torch.float32,
-            component_starts_on_cpu=True,
-            fsdp_inference=False,
-            pin_cpu_memory=False,
-            strict=True,
-        )
         transformer.prepare()
         transformer = transformer.to(runtime.neuron_device())
         torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
@@ -287,7 +305,7 @@ class NeuronFlux3ActionPipeline(upstream.Flux3ActionPipeline):
         sp = get_sp_group()
         split = neuron_vae.row_split(vae, sp.rank_in_group, config.canvas_hw[0]) if sp.world_size == 2 else None
         vae = vae.to(device=runtime.neuron_device(), dtype=upstream.resolve_component_precision(server_args, "vae"))
-        neuron_vae.prepare(runtime.neuron_device())
+        neuron_vae.prepare(runtime.neuron_device(), vae=vae, canvas_hw=tuple(config.canvas_hw))
         vae.neuron_tokens = compile_graph(
             functools.partial(neuron_vae.tokens, vae, canvas_hw=tuple(config.canvas_hw),
                               latent_hw=tuple(config.latent_hw), split=split), neuron_vae.COMPILER_ARGS)

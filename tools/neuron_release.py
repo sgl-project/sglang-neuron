@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The pinned Neuron SDK's release checks (sglang_neuron/release), run from this checkout.
 
-``check [--quick]``: this environment's neuronx-cc, nki, runtime, collectives, tools and torch-neuronx against the pin.
-Run it with the launch's PATH, PYTHONPATH and LD_LIBRARY_PATH.
+``check [--quick] [--pin <file>]``: this environment's neuronx-cc, nki, runtime, collectives, tools, torch-neuronx and
+installed Neuron packages against the packaged release pin, or against the validation stack's manifest ``--pin`` names
+(sglang_neuron/release/check.py). Run it with the launch's PATH, PYTHONPATH and LD_LIBRARY_PATH.
 
 ``digest [--show]``: the digest of the neuronx-cc toolchain this environment compiles with, which names a compile
 cache directory; ``--show`` prints its fields too.
@@ -291,19 +292,49 @@ def guard(argv) -> int:
     return 2
 
 
+def _import_from_checkout() -> None:
+    """Put this checkout first on sys.path, as a launch from it has it."""
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def check(argv) -> int:
+    quick, pin_file, rest = False, None, list(argv)
+    while rest:
+        arg = rest.pop(0)
+        if arg == "--quick" and not quick:
+            quick = True
+        elif arg == "--pin" and pin_file is None and rest:
+            pin_file = rest.pop(0)
+        else:
+            print(__doc__)
+            return 2
+    if pin_file is not None and not os.path.isfile(pin_file):
+        print(f"--pin {pin_file}: no such file", file=sys.stderr)
+        return 2
+    _import_from_checkout()
+    from sglang_neuron.release import check as release_check
+    from sglang_neuron.release import neuron_sdk
+
+    if pin_file is None:
+        return release_check.run(quick=quick)
+    try:
+        sdk = neuron_sdk.load(pin_file)
+    except ValueError as error:  # names the file and what is wrong with it
+        print(f"--pin {error}", file=sys.stderr)
+        return 2
+    return release_check.run(quick=quick, sdk=sdk)
+
+
 def main(argv) -> int:
     command, rest = (argv[0], argv[1:]) if argv else (None, [])
     if command == "guard":
         return guard(rest)
-    if command not in ("check", "digest") or rest not in ([], ["--quick"] if command == "check" else ["--show"]):
+    if command == "check":
+        return check(rest)
+    if command != "digest" or rest not in ([], ["--show"]):
         print(__doc__)
         return 2
-    # the package from this checkout, as a launch from it imports it
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    if command == "check":
-        from sglang_neuron.release import check
-
-        return check.run(quick=rest == ["--quick"])
+    _import_from_checkout()
     import dataclasses
     import json
 

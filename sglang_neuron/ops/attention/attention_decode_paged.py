@@ -23,10 +23,11 @@ from sglang_neuron.utils.neuron_utils import can_run_kernel
 
 @dataclass
 class PagedDecodeInputs:
-    """A decode step's kernel inputs, shared by every layer: ``table`` [B, kv_heads, blocks] folded block ids (-1 for a
-    block that starts at or after the row's new token), ``update_idx`` the new token's folded slot row per KV head
-    ([B, kv_heads, 1], or [B, 1] with one KV head, as the kernel takes them), ``pos_ids`` [B, 1] fp32 its position,
-    ``active_mask`` [1, B, q_heads, 1] and ``max_context`` [1] int32."""
+    """A decode step's kernel inputs, shared by every layer: ``table`` [B, kv_heads, blocks] folded block ids (the
+    row's first block again for a block that starts at or after the row's new token, -1 for a row without one),
+    ``update_idx`` the new token's folded slot row per KV head ([B, kv_heads, 1], or [B, 1] with one KV head, as the
+    kernel takes them), ``pos_ids`` [B, 1] fp32 its position, ``active_mask`` [1, B, q_heads, 1] and ``max_context``
+    [1] int32."""
 
     table: Tensor
     update_idx: Tensor
@@ -39,16 +40,21 @@ def paged_decode_inputs(block_table: Tensor, slots: Tensor, positions: Tensor, *
                         page: int) -> PagedDecodeInputs:
     """The kernel inputs of a decode step from the runtime's metadata: ``block_table`` [B, blocks] int32 (-1 past a
     row's pages), ``slots`` [B] the new token's slot, ``positions`` [B] its position. A padding row (slot 0, position 0)
-    writes SGLang's reserved page 0 and attends nothing before itself."""
+    writes SGLang's reserved page 0 and attends nothing before itself. Only a padding row's table names the reserved
+    block: a real row's columns past its prior repeat its own first block."""
     rows, blocks = block_table.shape
     heads = torch.arange(kv_heads, device=block_table.device, dtype=torch.int64)
     pages = block_table.to(torch.int64)
     folded = pages[:, None, :] * kv_heads + heads[None, :, None]
     starts = torch.arange(blocks, device=block_table.device, dtype=torch.int64) * page
     positions = positions.to(torch.int64)
-    # a block holds prior keys while it starts before the row's new token; the kernel masks the rest by position
+    # a block holds prior keys while it starts before the row's new token; the kernel masks the rest by position.
+    # Columns past the prior repeat the row's first block: the SDK 2.34 kernel gathers a -1 column from pool pages
+    # spread over the cache (page 0, which dummy and padding rows write, among them), and a masked NaN there reaches
+    # every row of the batch (0 x NaN).
     prior = starts[None, None, :] < positions[:, None, None]
-    table = torch.where(prior, folded, torch.full_like(folded, -1)).to(torch.int32)
+    first = torch.where(pages[:, None, :1] >= 0, folded[:, :, :1], torch.full_like(folded[:, :, :1], -1))
+    table = torch.where(prior, folded, first.expand_as(folded)).to(torch.int32)
     slots = torch.clamp(slots.to(torch.int64), min=0)
     update = ((slots // page)[:, None] * kv_heads + heads[None, :]) * page + (slots % page)[:, None]
     return PagedDecodeInputs(

@@ -28,6 +28,15 @@ rank r holds the page's tokens [r x P / C, (r + 1) x P / C). The pool publishes 
 A model that declares paired layers (``model_executor.kv_layout``, the GPT-OSS giga-kernel decode) gets layers 2j and
 2j + 1 as the two halves of one K tensor and one V tensor of twice the blocks (``layer_pairs``); each layer's buffer is
 the view of its half, so every per-layer path above, the PD registration among them, is unchanged.
+
+The pool zeroes pages on free (mem_cache.allocator's zero-page contract, ``zero_policy``): the decode kernel reads a
+row's last block whole and puts masked positions through P@V as 0 x V, so one non-finite value past a reused page's
+new position reaches every row of the batch. ``zero_reserved_page`` resets page 0, which dummy rows write, once the
+runtime's shapes are warm. ``zero_pages`` is one compiled in-place graph over every K and V buffer per ladder size
+(mla_pool.ZERO_LADDER), all compiled as the pool is built: a free launches one of them rather than one fill per
+buffer, with a forward in flight or not. With the HiCache host tier a
+free first waits for the loads in flight, since a compiled fill can write back bytes a concurrent load put in other
+pages (mem_cache.allocator).
 """
 
 from __future__ import annotations
@@ -43,6 +52,8 @@ logger = logging.getLogger(__name__)
 
 
 class NeuronMHATokenToKVPool(KVCache):
+    # mem_cache.allocator's zero-page contract (the module docstring); a subclass whose pages hold no KV declares None
+    zero_policy = "on_free"
     # Each page stores its heads contiguously ([blocks, kv_heads, block, head_dim]; packed fp8 K
     # [blocks, kv_heads, block // 2, head_dim, 2]), so a KV transfer between different attention-TP
     # sizes slices a page by head range (sglang_patches.nixl_head_major reads this flag).
@@ -118,6 +129,7 @@ class NeuronMHATokenToKVPool(KVCache):
         # the per-pair K and V tensors of a paired pool (pair j: layer 2j's blocks, then layer 2j + 1's), else None
         self.layer_pairs: Optional[Tuple[List[torch.Tensor], List[torch.Tensor]]] = None
         self._create_buffers()
+        self._warm_zero_fills()
         # SGLang's metrics and /get_load report the pool's size from mem_usage, as its own pools set it (in GB);
         # a kind answering upstream's MHA contract (K bytes, V bytes) reports their sum
         size = self.get_kv_size_bytes()
@@ -155,6 +167,8 @@ class NeuronMHATokenToKVPool(KVCache):
     def _clear_buffers(self):
         del self.k_buffer, self.v_buffer
         self.k_buffer, self.v_buffer, self.layer_pairs = [], [], None
+        # the fills go with the buffers: a caller that builds them again (_create_buffers) warms them again too
+        self._zero_fills, self._zero_row_views = {}, None
 
     # access
     def _idx(self, layer_id: int) -> int:
@@ -182,6 +196,88 @@ class NeuronMHATokenToKVPool(KVCache):
     def get_kv_size_bytes(self) -> int:
         per = self.num_blocks * self.head_num * self.block_size * self.head_dim * self.store_dtype.itemsize
         return per * 2 * self.layer_num
+
+    def zero_reserved_page(self) -> None:
+        """Zero SGLang's reserved page 0 of every layer's K and V, the state the pool is built in. The warm-up's dummies
+        write slot 0 and the decode kernel's -1 columns gather pool pages, page 0 among them, so
+        NeuronModelRuntime._warmup_all calls this once the shapes are warm. From then on only slot 0 is
+        written there: by padded tokens and rows, an idle rank's dummies, and under DCP the tokens another rank owns."""
+        self._fill_pages([0])
+
+    def zero_pages(self, page_ids) -> None:
+        """Zero pages ``page_ids`` (blocks of this rank) of every layer's K and V: the allocator's zero-page contract on
+        free (the module docstring). Pages outside the pool are refused."""
+        ids = sorted({int(p) for p in (page_ids.tolist() if hasattr(page_ids, "tolist") else page_ids)})
+        if not ids:
+            return
+        if ids[0] < 0 or ids[-1] >= self.num_blocks:
+            raise ValueError(f"pages {ids} are outside this KV pool's {self.num_blocks} pages")
+        self._fill_pages(ids)
+
+    def _zero_rows(self) -> Tuple[List[torch.Tensor], int]:
+        """The buffers the zero fill writes as byte rows (bf16 where the row width allows; zero bytes are zero in any
+        dtype), and the rows a page spans in each: 2 in a paired pool's pair tensors (rows p and num_blocks + p),
+        else 1. Built once, since frees run on the scheduler thread; _clear_buffers drops them."""
+        views = self.__dict__.get("_zero_row_views")
+        if views is None:
+            if self.layer_pairs is not None:
+                views = [_byte_rows(pair) for pair in [*self.layer_pairs[0], *self.layer_pairs[1]]], 2
+            else:
+                views = [_byte_rows(buffer) for buffer in [*self.k_buffer, *self.v_buffer]], 1
+            self._zero_row_views = views
+        return views
+
+    def _fill_pages(self, ids: List[int]) -> int:
+        """Zero pages ``ids`` of every buffer and return the number of fills. The fills take ladder sizes
+        (mla_pool.fill_chunks), so a short free does not rewrite a whole 64-id chunk; a remainder repeats its last id,
+        which the idempotent fill allows. On a NeuronCore each fill is one compiled in-place graph over all buffers, its
+        ids uploaded on the side stream into fixed tensors per size (device_io.UploadRing): a fresh tensor per fill
+        makes the runtime build a new DMA ring, and a copy on the graphs' stream would hold the next forward. On the
+        host, an eager ``index_fill_``."""
+        from sglang_neuron.mem_cache import mla_pool
+
+        rows, lead = self._zero_rows()
+        if not rows:
+            return 0
+        fills, start = 0, 0
+        for size in mla_pool.fill_chunks(len(ids)):
+            part = ids[start:start + size]
+            start += len(part)
+            part += [part[-1]] * (size - len(part))
+            index = torch.tensor([page + k * self.num_blocks for k in range(lead) for page in part], dtype=torch.long)
+            if not _on_neuron(rows[0]):
+                _fill_rows(rows, index)
+            else:
+                fill, ring = self._zero_fill(len(index))
+                fill(rows, ring.put(index))
+                ring.used()
+            fills += 1
+        return fills
+
+    def _zero_fill(self, length: int):
+        """The compiled fill of ``length`` rows of every buffer and the upload ring of its row ids, built at the first
+        use of that length (the pool warms every ladder size as it is built, _warm_zero_fills)."""
+        from sglang_neuron.backend import device_io
+        from sglang_neuron.mem_cache import mla_pool
+
+        fills = self.__dict__.setdefault("_zero_fills", {})
+        if length not in fills:
+            device = self._zero_rows()[0][0].device
+            fills[length] = (mla_pool.compile_fill(_fill_rows), device_io.UploadRing((length,), torch.long, device))
+        return fills[length]
+
+    def _warm_zero_fills(self) -> None:
+        """Compile every ladder size of the zero fill on this rank now, as the pool is built, by zeroing page 0, which
+        a fresh pool holds as zeros: no fill compiles while serving, where a rank compiling while its peers wait in the
+        next step's collectives would trip the runtime's timeout (mla_pool's module docstring). Nothing to warm for a
+        pool outside the contract or off a NeuronCore."""
+        from sglang_neuron.mem_cache import mla_pool
+
+        rows, _ = self._zero_rows()
+        if self.zero_policy is None or not rows or not _on_neuron(rows[0]):
+            return
+        for size in mla_pool.ZERO_LADDER:
+            self._fill_pages([0] * size)
 
     def get_kv_buffer_shape(self):
         """Per-layer K and V buffer shapes."""
@@ -347,8 +443,11 @@ class NeuronMLATokenToKVPool(MLATokenToKVPool):
         from sglang_neuron.model_executor.runtime_init import neuron_device
 
         device = neuron_device()
-        self.kv_buffer = [torch.zeros((self.size + self.page_size, 1, self.kv_cache_dim), dtype=self.store_dtype,
-                                      device=device) for _ in range(self.layer_num)]
+        shape = (self.size + self.page_size, 1, self.kv_cache_dim)
+        if self.store_dtype == torch.uint8:
+            self.kv_buffer = [zeroed_bytes(shape, device) for _ in range(self.layer_num)]
+        else:
+            self.kv_buffer = [torch.zeros(shape, dtype=self.store_dtype, device=device) for _ in range(self.layer_num)]
 
     @property
     def num_blocks(self) -> int:
@@ -435,6 +534,19 @@ _MLA_POOL_OPTIONS_OFF = {"use_dsa": False, "override_kv_cache_dim": None, "dcp_r
 ZERO_CHUNK = 64
 
 
+def _byte_rows(buffer: torch.Tensor) -> torch.Tensor:
+    """``buffer`` as one row of bytes a leading index, viewed as bf16 where a row's bytes allow."""
+    flat = buffer.view(buffer.shape[0], -1).view(torch.uint8)
+    return flat.view(torch.bfloat16) if flat.shape[1] % 2 == 0 else flat
+
+
+def _fill_rows(buffers, rows: torch.Tensor):
+    """Zero rows ``rows`` of every buffer in ``buffers`` in place (one graph over all of them when compiled)."""
+    for buffer in buffers:
+        buffer.index_fill_(0, rows, 0)
+    return buffers
+
+
 def _on_neuron(pages: torch.Tensor) -> bool:
     return pages.device.type == "neuron"
 
@@ -466,6 +578,15 @@ def fill_pages(pages: torch.Tensor, ids, chunk: int = ZERO_CHUNK) -> int:
             pages.index_fill_(0, rows.to(pages.device), 0)
         fills += 1
     return fills
+
+
+def zeroed_bytes(shape, device) -> torch.Tensor:
+    """A uint8 tensor of ``shape`` on ``device`` whose bytes are zero: torch.zeros of the same bytes as bfloat16, viewed
+    as uint8, where the last dimension's bytes pair up. On a NeuronCore torch.zeros of a 1-byte dtype goes through a
+    temporary of 4 bytes an element, which the caching allocator keeps after the call; a 2-byte dtype's does not."""
+    if shape[-1] % 2:
+        return torch.zeros(shape, dtype=torch.uint8, device=device)
+    return torch.zeros((*shape[:-1], shape[-1] // 2), dtype=torch.bfloat16, device=device).view(torch.uint8)
 
 
 def full_attention_pool(pool):

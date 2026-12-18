@@ -5,7 +5,7 @@ One :class:`NeuronLingBotWorldModel` per DiT rank (TP8 x CP8 at LNC 1, 64 ranks)
 (:class:`.lingbot_transformer.LingBotTransformer3DModel`) runs through
 :class:`.dit_runtime.LingBotDiTRuntime`'s static graphs over the paged K/V pool
 (:mod:`.kv_pool`); DiT rank 0 starts and drives the role workers (:mod:`.role_workers`: UMT5,
-the streaming condition encoder and the streaming VAE decode on cores 64-79).
+the streaming condition encoder and the streaming VAE decode on the visible cores after the DiT's, 8 by default).
 
 Each SGLang request is one chunk of a real-time session (``block_idx``). The chunk's four
 denoise passes and its commit pass are launched back to back (each pass graph starts with the
@@ -41,6 +41,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from sglang_neuron.backend import device_io
 from sglang_neuron.diffusion.models.lingbot_world import camera as C
 from sglang_neuron.diffusion.models.lingbot_world.aux_backend import LingBotAuxBackend
 from sglang_neuron.diffusion.models.lingbot_world.chunk_prep import assert_static_resolution
@@ -49,10 +50,7 @@ from sglang_neuron.diffusion.models.lingbot_world.dist import (
     fatal_on_output_rank,
     is_output_rank,
 )
-from sglang_neuron.diffusion.models.lingbot_world.dit_runtime import (
-    DEFAULT_MAX_INFLIGHT,
-    LingBotDiTRuntime,
-)
+from sglang_neuron.diffusion.models.lingbot_world.dit_runtime import LingBotDiTRuntime
 from sglang_neuron.diffusion.models.lingbot_world.kv_pool import (
     PagedPool,
     PagedSession,
@@ -201,15 +199,17 @@ class NeuronLingBotWorldModel:
         height: int = 480,
         width: int = 832,
         num_layers: int | None = None,
-        max_inflight: int = DEFAULT_MAX_INFLIGHT,
         timing_file: str | None = None,
         dtype: torch.dtype = torch.bfloat16,
+        vae_grid: tuple[int, int] | None = None,
+        monolithic: bool = False,
     ) -> None:
         from transformers import AutoTokenizer
 
         from sglang_neuron.diffusion.models.lingbot_world.lingbot_transformer import (
             LingBotTransformer3DModel,
         )
+        from sglang_neuron.diffusion.models.lingbot_world.role_workers import DEFAULT_VAE_GRID
         self.model_path = model_path
         self.height, self.width = int(height), int(width)
         vae_config = _load_json(model_path, "vae/config.json")
@@ -231,9 +231,13 @@ class NeuronLingBotWorldModel:
         scheduler_config = _load_json(model_path, "scheduler/scheduler_config.json")
         shift = float(scheduler_config.get("flow_shift", scheduler_config.get("shift", LINGBOT_FLOW_SHIFT)))
         self.schedule = build_shifted_flow_schedule(shift)
-        self.max_inflight = int(max_inflight)
         self.timing_file = timing_file
+        # The VAE grid: the role workers take as many visible cores after the DiT's; monolithic,
+        # it spans the DiT's ranks (``device_roles.py``).
+        self.vae_grid = DEFAULT_VAE_GRID if vae_grid is None else tuple(vae_grid)
         self.role_world = None  # set by start_role_workers
+        self.monolithic = bool(monolithic)
+        self.device_roles = None  # monolithic: StreamingWanComponents, built by compile()
         _, p_h, p_w = self.transformer.config.patch_size
         self.paging = PagingGeometry(
             tokens_per_frame=(self.latent_hw[0] // p_h) * (self.latent_hw[1] // p_w),
@@ -266,8 +270,9 @@ class NeuronLingBotWorldModel:
         return self
 
     def start_role_workers(self) -> None:
-        """DiT rank 0: start the role-worker world (it loads and compiles beside the DiT)."""
-        if not self.is_output_rank:
+        """DiT rank 0: start the role-worker world (it loads and compiles beside the DiT).
+        Monolithic serving has none: :meth:`compile` builds UMT5 and the VAE on every DiT rank."""
+        if self.monolithic or not self.is_output_rank:
             return
         from sglang_neuron.diffusion.models.lingbot_world.role_workers import (
             LingBotRoleWorkers,
@@ -276,7 +281,7 @@ class NeuronLingBotWorldModel:
         )
 
         geometry = {"ar_diffusion_height": self.height, "ar_diffusion_width": self.width}
-        self.role_world = role_world(geometry=geometry)
+        self.role_world = role_world(geometry=geometry, grid=self.vae_grid)
         self._role_processes = RoleWorkerProcesses(self.role_world, self.model_path)
         self.aux = LingBotRoleWorkers(
             self.role_world,
@@ -301,7 +306,6 @@ class NeuronLingBotWorldModel:
             latent_width=self.latent_hw[1],
             frames_per_chunk=self.frames_per_chunk,
             compile_graphs=True,
-            max_inflight=self.max_inflight,
         )
         self.pool = PagedPool(
             num_blocks=self.paging.blocks_per_session,
@@ -331,7 +335,39 @@ class NeuronLingBotWorldModel:
                 len(self.runtime.graph_keys()),
                 time.perf_counter() - t0,
             )
+        if self.monolithic:
+            self._build_device_roles()
         self._await_role_workers()
+
+    def _build_device_roles(self) -> None:
+        """Monolithic serving, every DiT rank: UMT5 and the VAE paths on the DiT's world
+        (``device_roles.py``), compiled and warmed up under the serving's inference mode."""
+        import torch.distributed as dist
+
+        from sglang_neuron.diffusion.models.lingbot_world.device_roles import StreamingWanComponents
+
+        t0 = time.perf_counter()
+        world = dist.get_world_size() if dist.is_initialized() else 1
+        self.device_roles = StreamingWanComponents(
+            model_path=self.model_path,
+            height=self.height,
+            width=self.width,
+            frames_per_chunk=self.frames_per_chunk,
+            device=self.device,
+            latents_mean=self.latents_mean,
+            latents_std=self.latents_std,
+            vae_grid=self.vae_grid,
+        )
+        log_hbm("monolithic UMT5 and VAE")
+        if self.is_output_rank:
+            logger.info(
+                "LingBot monolithic UMT5 and VAE ready on the DiT's %d ranks (VAE %d x %d on "
+                "ranks 0-%d) in %.1f s",
+                world,
+                *self.vae_grid,
+                world - 1,
+                time.perf_counter() - t0,
+            )
 
     def _new_paging(self) -> PagedSession:
         return PagedSession(
@@ -393,6 +429,8 @@ class NeuronLingBotWorldModel:
 
     def release_session(self, session_id: str) -> None:
         state = self.sessions.pop(session_id, None)
+        if state is not None and self.device_roles is not None:
+            self.device_roles.release(session_id)
         if state is not None and self.is_output_rank and self.aux is not None:
             with fatal_on_output_rank("the role workers' session release"):
                 self.aux.release(session_id)
@@ -414,7 +452,10 @@ class NeuronLingBotWorldModel:
         # Read on every rank (a bad image fails the request on all of them); only the role-worker
         # submit is rank 0's.
         image = source_image(image_path, height=self.height, width=self.width)
-        if self.is_output_rank:
+        if self.monolithic:
+            # Every rank: the chunks' encodes are queued with the DiT's graphs, chunk by chunk.
+            self.device_roles.open_encode(session_id, image, state.total_chunks)
+        elif self.is_output_rank:
             # The condition encoder starts at session open and works through the sequence (up to
             # the session's chunks) while the DiT runs.
             with fatal_on_output_rank("the session's condition encode"):
@@ -492,6 +533,10 @@ class NeuronLingBotWorldModel:
         """UMT5 on the role workers (rank 0), broadcast to every DiT rank; cached per prompt."""
 
         def encode():
+            if self.monolithic:
+                # Every rank: UMT5 on the device; its output feeds the text K/V graph directly.
+                tokens = tokenize(self.tokenizer, text, MAX_SEQUENCE_LENGTH)
+                return self.device_roles.umt5(tokens.input_ids, tokens.attention_mask)
             embeds = None
             if self.is_output_rank:
                 with fatal_on_output_rank("the prompt encode"):
@@ -535,7 +580,10 @@ class NeuronLingBotWorldModel:
 
     def _condition(self, state: SessionState, chunk: int) -> torch.Tensor:
         """``[1, 20, F, h, w]``: the temporal mask (first frame of chunk 0) and the normalized
-        image-condition latent, on every DiT rank."""
+        image-condition latent, on every DiT rank (monolithic: the condition graph's, on the
+        device)."""
+        if self.monolithic:
+            return self.device_roles.condition(state.session_id, chunk)
         shape = (1, int(self.transformer.config.out_channels), self.frames_per_chunk, *self.latent_hw)
         latent = None
         if self.is_output_rank:
@@ -556,7 +604,7 @@ class NeuronLingBotWorldModel:
         condition = self._condition(state, chunk)
         pre = state.prefetch
         if pre is not None and pre.covers(chunk):
-            if self.is_output_rank:
+            if self.is_output_rank and not self.monolithic:
                 state.checksums[chunk] = {
                     "condition_sum": float(condition.double().sum()),
                     "noise_sum": pre.noise_sums[chunk],
@@ -568,7 +616,7 @@ class NeuronLingBotWorldModel:
                 rope_t=pre.rope(chunk),
                 x_t=x_t,
                 noises=noises,
-                condition=pre.condition(condition),
+                condition=condition if self.monolithic else pre.condition(condition),
             )
         latent_shape = (1, int(self.transformer.config.out_channels), *condition.shape[2:])
         # vLLM-Omni's draw order: the chunk's initial latent, then one re-noise per step.
@@ -578,7 +626,7 @@ class NeuronLingBotWorldModel:
                 for _ in range(len(self.schedule))
             ]
         )
-        if self.is_output_rank:
+        if self.is_output_rank and not self.monolithic:
             # Host checksums of the chunk's inputs (the timing row's determinism trace).
             state.checksums[chunk] = {
                 "condition_sum": float(condition.double().sum()),
@@ -682,23 +730,19 @@ class NeuronLingBotWorldModel:
                 started.prep, commit, state.text_kv, state.constants, x_t, flow
             )
         timing["launched_ms"] = _ms(t0)
-        sync_t0 = time.perf_counter()
-        # The chunk's one host sync. A device-to-host read waits for all queued work, so it runs
-        # before the next chunk is queued, and rank 0 reads the clean latent right after it.
-        self.runtime.synchronize(done)
-        timing["dit_wait_ms"] = _ms(sync_t0)
-        x0_host = None
-        if self.is_output_rank:
-            with fatal_on_output_rank("the latent readback"):
-                t_x0 = time.perf_counter()
-                x0_host = x0.cpu()
-                timing["x0_readback_ms"] = _ms(t_x0)
-        state.paging.commit()
-        state.next_chunk += 1
-        if state.trajectory is not None and not last:
-            # The camera is known ahead: the next chunk's prep and its denoise steps and commit
-            # (in-flight budget permitting) are queued back to back, before rank 0 hands this
-            # chunk to the decoder, so the device runs the next chunk meanwhile.
+        if self.monolithic:
+            frames = self._monolithic_finish(state, chunk, x0, last=last, timing=timing)
+        elif state.trajectory is not None and not last:
+            # The camera is known ahead: the next chunk's prep, denoise steps and commit are
+            # queued behind this chunk's commit while it runs (the oldest launches are waited
+            # for until they fit), then rank 0 reads this chunk back on the side stream, which
+            # waits for this chunk's commit alone. The reservation leaves the commit in flight,
+            # so the readback finds its launch event.
+            sync_t0 = time.perf_counter()
+            self.runtime.reserve(min(len(self.schedule) + 2, device_io.max_inflight_launches() - 1))
+            timing["reserve_wait_ms"] = _ms(sync_t0)
+            state.paging.commit()
+            state.next_chunk += 1
             t_np = time.perf_counter()
             camera = self._chunk_camera(state, chunk + 1, {})
             next_prep = self._launch_prep(state, chunk + 1, camera)
@@ -706,12 +750,80 @@ class NeuronLingBotWorldModel:
             t_sn = time.perf_counter()
             timing["next_early_steps"] = self._start_next(state, chunk + 1, next_prep)
             timing["start_next_ms"] = _ms(t_sn)
-        frames = self._decode(state, chunk, x0_host, last=last, timing=timing)
+            x0_host = self._read_back(x0, timing)
+            sync_t0 = time.perf_counter()
+            self.runtime.synchronize(done)
+            timing["dit_wait_ms"] = _ms(sync_t0)
+        else:
+            sync_t0 = time.perf_counter()
+            self.runtime.synchronize(done)  # the chunk's one host sync
+            timing["dit_wait_ms"] = _ms(sync_t0)
+            x0_host = self._read_back(x0, timing)
+            state.paging.commit()
+            state.next_chunk += 1
+        if not self.monolithic:
+            frames = self._decode(state, chunk, x0_host, last=last, timing=timing)
         timing["chunk_ms"] = _ms(t0)
         timing["steady"] = bool(commit.history_full)
         timing.update(self.runtime.take_launch_stats())
         self._record_timing(session_id, timing)
         return frames, timing
+
+    def _monolithic_finish(self, state: SessionState, chunk: int, x0, *, last: bool, timing):
+        """Monolithic serving, after the chunk's commit is queued: queue its decode from the
+        device ``x0``, then the next chunk's condition encode (it does not depend on the camera)
+        and, with a camera known ahead, its prep, denoise steps and commit; then rank 0 reads the
+        frames back on the side stream, waiting only for the decode graphs. Nothing waits on the
+        host for the queued work; the device runs the next chunk while the host returns the
+        frames and takes the next request. Returns rank 0's frames, else ``[]``."""
+        roles = self.device_roles
+        state.paging.commit()  # host bookkeeping: the next passes read the commit's blocks
+        state.next_chunk += 1
+        outs = roles.launch_decode(state.session_id, x0)
+        t_ahead = time.perf_counter()
+        early = 0
+        if not last:
+            roles.condition(state.session_id, chunk + 1)
+            if state.trajectory is not None:
+                camera = self._chunk_camera(state, chunk + 1, {})
+                prep = self._launch_prep(state, chunk + 1, camera)
+                early = self._queue_chunk(state, chunk + 1, prep)
+        timing["queued_ahead_ms"] = _ms(t_ahead)
+        timing["next_early_steps"] = early
+        frames = []
+        if self.is_output_rank:
+            with fatal_on_output_rank("the decoded frames' readback"):
+                t_read = time.perf_counter()
+                frames = [roles.frames(outs)]
+                timing["readback_ms"] = _ms(t_read)
+        timing.update(roles.timings(state.session_id, chunk))
+        return frames
+
+    def _queue_chunk(self, state: SessionState, chunk: int, prep) -> int:
+        """Queue the whole of ``chunk`` (its prep already launched) after the previous chunk's
+        commit: its denoise steps and its commit, so its request has nothing left to launch; a
+        launch past the in-flight bound waits for the oldest. Both read plans are uploaded before
+        the first launch (see :meth:`_launch_steps`). Returns the steps launched."""
+        commit = self._plan(state, chunk, True)
+        steps = len(self.schedule)
+        x_t, flow = self._launch_steps(state, prep, chunk=chunk, first=0, x_t=None, flow=None, stop=steps)
+        started = _Started(prep=prep, x_t=x_t, flow=flow, steps=steps)
+        started.done, started.x0 = self.runtime.launch_commit(
+            prep, commit, state.text_kv, state.constants, x_t, flow
+        )
+        started.commit = commit
+        state.started[chunk] = started
+        return steps
+
+    def _read_back(self, x0, timing):
+        """Rank 0: the chunk's clean latent on the host (``None`` on the other ranks)."""
+        if not self.is_output_rank:
+            return None
+        with fatal_on_output_rank("the latent readback"):
+            t_x0 = time.perf_counter()
+            x0_host = self.runtime.readback(x0)
+            timing["x0_readback_ms"] = _ms(t_x0)
+        return x0_host
 
     def _decode(self, state: SessionState, chunk: int, x0_host, *, last: bool, timing):
         """Rank 0: submit the chunk's latents (``x0_host``, read back) to the decoder and collect
@@ -744,6 +856,8 @@ class NeuronLingBotWorldModel:
     def shutdown(self) -> None:
         if self.aux is not None:
             self.aux.shutdown()
+        if self.device_roles is not None:
+            self.device_roles.shutdown()
 
 
 def _prompt_text(req) -> str:

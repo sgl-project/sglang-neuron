@@ -4,8 +4,9 @@
 At each step's collectives every rank of a server waits for the slowest one, in decode and prefill alike. A scheduler
 that loses its CPU for a moment therefore delays the whole server. Two causes are handled here:
 
-* On a trn3 host the hypervisor periodically takes vCPU 2 and its hyperthread siblings. The launching process drops
-  them from its CPU affinity, and every process it starts inherits that.
+* On an x86 Trn3 host (trn3.48xlarge) the hypervisor periodically takes vCPU 2 and its hyperthread siblings. The
+  launching process drops them from its CPU affinity, and every process it starts inherits that. A Trn3 Gen2 host
+  (trn3en.24xlarge) keeps every CPU: the steal was measured on x86 Trn3 hosts only.
 * The kernel's NUMA balancing migrates an unbound scheduler's pages, and the hint faults it raises land inside the
   step's submit. An unbound prefill scheduler took many of them while serving, and one rank's late
   launch held up a forward's collectives for the others. So every launch binds each scheduler to the NUMA node of its
@@ -35,12 +36,15 @@ def parse_cpu_list(spec: str) -> set:
 
 
 def reserved_cpus(sys_root: Path = Path("/")) -> set:
-    """The CPUs the hypervisor takes from this host: vCPU 2 and its hyperthread siblings on a trn3 host, else none."""
+    """The CPUs the hypervisor takes from this host: vCPU 2 and its hyperthread siblings on an x86 Trn3 host, else
+    none."""
+    from sglang_neuron.utils.hardware_config import instance_family
+
     try:
         product = (sys_root / "sys/devices/virtual/dmi/id/product_name").read_text().strip()
     except OSError:
         return set()
-    if not product.startswith("trn3"):
+    if instance_family(product) != "trn3":
         return set()
     siblings = sys_root / f"sys/devices/system/cpu/cpu{_STEAL_CPU}/topology/thread_siblings_list"
     try:

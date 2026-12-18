@@ -13,22 +13,25 @@ public.ecr.aws/neuron/pytorch-inference-sglang-neuron:<tag>
 - SGLang, with its runtime dependencies and SGLang Diffusion's packages;
 - the SGLang-Neuron plugin, installed in the image's Python;
 - the Neuron SDK release the plugin is pinned to: the compiler, the runtime, torch and torch-neuronx;
-- NIXL, built with the patches prefill/decode serving needs; its notice is in `/usr/share/doc/sglang-neuron/nixl/`;
-- in `/opt/sglang-neuron/`, this repository at the image's commit, less its CI and build tooling:
-  `README.md`, `LICENSE`, `pyproject.toml`, `docs/`, `examples/`, `sglang_neuron/` (the installed plugin's sources,
-  plus the kernel records the package leaves out), the NIXL patches in `patches/nixl/` and
-  `tools/glm52/build_latent_store.py` (the GLM-5.2 weight store tool). Python started in `/opt/sglang-neuron` imports
-  this copy, which is the same code as the installed plugin. The docs' links to `docker/` resolve in the repository
-  only.
+- NIXL, built with the patches prefill/decode serving needs (this repository's `patches/nixl/` has the patches and
+  `docker/nixl-notice.md` their notice).
 
-`docker inspect -f '{{json .Config.Labels}}' $IMAGE` shows what an image was built from: the plugin revision, the
-Neuron SDK release and the SGLang commit. Section 3 prints the versions of the installed packages.
+The example scripts and tools are in this repository, not in the image. Clone it at the tag of the image's release
+and mount the checkout at `/opt/sglang-neuron`, where the commands below expect it:
+
+```bash
+git clone --branch v0.2.0 https://github.com/sgl-project/sglang-neuron.git
+```
+
+Start Python in a directory other than `/opt/sglang-neuron`: there it imports the checkout's `sglang_neuron/` instead
+of the installed plugin. Section 3 prints the versions of the installed packages.
 
 ## 1. Check the host
 
-The host is a Trainium instance with Docker Engine and the Neuron driver of Neuron SDK 2.33.0 (`aws-neuronx-dkms`
-2.31.7.0 or later). The language models in the [model recipes](../model-recipes/index.md) are validated on Trn3 (and
-GPT-OSS runs on Trn3 only), the diffusion pipelines on trn2.48xlarge. The driver's devices are on the host:
+The host is a Trainium instance with Docker Engine and the Neuron driver of Neuron SDK 2.34.1 (`aws-neuronx-dkms`
+2.32.6.0 or later). The language models in the [model recipes](../model-recipes/index.md) are validated on Trn3, and
+Qwen3-0.6B, Qwen3-8B, GLM-4-9B, Qwen3-30B-A3B and GPT-OSS-120B also on Trn3 Gen2 (aarch64); the diffusion pipelines on
+trn2.48xlarge. The driver's devices are on the host:
 
 ```bash
 ls /dev/neuron*
@@ -53,6 +56,7 @@ not.
 ```bash
 MODELS=/path/to/models                 # the checkpoints, mounted at /models
 CACHE=/path/to/cache                   # the compile cache: persistent and local, one directory per image version
+SRC=/path/to/sglang-neuron             # the checkout of this repository, mounted at /opt/sglang-neuron
 DEVICES=$(for d in /dev/neuron*; do printf -- '--device %s ' "$d"; done)
 ```
 
@@ -87,8 +91,8 @@ docker run -d --name <name> --init --ipc=host --cap-add SYS_NICE $DEVICES \
 - `-p 127.0.0.1:30000:30000` publishes the server's port on the host's loopback only. The server listens with
   `--host 0.0.0.0` inside the container, and the publish is what limits who reaches it. For a client on another
   machine, forward the port over SSH (`ssh -L 30000:127.0.0.1:30000 <host>`) rather than publishing it wider.
-- Mount nothing at `/workspace`, and start nothing from there: the Neuron SDK container installs torch-neuronx from
-  `/workspace/torch_neuronx`.
+- Mount nothing at `/workspace`, and start nothing from there: an image built on the Neuron SDK torch-neuronx container
+  (`docker/build.sh`) has torch-neuronx installed from `/workspace/torch_neuronx`.
 - On a host without internet access, add `-e HF_HUB_OFFLINE=1` and keep the checkpoints and tokenizer files under
   `$MODELS`.
 
@@ -130,14 +134,14 @@ docker run -d --name <name> --init --ipc=host --network host \
 ## 4. Serve a model
 
 [`examples/`](../../examples/README.md) has a folder for each model with the scripts that serve it and the order to
-start them in; in the image they are at `/opt/sglang-neuron/examples/`. Qwen3-8B on one node, with its checkpoint from
-Hugging Face (the image has the `hf` command):
+start them in; with the checkout mounted they are at `/opt/sglang-neuron/examples/`. Qwen3-8B on one node, with its
+checkpoint from Hugging Face (the image has the `hf` command):
 
 ```bash
 docker run --rm -v $MODELS:/models $IMAGE hf download Qwen/Qwen3-8B --local-dir /models/Qwen3-8B
 
 docker run -d --name qwen3-8b --init --ipc=host --cap-add SYS_NICE $DEVICES \
-  -v $MODELS:/models:ro -v $CACHE:/cache -p 127.0.0.1:30000:30000 -e HOST=0.0.0.0 \
+  -v $SRC:/opt/sglang-neuron:ro -v $MODELS:/models:ro -v $CACHE:/cache -p 127.0.0.1:30000:30000 -e HOST=0.0.0.0 \
   $IMAGE /opt/sglang-neuron/examples/qwen3_8b/run_server.sh
 
 until curl -sf http://127.0.0.1:30000/health; do
@@ -165,7 +169,8 @@ model's README gives the accuracy to expect ([checking accuracy](../../examples/
 needs no Neuron device. For the server above:
 
 ```bash
-docker run --rm --network host -e PORT=30000 $IMAGE /opt/sglang-neuron/examples/qwen3_8b/run_gsm8k.sh
+docker run --rm --network host -e PORT=30000 -v $SRC:/opt/sglang-neuron:ro $IMAGE \
+  /opt/sglang-neuron/examples/qwen3_8b/run_gsm8k.sh
 ```
 
 ## 6. Stop
@@ -181,7 +186,7 @@ A server drains and stops every rank on `docker stop`; Docker's default of 10 s 
 - **Do not `pip install` or upgrade `nixl` or `nixl-cu13`.** A PyPI wheel replaces the image's patched NIXL, and the
   prefill/decode servers then fail to exchange the KV cache.
 - **`pip check` reports requirements the image leaves out on purpose:** SGLang's own GPU stack (the `sglang ...`
-  lines) and `nixl-cu12` (the image has the NIXL build that matches its torch).
+  lines) and `nixl-cu12` (the image has `nixl-cu13`, the NIXL build its meta package imports).
 - **SGLang's `/v1/responses` endpoint is off.** The `openai` package SGLang pins for this platform predates its
   Responses API code, so the server disables the endpoint at startup. `/v1/chat/completions`, `/v1/completions` and
   `/generate` serve as usual.

@@ -1,9 +1,9 @@
 # LingBot-World-V2 on Neuron (SGLang Diffusion)
 
 LingBot-World-V2 (`robbyant/lingbot-world-v2-14b-causal-fast-diffusers`), a causal image-to-world model, is served in real
-time over SGLang's WebSocket `/v1/realtime_video/generate` on one trn2.48xlarge, in bf16 at 480 x 832. A session starts from
-an image, a prompt and a camera, and the server streams the frames chunk by chunk for as many chunks as the session asks
-for. The SGLang stage is `sglang_neuron/diffusion/models/lingbot_world/lingbot_pipeline.py`; the model is `neuron_lingbot.py`
+time over SGLang's WebSocket `/v1/realtime_video/generate` on one trn2.48xlarge or one trn3.48xlarge, in bf16 at
+480 x 832. A session starts from an image, a prompt and a camera, and the server streams the frames chunk by chunk for as
+many chunks as the session asks for. The SGLang stage is `sglang_neuron/diffusion/models/lingbot_world/lingbot_pipeline.py`; the model is `neuron_lingbot.py`
 in the same directory.
 
 ## The model
@@ -44,14 +44,16 @@ flowchart LR
   The DiT's launches are asynchronous: with a recorded camera the next chunk is queued whole before the current chunk's
   frames are returned.
 - **Role workers.** The encoders and the decoder run apart from the DiT, so their work overlaps the DiT's next chunk: one
-  16-rank world at LNC 1 on NeuronCores 64-79, started by DiT rank 0 (`roles.py`, `role_workers.py`):
-  - UMT5 at TP 16 for the prompt embedding;
+  world at LNC 1 beside the DiT, started by DiT rank 0 (`roles.py`, `role_workers.py`), on the visible NeuronCores
+  after the DiT's: 8 (cores 64-71) on the default `--lingbot-vae-grid 2x4`, 16 (cores 64-79) on `--lingbot-vae-grid 2x8`:
+  - UMT5, tensor-parallel over the world, for the prompt embedding;
   - the condition encoder: the Wan VAE encoder over the first frame followed by zero frames, chunk by chunk on the
     encoder's causal cache, until that cache stops changing; later chunks reuse the last condition;
   - the streaming Wan VAE decode, chunk by chunk on its causal cache.
 
-  Both VAE paths run on a 2 x 8 spatial grid (`distributed/autoencoders/wan_spatial_shard.py`). Payloads travel over
-  queues between DiT rank 0 and the role workers; DiT rank 0 broadcasts what the other DiT ranks need.
+  Both VAE paths run on the `--lingbot-vae-grid` spatial grid (`distributed/autoencoders/wan_spatial_shard.py`), one
+  role worker per grid block. Payloads travel over queues between DiT rank 0 and the role workers; DiT rank 0 broadcasts what the other DiT
+  ranks need.
 
 ## Serving
 
@@ -73,8 +75,36 @@ sglang serve --model-path robbyant/lingbot-world-v2-14b-causal-fast-diffusers \
   --num-gpus 64 --tp-size 8 --host 127.0.0.1 --port 30000
 ```
 
-The `LINGBOT_WORLD` env profile sets LNC 1; the role workers take NeuronCores 64-79 beside the 64 DiT ranks. The first load
-compiles every graph into the NEFF cache; later loads read it.
+The `LINGBOT_WORLD` env profile sets LNC 1. The DiT's 64 ranks take the first 64 of the launch's visible NeuronCores
+(`NEURON_RT_VISIBLE_CORES`, else every core of the node), and the role workers the next `N_H x N_W` of them for
+`--lingbot-vae-grid N_HxN_W`. A launch whose visible cores cannot hold both is refused before any core loads; the refusal
+also names `--lingbot-serving monolithic`, which needs only the DiT's 64 cores (below). The first load compiles every
+graph into the NEFF cache; later loads read it.
+
+By default (`--lingbot-vae-grid 2x4`) the model is served on 72 cores: the role workers on 8 cores, with UMT5 at TP 8 and
+the VAE on a 2 x 4 grid. Each chunk's decode takes longer on 8 cores than on 16, but it still overlaps the next chunk's
+DiT work, so the chunk period is the same. `--lingbot-vae-grid 2x8` serves on 80 cores instead (UMT5 at TP 16, the VAE
+on a 2 x 8 grid). Validated grids: 2 x 4 (72 cores) and 2 x 8 (80 cores), both on trn2.48xlarge and on
+trn3.48xlarge; any other grid is refused before any core loads. A grid that builds can still fail on Neuron: an
+`N x 1` grid gives wrong encode and decode results there. Both serve above the 16 FPS real-time target on both
+instances.
+
+`--lingbot-serving monolithic` runs UMT5 and the VAE on the DiT's own 64 cores, in the DiT's processes, so the server
+takes only those 64 cores and no role-worker world is started (`device_roles.py`). It serves above the 16 FPS real-time target on
+trn3.48xlarge and below it on trn2.48xlarge. Every DiT rank
+runs UMT5 tensor-parallel over the 64 ranks and the streaming Wan VAE's condition encoder and decoder on one 8 x 8 grid
+over the 64 ranks: the frame's 480 rows are padded at the bottom to 512, which is exact, since the pad rows are zeroed
+before every halo exchange and cropped around the attention and from the output. 8 x 8 is the only grid monolithic
+serving takes (`--lingbot-vae-grid 8x8`, the default); any other is refused before any core loads. A smaller grid would
+run as replicas over the 64 ranks, which do not fit in device memory beside the DiT's K/V pool. A launch whose visible
+cores cannot hold the DiT's 64 is refused before any core loads.
+
+In monolithic serving the prompt embedding, the condition, the clean latent and the decoded pixels stay on the device,
+and every graph is queued on the DiT's bounded launch queue. After a chunk's commit the host queues the chunk's decode,
+the next chunk's condition encode and, with a recorded camera, the whole next chunk (its prep, denoise steps and commit),
+then reads back only the chunk's frames, on torch-neuronx's side stream, waiting only for the decode. The device runs
+the next chunk while the host returns the frames and takes the next request. The condition encoder's fixed point is
+checked on the host one chunk late; from it on every chunk reuses the last condition.
 
 A session is one WebSocket connection to `/v1/realtime_video/generate`. Its first message (msgpack) starts it:
 
@@ -143,6 +173,9 @@ docker run --rm --init --ipc=host --cap-add SYS_NICE \
 ## What is refused
 
 - a launch off `--num-gpus 64 --tp-size 8` (TP 8 x CP 8);
+- a `--lingbot-vae-grid` other than `2x4` or `2x8`, a launch whose visible cores cannot hold the DiT's and the role
+  workers', or one whose role cores are past the node's last NeuronCore;
+- with `--lingbot-serving monolithic`, a `--lingbot-vae-grid` other than `8x8`;
 - a checkpoint other than LingBot-World-V2 causal;
 - at session init, a `size` other than `832x480`, the `realtime_causal_*` window settings, frame interpolation or
   upscaling;
@@ -153,7 +186,9 @@ One session runs at a time: opening a session releases the previous one.
 
 ## Limitations
 
-- One layout: the DiT at TP 8 x CP 8 at LNC 1 with the role workers on 16 more cores, at 480 x 832. LNC 2 is not supported.
+- The DiT at TP 8 x CP 8 at LNC 1 with the role workers on `--lingbot-vae-grid`'s cores after it (8 by default, 16 on
+  `2x8`), or with UMT5 and the VAE on the DiT's own cores (`--lingbot-serving monolithic`), at 480 x 832. LNC 2 is not
+  supported.
 - One session at a time.
-- The server takes NeuronCores 0-79 although the launch says `--num-gpus 64`: the 64 count the DiT ranks, and the role
-  workers' 16 cores come on top.
+- With role workers the server takes 72 NeuronCores (80 on `2x8`) although the launch says `--num-gpus 64`: the 64 count
+  the DiT ranks, and the role workers' cores come on top. Monolithic, it takes the 64.

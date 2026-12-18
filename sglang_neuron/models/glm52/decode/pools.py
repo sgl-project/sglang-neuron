@@ -109,6 +109,9 @@ def accounting_pool_cls():
         # sglang_patches.pd_kv_layer_ids publishes get_kv_layer_ids; the GLM KV hand-off names pd_kv_layout
         publishes_kv_layer_ids = True
         pd_kv_layout = pd_placement.GLM52_KV_LAYOUT
+        # outside the allocator's zero-page contract: its pages hold nothing (one host block, _create_buffers), and the
+        # GK's caches it registers are the GK's to keep
+        zero_policy = None
         # (caches, geo, mtp_caches) once bind_gk has run
         _gk = None
 

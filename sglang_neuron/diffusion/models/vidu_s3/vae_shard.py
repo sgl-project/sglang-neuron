@@ -27,6 +27,47 @@ from sglang_neuron.diffusion.distributed.autoencoders.wan_spatial_shard import (
 )
 
 
+class GridShardContext(SpatialShardContext):
+    """``SpatialShardContext`` whose halos gather the edges over the whole grid, not its row / column (the base's
+    exchange before SGLang-Neuron 0.2.0): for the grids whose rows or columns are not legal Trn2 replica groups
+    (``LineShardContext`` holds at ``n_w`` = 4 only) and a grid that is one block of a larger world."""
+
+    def _world_masks(self, width: bool, device):
+        index = self._grid_coord(width)
+        count = self.n_w if width else self.n_h
+        base, step = self._rank64(), 1 if width else self.n_w
+        slots = torch.arange(self.world, device=device)
+        return (slots == base - step) & (index > 0), (slots == base + step) & (index < count - 1)
+
+    def _exchange(self, x, radius, *, dim):
+        size = x.shape[dim]
+        edges = torch.stack([x.narrow(dim, 0, radius), x.narrow(dim, size - radius, radius)])
+        line = self._gather_ranks(edges)  # [world, 2, ...]
+        before, after = self._world_masks(dim == -1, line.device)
+        before = self._masked_select(line[:, 1], before, 0)
+        after = self._masked_select(line[:, 0], after, 0)
+        return torch.cat([before, x, after], dim=dim)
+
+    def _exchange_after(self, x, radius, *, dim):
+        edge = x.narrow(dim, 0, radius)
+        line = self._gather_ranks(edge)  # [world, ...]
+        _, after = self._world_masks(dim == -1, line.device)
+        return torch.cat([x, self._masked_select(line, after, 0)], dim=dim)
+
+
+def _for_group(cls, group, n_h: int, n_w: int):
+    """``cls``'s context for ``group``: ``SpatialShardContext.for_group`` without its grid-row / -column process
+    groups (those are not legal Trn2 replica groups on every grid, and creating them takes every rank of the world,
+    where a two-stage pipeline builds a grid on one half only). ``line`` contexts get their own (``_line_groups``)."""
+    import torch.distributed as dist
+
+    from sglang_neuron.diffusion.distributed.autoencoders.wan_spatial_shard import _default_all_gather
+
+    if dist.get_world_size(group) != n_h * n_w:
+        raise ValueError(f"group of {dist.get_world_size(group)} ranks cannot form a {n_h}x{n_w} grid")
+    return cls(n_h=n_h, n_w=n_w, rank=dist.get_rank(group), all_gather=_default_all_gather(group))
+
+
 class OneGatherShardContext(SpatialShardContext):
     """``SpatialShardContext`` whose halo is one all-gather, not two.
 
@@ -814,7 +855,7 @@ def local_encode(codec, ctx: SpatialShardContext, pixels: torch.Tensor):
     return z[..., : ctx.true_hw[0], : ctx.true_hw[1]] if ctx.padded else z
 
 
-_HALO_KINDS = {"line": LineShardContext, "matmul": MatmulShardContext, "static": StaticShardContext, "index": IndexShardContext, "onegather": OneGatherShardContext, "mask": SpatialShardContext}
+_HALO_KINDS = {"line": LineShardContext, "matmul": MatmulShardContext, "static": StaticShardContext, "index": IndexShardContext, "onegather": OneGatherShardContext, "mask": GridShardContext}
 
 
 def context_for(group, height: int, width: int, *, kind: str | None = None) -> SpatialShardContext | None:
@@ -835,7 +876,7 @@ def context_for(group, height: int, width: int, *, kind: str | None = None) -> S
     kind = kind or os.environ.get("VIDU_VAE_HALO", "mask")
     if kind == "line" and (n_w != 4 or n_h < 2 or dist.get_rank(group) != dist.get_rank()):
         kind = "mask"  # the line groups are legal Trn2 replica groups at 4 columns only
-    ctx = _HALO_KINDS[kind].for_group(group, n_h, n_w)
+    ctx = _for_group(_HALO_KINDS[kind], group, n_h, n_w)
     if kind == "line":
         from sglang_neuron.diffusion.distributed.autoencoders.wan_spatial_shard import _default_all_gather
 

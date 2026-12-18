@@ -94,7 +94,7 @@ class SessionPrefetch:
         self._commit = [
             _device_plan(p, c_bt[c], c_bounds[c], c_idx[c]) for c, p in enumerate(commit)
         ]
-        self._device = device
+        self._device = torch.device(device)
         self._condition: tuple[torch.Tensor, torch.Tensor] | None = None  # (host, device)
 
     def covers(self, chunk: int) -> bool:
@@ -121,6 +121,13 @@ class SessionPrefetch:
         """``host`` on the device: the previous upload when it is the same condition."""
         if self._condition is not None and torch.equal(self._condition[0], host):
             return self._condition[1]
-        dev = host.float().contiguous().to(self._device)
+        staged = host.float().contiguous()
+        if self._device.type == "cpu":
+            dev = staged.to(self._device)
+        else:
+            from sglang_neuron.backend import device_io
+
+            # On the side stream: the next graph submit waits for it, the graphs before it do not.
+            dev = device_io.upload(staged, self._device)
         self._condition = (host, dev)
         return dev

@@ -3,8 +3,9 @@
 
 Each request is the cookbook's: ``POST /v1/videos``, poll ``GET /v1/videos/{id}`` until it completes, then download
 ``/content``. A request's latency runs from the POST to the last byte of the MP4, as the cookbook's "warm HTTP
-latency, including MP4 download". The media paths are paths on the server's host. Standard library only, so the same
-script runs against the Neuron server and SGLang's GPU server:
+latency, including MP4 download". Each request's prompt differs (``vary_prompt``; ``--same-prompt`` repeats the file's),
+so every timed request pays the text encoder as served traffic does. The media paths are paths on the server's host.
+Standard library only, so the same script runs against the Neuron server and SGLang's GPU server:
 
     python tools/vidu_s3/bench_serve.py --video source.mp4 --reference subject.webp --reference background.png \
         --prompt-file prompt.txt --num-frames 720 --warmup 1 --runs 5 --out-dir out/editing
@@ -26,6 +27,27 @@ def _call(url, data=None, timeout=60):
     request = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"} if data else {})
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return response.read()
+
+
+def vary_prompt(prompt: str, index: int) -> str:
+    """Request ``index``'s prompt: the file's with a sentence of its own (and 0-3 more, so its token count moves too)
+    after each caption, as served requests never repeat one; the same index gives the same text on every server. An
+    Avatar prompt file is a JSON list of timed captions, each varied."""
+    suffix = f" Take {index + 1}." + " The framing stays steady." * (index % 4)
+    try:
+        captions = json.loads(prompt)
+    except ValueError:
+        return prompt.rstrip() + suffix
+    def vary(caption):
+        if isinstance(caption, dict) and isinstance(caption.get("prompt"), str):
+            return {**caption, "prompt": caption["prompt"].rstrip() + suffix}
+        if isinstance(caption, list) and caption and isinstance(caption[-1], str):  # [start, end, text]
+            return [*caption[:-1], caption[-1].rstrip() + suffix]
+        raise ValueError(f"unrecognized Avatar caption {caption!r}")
+
+    if not isinstance(captions, list):
+        raise ValueError("a JSON prompt file must hold a list of timed captions")
+    return json.dumps([vary(c) for c in captions], ensure_ascii=False)
 
 
 def run_one(base, body, out_path, poll_s, timeout_s):
@@ -61,6 +83,9 @@ def main():
     p.add_argument("--warmup", type=int, default=1)
     p.add_argument("--runs", type=int, default=5)
     p.add_argument("--gap", type=float, default=0.0, help="idle seconds before each timed request (0 = back to back)")
+    p.add_argument("--same-prompt", action="store_true",
+                   help="send the file's prompt unchanged every time (a repeated prompt hits the server's text-encoder "
+                        "cache, which served traffic never does; by default each request's prompt differs)")
     p.add_argument("--out-dir", required=True)
     p.add_argument("--poll", type=float, default=0.1, help="seconds between status polls")
     p.add_argument("--timeout", type=float, default=7200, help="seconds per request (the warmup compiles)")
@@ -89,7 +114,8 @@ def main():
         name = f"warmup{i}" if warm else f"run{i - args.warmup}"
         if not warm and args.gap:
             time.sleep(args.gap)
-        latency, server_s, size = run_one(base, body, out_dir / f"{name}.mp4", args.poll, args.timeout)
+        request = body if args.same_prompt else {**body, "prompt": vary_prompt(body["prompt"], i)}
+        latency, server_s, size = run_one(base, request, out_dir / f"{name}.mp4", args.poll, args.timeout)
         server = f"{server_s:.2f} s" if server_s is not None else "n/a"
         print(f"{name}: {latency:.2f} s (server inference {server}, {size / 1e6:.1f} MB)", flush=True)
         if not warm:

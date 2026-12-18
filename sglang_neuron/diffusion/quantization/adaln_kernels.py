@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fused adaptive-LayerNorm entry point for the FLUX DiT.
+"""Fused adaptive-LayerNorm entry point for the FLUX and Wan DiTs.
 
 Replaces the separate ``LayerNorm(x) * (1 + scale) + shift`` (and plain affine ``LayerNorm``) before
 every attention / FFN / output projection with a single vendored NKI kernel
-(:func:`adaln_quant_kernel`, run without quantization).
+(:func:`adaln_quant_kernel`). ``quant="row"`` also quantizes the result per row to FP8 in the same
+launch, as the ``H + 4`` packed rows that the ROW_MX projections take.
 
 Dispatch mirrors :func:`o_proj`: :func:`_can_use_adaln_kernel` bundles every runnability
 condition, and the caller falls back to the unfused path when it returns False.
@@ -21,18 +22,22 @@ from sglang_neuron.diffusion.kernels.kernel_choice import device_reason, record_
 # Maximum hidden dimension the kernel supports (matches AdaLNQuantConstants.MAX_H).
 _MAX_HIDDEN = 16384
 _SUPPORTED_NORMS = ("layer_norm", "rms_norm", "none")
+_SUPPORTED_QUANTS = ("none", "row")
 
 
-def _can_use_adaln_kernel(hidden: torch.Tensor, norm_type: str) -> bool:
+def _can_use_adaln_kernel(hidden: torch.Tensor, norm_type: str, quant: str) -> bool:
     """Validate the inputs and report whether the fused AdaLN NKI kernel can run.
 
-    Raises on an unsupported ``norm_type`` (an error on both the kernel and fallback paths).
+    Raises on an unsupported ``norm_type`` or ``quant`` (an error on both the kernel and fallback
+    paths).
     Otherwise returns False (take the unfused fallback) when NKI kernels can't run here
     (CPU tensors, fake-tensor tracing, kernels disabled — via ``can_run_kernel``), ``hidden`` has
     fewer than 2 dims, or the hidden dimension exceeds ``_MAX_HIDDEN``.
     """
     if norm_type not in _SUPPORTED_NORMS:
         raise ValueError(f"unsupported norm_type {norm_type!r}")
+    if quant not in _SUPPORTED_QUANTS:
+        raise ValueError(f"unsupported quant {quant!r}")
 
     from sglang_neuron.diffusion.vn.utils.neuron_utils import can_run_kernel
 
@@ -84,6 +89,7 @@ def adaln_modulate(
     *,
     eps: float,
     norm_type: str = "layer_norm",
+    quant: str = "none",
     ocp: bool = True,
     residual: torch.Tensor | None = None,
     gate: torch.Tensor | None = None,
@@ -92,7 +98,11 @@ def adaln_modulate(
     fold_mul: bool = True,
     row_indices: torch.Tensor | None = None,
 ):
-    """Fused ``Norm(residual + gate * hidden) * mul + add`` with an unfused fallback.
+    """Fused ``Quantize(Norm(residual + gate * hidden) * mul + add)`` with an unfused fallback.
+
+    ``quant`` is ``"none"`` (the BF16 result) or ``"row"`` (``[..., H + 4]`` FP8 rows, each
+    followed by its FP32 dequant scale). ``"row"`` has no fallback: it raises where the kernel
+    cannot run.
 
     ``fold_rows`` selects the kernel's bit-identical few-row LayerNorm layout and
     ``round_gated_product`` rounds ``gate * hidden`` to the hidden dtype before the residual add
@@ -118,7 +128,13 @@ def adaln_modulate(
     and ``modulated`` is the normalized activation.
     """
     have_residual = residual is not None
-    if not _can_use_adaln_kernel(hidden, norm_type):
+    if not _can_use_adaln_kernel(hidden, norm_type, quant):
+        if quant == "row":
+            raise RuntimeError(
+                "adaln_modulate(quant='row') packs FP8 rows in the NKI kernel only, which cannot "
+                "run here (CPU tensors, fake-tensor tracing, NKI kernels disabled, or a hidden "
+                f"size above {_MAX_HIDDEN})"
+            )
         if row_indices is not None:
             # The fallback has no gather: expand the tables it was given. Same test as the
             # kernel's (_is_table), so a shared [1, H] vector and a per-row [B, S, H] one are
@@ -157,7 +173,7 @@ def adaln_modulate(
             "rms_norm": NormType.RMS_NORM,
             "none": NormType.NO_NORM,
         }[norm_type],
-        quantization_type=QuantizationType.NONE,
+        quantization_type=QuantizationType.ROW if quant == "row" else QuantizationType.NONE,
         eps=eps,
         fold_rows=fold_rows,
         round_gated_product=round_gated_product,

@@ -33,27 +33,26 @@ a stage) and the drafter accumulator. The catalog entry sets `NEURON_SCRATCHPAD_
 
 ## Environment
 
-The Kimi-K3 prefill has run with these versions only, and the decode with the same versions on two such nodes:
+The Kimi-K3 prefill has run with these versions, and the decode with the same versions on two such nodes:
 
 | Piece | Version |
 |---|---|
 | Node | one Trainium3 node (16 devices, 128 physical NeuronCores) |
-| Neuron SDK | 2.33.0: neuronx-cc 2.28.7631.0, nki 0.7.0, torch-neuronx 2.14.3.0.282+dc70ffa, runtime 2.35.30.0, collectives 2.35.43.0 |
-| torch, Python | 2.14.0+cu130, 3.14.6 |
-| SGLang | `43881a7`, from source as in the [setup guide](../getting-started/setup-guide.md) |
-| NIXL | with the patches in [NIXL patches](../../patches/nixl/README.md): the overlay `tools/build_nixl.sh` builds |
+| Neuron SDK | 2.34.1, run on a pre-release build of it |
+| torch, Python | 2.14.0+cpu, 3.14.6 |
+| SGLang | `43881a7` |
+| NIXL | with the patches in [NIXL patches](../../patches/nixl/README.md): the build `tools/build_nixl.sh` makes |
 
-- The container image has the same SGLang, the same Neuron SDK 2.33.0 libraries and compiler, and NIXL with the same
-  patches, with the release's torch-neuronx build (2.14.3.0.1+b1b6c66). The
-  commands below are in the image's form ([container guide](../guides/container.md)); in a development environment,
-  run them with `SGLANG_PLATFORM=neuron` and `<nixl overlay>:<sglang checkout>/python` on `PYTHONPATH`.
+- The published 0.2.0 image has Neuron SDK 2.34.1 with SGLang, the plugin and the patched NIXL installed
+  ([the validated release](../getting-started/setup-guide.md#the-validated-release)).
+  The commands below are in the image's form ([container guide](../guides/container.md)); in a development
+  environment, run them with `SGLANG_PLATFORM=neuron` and `<nixl overlay>:<sglang checkout>/python` on `PYTHONPATH`.
 - The [example](../../examples/kimi_k3/) has the three nodes' scripts, the balancer and a chat front for
   OpenAI chat clients (the prefill takes token ids only).
-- The setup guide's validated container (neuronx-cc 2.28.4568.0, torch-neuronx 2.14.3.0.2115) is a different build of
-  the compiler and of torch-neuronx; Kimi-K3 has not run on it.
-- Place the decode's two nodes in one UltraServer (`neuron-ls` in the container prints each node's UltraServer); the
-  decode has not run over two UltraServers. The prefill node has run in the decode's UltraServer and in another one,
-  where its KV goes to the decode over EFA between the UltraServers.
+- Place the decode's two nodes in one UltraServer where you can (`neuron-ls` in the container prints each node's
+  UltraServer). The decode has also run on two nodes of different UltraServers, over EFA (its GSM8K accuracy checked;
+  its speed there is not measured). The prefill node has run in the decode's UltraServer and in another one, where
+  its KV goes to the decode over EFA between the UltraServers.
 - The PP seam moves every stage boundary over NIXL, so the prefill needs the patched NIXL with the fake transfer
   backend too: the image's, or in a development environment `<nixl overlay>` ahead of SGLang on `PYTHONPATH`, with
   `NIXL_PLUGIN_DIR` unset. Without NIXL the launch stops at

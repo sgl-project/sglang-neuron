@@ -211,6 +211,8 @@ def _attention_const_max_partial(
     sbuf_unit_bytes=None,
     num_shifted_buffers=2,
     kv_roots=None,
+    acc_scale=None,
+    kv_rows=None,
 ):
     """Partial (unnormalized) attention folding into a resident SBUF accumulator.
 
@@ -250,6 +252,12 @@ def _attention_const_max_partial(
             multiple of 128), each head's K and [V|1] are loaded into SBUF once and every Q-block
             reads them there instead of streaming them from HBM (see _alloc_resident_kv), so none
             of the KV split's sources below is used.
+        acc_scale: Optional fp32 SBUF [_P, tiles]: with is_accumulate_step, each (head, group) tile's
+            accumulator is scaled per row by its column (tile index aug_col / (d+1)) before the fold,
+            acc = acc * acc_scale + psum, in one instruction.
+        kv_rows: Optional count of the real keys when the kv_roots heads hold only those rows (row stride of K
+            and V larger than kv_rows, no zero padding in HBM): the resident K/V tiles are sized to whole 128-key
+            tiles, their pad keys zeroed once, and each head loads only its kv_rows rows.
 
     KV split. Sk is cut into up to three sources that the pipeline consumes in order:
 
@@ -290,7 +298,7 @@ def _attention_const_max_partial(
                 fold O_aug into o_aug_acc_sb
     """
     Nq, d, Sq = q_hbm.shape
-    Sk = k_hbm.shape[2]
+    Sk = k_hbm.shape[2] if kv_rows is None else kv_rows
     softmax_scale = d ** (-0.5) if softmax_scale == None else softmax_scale
     # Groups (128-row Sq output tiles) per head — the accumulator stride between heads.
     groups_per_head = (Sq + _O_TILE_SIZE - 1) // _O_TILE_SIZE
@@ -308,16 +316,21 @@ def _attention_const_max_partial(
     unit_idx = 0
     kv_resident = None
     if kv_roots is not None:
-        kernel_assert(Sk % _P == 0, f"resident K/V expects Sk padded to a multiple of {_P}, got {Sk}")
+        kernel_assert(
+            Sk % _P == 0 or kv_rows is not None, f"resident K/V expects Sk padded to a multiple of {_P}, got {Sk}"
+        )
+        kernel_assert(kv_rows is None or kv_pad_rows == -Sk % _P, "kv_rows needs kv_pad_rows = the last tile's pad keys")
         k_root, v_root, first_head = kv_roots
-        kv_resident = _alloc_resident_kv(Sk, d, kv_pad_rows, k_hbm.dtype)
+        kv_resident = _alloc_resident_kv(total_kv_tiles * _P, d, kv_pad_rows, k_hbm.dtype, dense_rows=kv_rows)
 
     for head_idx in range(Nq):
         # Q is [d, Sq] per head, tiled along Sq at max_sq_block_size; each Q block loaded once and
         # kept resident while all KV blocks stream through it.
         q_block_grid = nt.tiles(q_hbm[head_idx], tile_size=(_P, max_sq_block_size))
         if kv_resident is not None:
-            _load_resident_kv(k_root, v_root, first_head + head_idx, kv_resident, Sk, d)
+            _load_resident_kv(
+                k_root, v_root, first_head + head_idx, kv_resident, total_kv_tiles * _P, d, dense_rows=kv_rows
+            )
 
         for q_block_idx in range(q_block_grid.shape[1]):
             unit_base = None
@@ -449,6 +462,7 @@ def _attention_const_max_partial(
                     o_aug_acc_sb,
                     aug_col_base + g * (d + 1),
                     is_accumulate_step,
+                    acc_scale,
                 )
 
 
@@ -809,7 +823,7 @@ def _issue_mm2(
         )
 
 
-def _accumulate_partial(o_aug_psum, o_aug_acc_sb, aug_col, is_accumulate_step):
+def _accumulate_partial(o_aug_psum, o_aug_acc_sb, aug_col, is_accumulate_step, acc_scale=None):
     """Fold one output tile's [Σ P·V | Σ P·1] from PSUM into a resident SBUF accumulator.
 
     Replaces the store-to-HBM + reload-and-add cross-step reduction with a single PSUM→SBUF op per
@@ -819,11 +833,23 @@ def _accumulate_partial(o_aug_psum, o_aug_acc_sb, aug_col, is_accumulate_step):
     o_aug_acc_sb: [_P, ...] SBUF accumulator (this run's view); this tile lands at
         o_aug_acc_sb[:, aug_col:aug_col+d+1] (d output cols followed by 1 sum col).
     is_accumulate_step: True => += (fold), False => = (initialize).
+    acc_scale: with is_accumulate_step, an fp32 SBUF [_P, tiles] whose column aug_col / (d+1) scales the
+        accumulator rows before the add.
     """
     sq_tile_size = o_aug_psum.shape[0]
     d = o_aug_psum.shape[1] - 1
     aug_dst = o_aug_acc_sb[:sq_tile_size, aug_col : aug_col + d + 1]
-    if is_accumulate_step:
+    if is_accumulate_step and acc_scale is not None:
+        tile = aug_col // (d + 1)
+        nisa.scalar_tensor_tensor(
+            dst=aug_dst,
+            data=aug_dst,
+            op0=nl.multiply,
+            operand0=acc_scale[:sq_tile_size, tile : tile + 1],
+            op1=nl.add,
+            operand1=o_aug_psum,
+        )
+    elif is_accumulate_step:
         nisa.tensor_tensor(dst=aug_dst, data1=aug_dst, data2=o_aug_psum, op=nl.add)
     else:
         nisa.tensor_copy(dst=aug_dst, src=o_aug_psum)
@@ -952,24 +978,29 @@ def _resident_kv_fits(Sk, d):
     return _resident_kv_bytes(Sk, d) <= _RESIDENT_KV_SBUF_BUDGET_BYTES
 
 
-def _alloc_resident_kv(Sk, d, kv_pad_rows, k_dtype):
+def _alloc_resident_kv(Sk, d, kv_pad_rows, k_dtype, dense_rows=None):
     """One resident (K [d, Sk], [V|1] [128 keys, Sk/128 tiles, d+1]) pair in SBUF.
 
     The ones column is written once here, and masked on the final tile's pad keys; the per-head
     loads (_load_resident_kv) fill only the K and V columns. One pair is reused head after head:
     two alternating pairs are no faster on trn2 and corrupt the output of a 75,600-token
     sequence on trn3.
+    With dense_rows, the K columns and V rows past dense_rows are zeroed here once, since the loads
+    fill only the first dense_rows keys.
     """
     kv_tiles = Sk // _P
     k_res = nl.ndarray(shape=(_P, Sk), dtype=k_dtype, buffer=nl.sbuf)
     v_res = nl.ndarray(shape=(_P, kv_tiles, d + 1), dtype=nl.bfloat16, buffer=nl.sbuf)
+    if dense_rows is not None and dense_rows < Sk:
+        nisa.memset(k_res[:, dense_rows:Sk], 0.0)
+        nisa.memset(v_res[:, kv_tiles - 1, 0:d], 0.0)
     nisa.memset(v_res[:, :, d : d + 1], 1.0)
     if kv_pad_rows > 0:
         _mask_pad_keys(v_res, kv_tiles - 1, kv_pad_rows, d)
     return k_res, v_res
 
 
-def _load_resident_kv(k_root, v_root, slot, kv_resident, Sk, d):
+def _load_resident_kv(k_root, v_root, slot, kv_resident, Sk, d, dense_rows=None):
     """Load head ``slot``'s K ([d, Sk]) and V ([Sk, d], straight into the [V|1] layout) into the
     resident pair, K in _RESIDENT_KV_PIECES pieces and V one 128-key tile per DMA.
 
@@ -977,15 +1008,19 @@ def _load_resident_kv(k_root, v_root, slot, kv_resident, Sk, d):
     pattern, the ring's HBM-accumulator path gave Inf at a 32,760-token sequence, batch 2 (10 heads
     per core). The same raw read was correct when the buffer was filled by a copy rather than a
     ring permute.
+    With dense_rows, only the first dense_rows keys are read (the roots' rows past them are not keys).
     """
     k_res, v_res = kv_resident
     kv_tiles = Sk // _P
+    rows = Sk if dense_rows is None else dense_rows
     piece = (kv_tiles + _RESIDENT_KV_PIECES - 1) // _RESIDENT_KV_PIECES
     for first_tile in range(0, kv_tiles, piece):
         end_tile = min(first_tile + piece, kv_tiles)
-        nisa.dma_copy(dst=k_res[:, first_tile * _P : end_tile * _P], src=k_root[slot][:, first_tile * _P : end_tile * _P])
+        end_col = min(end_tile * _P, rows)
+        nisa.dma_copy(dst=k_res[:, first_tile * _P : end_col], src=k_root[slot][:, first_tile * _P : end_col])
         for tile in range(first_tile, end_tile):
-            nisa.dma_copy(dst=v_res[:, tile, :d], src=v_root[slot][tile * _P : (tile + 1) * _P, :])
+            tile_rows = min(_P, rows - tile * _P)
+            nisa.dma_copy(dst=v_res[0:tile_rows, tile, :d], src=v_root[slot][tile * _P : tile * _P + tile_rows, :])
 
 
 def _mask_pad_keys(v_aug, tile, kv_pad_rows, d):

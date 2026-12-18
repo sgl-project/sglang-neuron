@@ -91,8 +91,9 @@ _RUNTIME_SOURCES_MD5 = {
     # replaced by the torch copy it dispatches to off CUDA
     ("sglang.srt.layers.dp_attention", "memcpy_func"): "3dada4b81a6675de576fdc5fa4cdf287",
     ("sglang.srt.layers.dp_attention", "memcpy_cpu"): "6ab5f4cac56f480f6e82c4ffdb873a91",
-    # skipped: they only bind and re-align for SGLang's CPU engine
+    # skipped: SGLang's CPU engine's thread binding, sgl_kernel setup and TP head re-alignment
     ("sglang.srt.distributed.bootstrap", "_bind_threads_if_cpu"): "1e52fe867f47edcd9ca7660377258941",
+    ("sglang.srt.distributed.bootstrap", "_init_cpu_threads_env"): "c24b03d6293723d91dcec7dd895ebb7d",
     ("sglang.srt.model_executor.model_runner", "adjust_config_with_unaligned_cpu_tp"):
         "0b961c0c5f169b47ef54864f93d86ea3",
     # skipped when the graph sampled on device (its tokens and logprobs are returned instead); runs on the host sampler
@@ -361,6 +362,8 @@ def _register() -> None:
     HookRegistry.register("sglang.srt.utils.common.get_available_gpu_memory", _available_device_memory_gb,
                           HookType.AROUND)
     HookRegistry.register("sglang.srt.distributed.bootstrap._bind_threads_if_cpu", _no_cpu_engine_binding,
+                          HookType.AROUND)
+    HookRegistry.register("sglang.srt.distributed.bootstrap._init_cpu_threads_env", _no_cpu_engine_threads,
                           HookType.AROUND)
     from sglang_neuron.sglang_patches import numa_node_published
 
@@ -670,6 +673,13 @@ def _available_device_memory_gb(original_fn, device, gpu_id, distributed=False, 
 def _no_cpu_engine_binding(original_fn, *args, **kwargs):
     # "cpu" here is where SGLang's batch tensors live, not SGLang's CPU engine; the engine's OpenMP binding would pin
     # rank r to NUMA node r
+    return None
+
+
+def _no_cpu_engine_threads(original_fn, *args, **kwargs):
+    # on an arm64 or AMX host SGLang sets up its CPU engine here: sgl_kernel's OpenMP threads and its shared-memory
+    # all-reduce, which LOCAL_SIZE turns on. The image has no sgl_kernel, so every scheduler on an arm64 host would
+    # fail here; with LOCAL_SIZE unset, SGLang's CPU-tensor collectives stay on gloo on every host
     return None
 
 

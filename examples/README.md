@@ -40,15 +40,22 @@ Every script is a short bash file; each server script sets the model's flags and
 
 ## Start the image
 
-The commands are bash. On each node of a prefill/decode pair, start a container with the Neuron devices, the EFA
-devices and the node's network, and open a shell in it:
+The commands are bash. The scripts are in this repository, not in the image: on each node, clone it at the tag of
+the image's release, and mount the checkout at `/opt/sglang-neuron`, where every command here expects it:
+
+```bash
+git clone --branch v0.2.0 https://github.com/sgl-project/sglang-neuron.git
+```
+
+On each node of a prefill/decode pair, start a container with the Neuron devices, the EFA devices, the node's network
+and the checkout, and open a shell in it:
 
 ```bash
 IMAGE=public.ecr.aws/neuron/pytorch-inference-sglang-neuron:<tag>
 DEVICES=$(for d in /dev/neuron* /dev/infiniband/uverbs*; do printf -- '--device %s ' "$d"; done)
 docker run -it --rm --name sglang --init --ipc=host --network host \
   --cap-add SYS_NICE --cap-add IPC_LOCK --ulimit memlock=-1 $DEVICES \
-  -v <models dir>:/models:ro -v <cache dir>:/cache $IMAGE bash
+  -v $PWD/sglang-neuron:/opt/sglang-neuron:ro -v <models dir>:/models:ro -v <cache dir>:/cache $IMAGE bash
 ```
 
 For a one-node server, leave out the EFA devices, `--network host`, `IPC_LOCK` and `memlock`:
@@ -56,10 +63,10 @@ For a one-node server, leave out the EFA devices, `--network host`, `IPC_LOCK` a
 ```bash
 DEVICES=$(for d in /dev/neuron*; do printf -- '--device %s ' "$d"; done)
 docker run -it --rm --name sglang --init --ipc=host --cap-add SYS_NICE $DEVICES \
-  -v <models dir>:/models:ro -v <cache dir>:/cache $IMAGE bash
+  -v $PWD/sglang-neuron:/opt/sglang-neuron:ro -v <models dir>:/models:ro -v <cache dir>:/cache $IMAGE bash
 ```
 
-Open more shells in the same container with `docker exec -it sglang bash`. The scripts are in the image at
+Open more shells in the same container with `docker exec -it sglang bash`. The scripts are then at
 `/opt/sglang-neuron/examples/<folder>/`. The [container guide](../docs/guides/container.md) explains each option.
 
 - `<models dir>` holds each model's checkpoint in a directory of its own, such as `<models dir>/Qwen3-8B`. The image
@@ -128,7 +135,7 @@ under the container's shell, which passes the signal on to none of them.
 | What you see | Why | What to do |
 |---|---|---|
 | a server exits at start with `the compile cache ... was built from other NKI kernel sources` | the cache directory belongs to another image version | give this image its own cache directory |
-| `Failed to load the backend extension: torch_neuronx` | a volume is mounted at `/workspace`, or Python was started there | mount data elsewhere and keep the working directory off `/workspace` |
+| `Failed to load the backend extension: torch_neuronx` | in an image built with `docker/build.sh`, a volume is mounted at `/workspace`, or Python was started there | mount data elsewhere and keep the working directory off `/workspace` |
 | Neuron runtime errors on a host that just started | the host's Neuron driver is not ready yet | wait until `ls /dev/neuron*` lists the devices on the host |
 | EFA or libfabric errors at start, or requests that hang in the KV transfer | the EFA devices, `IPC_LOCK` or `memlock` are missing | start the container as above |
 | the decode server cannot reach the prefill server, so requests fail or time out | the wrong `HOST`, or traffic blocked between the nodes | give each server an address the other node reaches, and allow all traffic between the two nodes |

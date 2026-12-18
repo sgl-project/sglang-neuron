@@ -3,7 +3,7 @@
 One Dockerfile builds two images from the same commit:
 
 ```
-  Neuron SDK 2.33.0 container (by digest)
+  Neuron SDK 2.34.1 container (by digest)
   + SGLang at the pinned commit, its runtime dependencies, torchvision (CPU)
   + SGLang Diffusion's packages (docker/diffusion-requirements.txt)
   + sglang_neuron
@@ -15,7 +15,7 @@ One Dockerfile builds two images from the same commit:
 `public` holds no other file of the repository checkout in any layer, so it needs no stripping or flattening: under
 /opt/sglang-neuron the gate allows only the repository's public part (README.md, LICENSE, pyproject.toml, docs/,
 examples/, sglang_neuron/, the NIXL patches with their README, and tools/glm52/build_latent_store.py, the GLM-5.2 1M
-example's weight-store builder; never tests/, docker/ or scripts/). The build check proves it the commit's files, and
+example's weight-store builder; never docker/ or scripts/). The build check proves it the commit's files, and
 the build check and the gate prove its sglang_neuron/ the installed package. `qa` is built from `public` and only adds,
 so QA runs against exactly the layers that serve.
 
@@ -23,13 +23,17 @@ Neuron publishes the serving image in the Amazon ECR Public Gallery as
 [pytorch-inference-sglang-neuron](https://gallery.ecr.aws/neuron/pytorch-inference-sglang-neuron):
 
 ```
-docker pull public.ecr.aws/neuron/pytorch-inference-sglang-neuron:v0.1.0-neuron-py314-sdk-2.33.0-ubuntu26.04
+docker pull public.ecr.aws/neuron/pytorch-inference-sglang-neuron:0.2.0-neuronx-py314-sdk2.34.1-ubuntu26.04
 ```
 
-To run it, see the [container guide](../docs/guides/container.md). The rest of this page builds the images yourself from
-a checkout, on the host that runs them (or another Linux x86_64 host). The build host needs:
+That image is the plugin's 0.2.0 release, part of Neuron 2.34.1, one tag for x86_64 and aarch64; this checkout builds
+on Neuron SDK 2.34.1. To run an image, see the [container guide](../docs/guides/container.md). The rest of this page
+builds the images yourself from a checkout, on the host that runs them (or another Linux host of the same
+architecture). The build host needs:
 
-- Linux on x86_64, with GNU coreutils (`build.sh` stops at once without them) and bash 4.2 or later;
+- Linux on x86_64, with GNU coreutils (`build.sh` stops at once without them) and bash 4.2 or later: `build.sh` builds
+  for the Docker daemon's own platform, never under emulation, and on the release container only for x86_64 (on
+  aarch64, run the published image above, or build on a validation stack of your own, `--stack` below);
 - Docker Engine 23.0 or later (its `docker build` is buildx), with either image store: the classic one (overlay2) or
   containerd; the daemon may be local or reached through `DOCKER_HOST`;
 - Python 3.11 or later (`build.sh` reads the release pin with `tomllib`) and git;
@@ -66,30 +70,58 @@ the commit, the gated images' ids and the versions inside. A build that fails wr
 
 | option | |
 |---|---|
-| `--tag <tag>` | the public image's tag (default `v<version>-<commit>-dev`, or `v<version>-<commit>` with `--release`); the QA image's is `<tag>-qa` |
+| `--tag <tag>` | the public image's tag (default `v<version>-<commit>-dev`, `v<version>-<commit>-<stack directory's name>` with `--stack`, or `v<version>-<commit>` with `--release`); the QA image's is `<tag>-qa` |
 | `--release` | a release build: needs `--names` and a clean working tree |
 | `--names <file>` | the internal-name patterns; optional, required with `--release` (without it the gate says it did not check) |
 | `--torch-neuronx <wheel>` | install that torch-neuronx wheel in place of the container's ([below](#moving-to-another-torch-neuronx-build)) |
 | `--no-cache` | rebuild every stage instead of reusing Docker's build cache |
 | `--out <dir>` | the build directory, which must not exist (default `build/image-<tag>-<time>/` in the checkout) |
+| `--stack <dir>` | build on a validation stack instead of the release container: a set of Neuron parts that is not a release, described by a directory of the commit (its `stack.toml`, the Dockerfile of its base image, its `locks/`). `build.sh` checks the whole stack before building, builds its base, then `public` and `qa` on it, and gates them against its `stack.toml`. Refused with `--release`: the images are for validation only. A stack whose `stack.toml` names a `[torch-neuronx]` wheel takes it with `--torch-neuronx`, and its gate accepts no other build |
+| `--stack-debs <dir>` | the debs a stack's base installs (the ones its `stack.toml` gives a `sha256`), with a `SHA256SUMS` that lists exactly those; the base's build checks them |
 
 To run the images on other hosts, build them there, copy them (`docker save sglang-neuron:<tag> | ssh <host>
 docker load`), or push them to a registry of your own with `docker tag` and `docker push`: `versions.json` names the
 ids the gate passed. For a release build (`--release --names <file>`), keep the build directory with the release
 record: `versions.json` names the commit and the patterns file's sha256, and `audit/` holds the gate's reports.
 
-The build needs network access: public.ecr.aws for the Neuron SDK base image (about 27 GB, pulled anonymously by
-digest; if that pull fails with an authorization error, a stored public.ecr.aws login has expired: `docker logout
-public.ecr.aws`), PyPI, GitHub, PyTorch's CPU wheel index and NIXL's build dependencies (wrapdb.mesonbuild.com,
-SourceForge). The images themselves need none. `patches/nixl/README.md` describes
-building NIXL alone with no network (`NIXL_REPO`, `NIXL_PACKAGECACHE`).
+### Other builders
+
+`build.sh` is one way to drive the Dockerfile. A builder of its own takes the same inputs, with `--target public` and
+`--target qa` (or, where it takes no `--target`, `--build-arg IMAGE=public`; without it, `qa`):
+
+| input | a builder passes | `build.sh` passes |
+|---|---|---|
+| the checkout | the build context; or, where the build context is not the checkout or loses file modes, `--build-context checkout-archive=<dir> --build-arg SRC=archive`, with `<dir>/checkout.tar` from `git -c tar.umask=0022 archive --format=tar -o <dir>/checkout.tar HEAD` | the build context, a `git archive` of `HEAD` |
+| a torch-neuronx wheel (optional) | `--build-context torch-neuronx=<dir>`, `<dir>` holding the one wheel | an empty directory, or the wheel of `--torch-neuronx` |
+| the image's labels | `--build-arg SGLANG_NEURON_COMMIT=<commit> --build-arg BUILD_DATE=<date>` | `git rev-parse HEAD` and the build's UTC time |
+| a validation stack `<dir>` (relative to the checkout) | first its base, from `<dir>/Dockerfile` with `<dir>` as its build context (or `--build-context manifest=<dir>`), `--build-arg BASE=<stack.toml's [image], in its registry>`, `--build-context debs=<debs dir>` and `--build-arg STACK_SHA256=<stack.toml's sha256>`; then `--build-arg BASE=<that base> --build-arg SDK_PIN=<dir>/stack.toml --build-arg NEURON_SDK=<stack.toml's [stack] name> --build-context locks=<dir>/locks`, and the wheel its `[torch-neuronx]` names as the torch-neuronx context | the same, the debs of `--stack-debs` |
+
+Gate a builder's images as `build.sh` does: `docker/verify_images.sh [--names <file>] [--pin <dir>/stack.toml] <qa>
+<public> <base> [<out_dir>]`, with the release pin's `[image]` or the stack's base as `<base>`. The gate refuses a
+`qa` that does not reuse `public`'s layers, so a builder that runs them as separate jobs builds `qa` after `public`,
+with `public`'s layers as its cache.
+
+The build needs network access: the registry of the base image, which `build.sh` pulls by digest (the release pin's
+`[image]` on public.ecr.aws, about 27 GB, pulled anonymously, or with `--stack` the stack's), PyPI, GitHub, PyTorch's
+CPU wheel index, NIXL's build dependencies (wrapdb.mesonbuild.com, SourceForge) and, with `--stack`,
+efa-installer.amazonaws.com and the base's apt sources. The images themselves need none. On public.ecr.aws an
+authorization error means a stale stored login: `docker logout public.ecr.aws`. A stack may name its base by
+repository and digest only (`torch-neuronx@sha256:...`); `STACK_REGISTRY=<registry>` then gives the registry it is
+pulled from. A stack's base in a private ECR registry needs a login first:
+
+```bash
+aws ecr get-login-password --region <region> | docker login --username AWS --password-stdin <registry>
+```
+
+`patches/nixl/README.md` describes building NIXL alone with no network (`NIXL_REPO`, `NIXL_PACKAGECACHE`).
 
 Every Python dependency the images install, and every tool their wheels are built with, is pinned by version and
 sha256 (`docker/requirements-lock.txt`, `docker/torchvision-lock.txt`, `docker/qa-requirements-lock.txt`,
 `docker/wheel-build-lock.txt`), so a build resolves nothing. SGLang's own
 dependency list is its GPU stack (a CUDA torch, FlashInfer, its CUDA kernels), so the image installs SGLang without
 dependencies and locks the list SGLang gives for platforms with their own torch
-(`tools/sglang_runtime_requirements.py`) with SGLang Diffusion's packages (`docker/diffusion-requirements.txt`), so the
+(`tools/sglang_runtime_requirements.py`), the packages SGLang imports without naming them
+(`docker/import-requirements.txt`: triton) and SGLang Diffusion's packages (`docker/diffusion-requirements.txt`), so the
 public image serves SGLang Diffusion's models too; the QA lock adds the QA image's requirements
 (`docker/qa-requirements.txt`). The locks are generated, never edited:
 
@@ -97,9 +129,11 @@ public image serves SGLang Diffusion's models too; the QA lock adds the QA image
 docker/lock_requirements.sh                           # after moving SGLang's commit or a requirement: the rest stays
 docker/lock_requirements.sh --upgrade-package <name>  # move one package (repeatable) to its newest release
 docker/lock_requirements.sh --upgrade                 # move every package
+docker/lock_requirements.sh --stack <dir>             # a validation stack's locks, on a host of its arch
 ```
 
-It runs in the base image and keeps every locked version unless told otherwise: a package moved with
+It runs in the base image (with `--stack`, the image the stack's `stack.toml` names, and writes `<dir>/locks/` at the
+versions `docker/`'s locks name) and keeps every locked version unless told otherwise: a package moved with
 `--upgrade-package` moves as far as the other locked versions allow, so name each dependency that must move with it.
 It refuses to replace a package of the base image other than the ones it names with a reason (`BASE_CHANGES` in
 `docker/lock_requirements.py`: tokenizers and huggingface-hub, which SGLang's pin needs). Review the diff, then rebuild
@@ -149,7 +183,7 @@ docker run --init --ipc=host --cap-add SYS_NICE \
   elsewhere recompiles), and use one directory per image version. A launch refuses a program or graph cache built
   from other NKI kernel sources or another kernel library version than its own; a cache from another version with the
   same kernels is accepted (torch-neuronx's own cache key covers the rest of what a program is built from).
-- The host needs the Neuron driver Neuron SDK 2.33.0 lists (`aws-neuronx-dkms` 2.31.7.0 or later) and, for multi-node
+- The host needs the Neuron driver Neuron SDK 2.34.1 lists (`aws-neuronx-dkms` 2.32.6.0 or later) and, for multi-node
   serving, EFA.
 - `docker inspect -f '{{json .Config.Labels}}' sglang-neuron:<tag>` shows what an image was built from: the plugin
   revision, the Neuron SDK and the SGLang commit.
@@ -159,13 +193,14 @@ docker run --init --ipc=host --cap-add SYS_NICE \
 - **On a host without Neuron devices** (to read `--help`, say), set `TORCH_DEVICE_BACKEND_AUTOLOAD=0
   NEURON_PLATFORM_TARGET_OVERRIDE=trn3 NEURON_LOGICAL_NC_CONFIG=2`: the container's torch-neuronx loads with torch and
   needs a device otherwise.
-- **Do not mount a volume at `/workspace`.** The Neuron SDK 2.33.0 container this image is built on installs
-  torch-neuronx (and torchtitan-neuron) in editable mode from `/workspace/torch_neuronx` (and
-  `/workspace/torchtitan_neuron`). A volume mounted at `/workspace`, such as `docker run -v $PWD:/workspace ...`, hides
+- **Do not mount a volume at `/workspace`.** The Neuron SDK container this image is built on installs
+  torch-neuronx (and torchao-neuron and torchtitan-neuron) in editable mode from `/workspace/torch_neuronx` (and
+  `/workspace/torchao_neuron`, `/workspace/torchtitan_neuron`). A volume mounted at `/workspace`, such as `docker run -v $PWD:/workspace ...`, hides
   them, and `import torch_neuronx` then fails with `ModuleNotFoundError`. Mount models, data and work directories
   elsewhere, e.g. `/models` or `/data`. Do not start Python from `/workspace` either: there, `import torch_neuronx`
   finds the checkout directory first and gives an empty namespace package. For torch-neuronx both go away when the
-  image installs a torch-neuronx wheel (below); torchtitan-neuron stays editable there, and SGLang does not use it.
+  image installs a torch-neuronx wheel (below); torchao-neuron and torchtitan-neuron stay editable there, and SGLang
+  does not use them.
 
 - **Give the container `CAP_SYS_NICE`** (`--cap-add SYS_NICE`) under Docker's default seccomp profile. The base's
   libnuma (2.0.19) asks the kernel for the NUMA policy in a way that profile blocks without it, and then reports NUMA as
@@ -177,15 +212,15 @@ docker run --init --ipc=host --cap-add SYS_NICE \
 - **Do not `pip install`, upgrade or reinstall `nixl` or `nixl-cu13`.** The image's NIXL is the patched build
   (`/usr/share/doc/sglang-neuron/nixl/`); a PyPI wheel replaces it and the disaggregated servers then fail. For the
   same reason, `pip check` reports `nixl 1.5.0 requires nixl-cu12`: NIXL's meta package names both of its CUDA builds,
-  and the image holds the one that matches its torch.
+  and the image holds `nixl-cu13`, the one the meta package imports here.
 - **`pip check` lists about 30 `sglang ...` lines**, such as `requires flashinfer-python` and `has requirement
   torch==2.14.1`: SGLang's own requirements are its GPU stack, so the image installs SGLang without them and installs
   its runtime set for other platforms instead (`docker/check_image.py` checks that set at every build).
 
 ## Moving to another torch-neuronx build
 
-The image uses the container's own torch-neuronx (2.14.3.0.1, built from the public v2.33.0 source). To build on a
-torch-neuronx wheel instead:
+The image uses the container's own torch-neuronx, the release's build of the 2.14.3.1 line. To build
+on a torch-neuronx wheel instead:
 
 ```
 docker/build.sh --torch-neuronx <path>/torch_neuronx-<version>-cp314-*.whl
@@ -201,6 +236,6 @@ only after re-validating the new build on Neuron hardware.
 
 `sglang-neuron:<tag>-qa` is the public image plus the commit's checkout at `/opt/sglang-neuron/src` and the QA
 dependencies (`docker/qa-requirements.txt`: pytest and its plugins, lm-eval with its OpenAI-compatible client,
-torchmetrics and boto3). The build proves the checkout's `sglang_neuron/` byte-identical to the installed package. A
-server started in the QA image imports the installed package, so do not put the checkout on `PYTHONPATH`: the server
+torchmetrics and accelerate). The build proves the checkout's `sglang_neuron/` byte-identical to the installed package.
+A server started in the QA image imports the installed package, so do not put the checkout on `PYTHONPATH`: the server
 would then run the checkout and compile at its path instead of the shipped one.

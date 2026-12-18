@@ -1240,7 +1240,7 @@ def _spill_packed(
 def _apply_activation_single_tile(act_fn, dst_3d, src_3d, T, k, exp_v, exp_sum, negmax):
     """Apply sigmoid/softmax to the [T, 1, k] top-K values.
 
-    On Trn3 B0+ the SOFTMAX path uses nisa.exponential (Vector/DVE engine), which fuses
+    On Trn3 the SOFTMAX path uses nisa.exponential (Vector/DVE engine), which fuses
     exp(src - max) and the sum-of-exp denominator into one op -- replacing the separate max
     tensor_reduce + exp activation + sum tensor_reduce. The top-K values come from max8 sorted
     descending, so element 0 is the per-token max used as the numerical-stability shift.
@@ -1253,7 +1253,7 @@ def _apply_activation_single_tile(act_fn, dst_3d, src_3d, T, k, exp_v, exp_sum, 
     managed SBUF stack and passed in, so this routine does no allocation. SIGMOID needs none; the
     DVE-exp path uses exp_v+exp_sum; the plain SOFTMAX path uses negmax+exp_v+exp_sum.
     """
-    # nisa.exponential is available on Trn3 B0+ (gen4 sub-version 1, or newer NeuronCore gens).
+    # nisa.exponential is available on Trn3 (gen4 sub-version 1).
     has_dve_exp = (nisa.get_nc_version() > nisa.nc_version.gen4) or (
         nisa.get_nc_version() == nisa.nc_version.gen4 and nisa.get_nc_sub_version() == 1
     )

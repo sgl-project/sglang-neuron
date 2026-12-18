@@ -17,9 +17,9 @@ class IdxChunkPoolTables(torch.nn.Module):
     """The chunk-dealt pool's (CDP) per-step GK inputs as fixed-shape torch ops, for the traced decode forward.
 
     `sglang_neuron.models.glm52.layout.decode.idx_pool.IdxChunkPool.tables` (numpy) is the specification, and the
-    two agree rank by rank. Every rank-dependent value -- the key rank ``c``, the pool index ``e`` and the pool's global slots -- is a
-    BUFFER: the decode NEFF is one graph for all ranks, so a Python int of the rank in `forward` would be folded from
-    the tracing rank into every rank's tables. The rest are rank-invariant constants. O(R) ops per step.
+    two agree rank by rank. Every rank-dependent value -- the key rank ``c``, the pool index ``e`` and the pool's
+    global slots -- is a BUFFER: the decode NEFF is one graph for all ranks, so a Python int of the rank in `forward`
+    would be folded from the tracing rank into every rank's tables. The rest are rank-invariant constants. O(R) ops per step.
 
     Args:
         pool: The pool (`IdxChunkPool`).

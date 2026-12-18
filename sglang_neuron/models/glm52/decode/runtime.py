@@ -215,8 +215,8 @@ class GlmGkDecodeRuntime(NeuronModelRuntime):
 
     @staticmethod
     def _mtp_metadata(batch_size: int, bucket: int, live_ctx: int):
-        """The platform's decode metadata an MTP step hands build_model_inputs: the warm-up's (graph_runner's
-        _synthetic_inputs), since the MTP graph reads none of it (its positions and cache rows are its own)."""
+        """The platform's decode metadata an MTP step hands build_model_inputs: every row ``live_ctx`` tokens on the
+        reserved block, which the MTP graph does not read (its positions and cache rows are its own)."""
         from sglang_neuron.attention.backend import NeuronForwardMetadata
 
         return NeuronForwardMetadata(

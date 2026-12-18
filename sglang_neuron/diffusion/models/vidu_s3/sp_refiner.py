@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """``VIDU_REFINER_SP=1``: the Mini refiner's residual stream sequence-parallel over its TP group, each projection's
-collective inside an FGCC kernel (``sglang_neuron.diffusion.kernels.vidu.fgcc``), as MiniMax-H3 runs its DiT.
+collective inside an FGCC kernel (``sglang_neuron.diffusion.kernels.fgcc``), as MiniMax-H3 runs its DiT.
 
 Under TP (``tp_attention``) every rank of a TP group holds all of its Ulysses rank's ``c`` rows, multiplies them by
 its weight shard, and all-reduces each out-projection's and fc2's ``[c, 4096]`` partial sums: two all-reduces a
@@ -27,6 +27,8 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 
+#: ``VIDU_REFINER_MIN_ROWS`` (default 16 on one device, --num-gpus 4 or fewer, else 0): ``_SP.rows``.
+_MIN_ROWS = os.environ.get("VIDU_REFINER_MIN_ROWS")
 #: LNC programs per logical core: every FGCC kernel splits rows and columns over them.
 _LNC = 2
 #: SBUF bytes a partition an allgather program may use (fgcc._sbuf_bytes's budget in the H3 gates).
@@ -75,35 +77,61 @@ class _SP:
 
             self.groups = tuple(tuple(cell) for cell in resolve_full_mesh(tp))
         self.tp = tp
+        self._rank_tensor = None
+
+    def stamp_rank(self, device) -> None:
+        """Make the device tensor of the rank ``ring_ranks`` reads, once and in eager (before the refiner's graph, in
+        graphs.graph_forward_with_positions). Made inside the trace, the attribute's change from None failed the next
+        request's guards and the refiner traced again (2-chip Editing Mini 5.3 -> 36 s)."""
+        if self._rank_tensor is None:
+            self._rank_tensor = torch.tensor([[self.rank]], dtype=torch.int32, device=device)
+
+    def ring_ranks(self) -> Tensor:
+        """The FGCC gathers' ring order, ``[1, TP]`` int32 on the device: this rank's index in its TP group, then the
+        ranks after it, wrapping. From a device tensor of the rank (``stamp_rank``), so every rank traces the same
+        graph."""
+        offsets = torch.arange(self.size, dtype=torch.int32, device=self._rank_tensor.device)
+        return ((self._rank_tensor + offsets[None]) % self.size).to(torch.int32)
 
     def rows(self, count: int) -> int:
-        """``m``: a rank's rows for a Ulysses rank's ``count``."""
+        """``m``: a rank's rows for a Ulysses rank's ``count``, at least ``VIDU_REFINER_MIN_ROWS`` (rounded to the LNC):
+        Avatar's few audio rows a rank at 4 ranks fail neuronx-cc's LNC shuffle lowering (NCC_ILSR902) unless 16-48
+        (64-256 fail too); the SP refiner then takes one-device Avatar Mini 8.29 -> 7.78 s (from TP-only). Only on one
+        device: 32-core Avatar Mini (its SP groups also 4 ranks) fails the same lowering with the floor, passes without."""
+        least = int(_MIN_ROWS) if _MIN_ROWS is not None else 16 if dist.get_world_size() <= 4 else 0
         step = self.size * _LNC
-        return -(-count // step) * step // self.size
+        return max(-(-count // step) * step // self.size, -(-least // _LNC) * _LNC)
 
 
 def _kernel(name):
     from sglang_neuron.backend.stack import wrap_nki
-    from sglang_neuron.diffusion.kernels.vidu import fgcc
 
-    return wrap_nki(getattr(fgcc, name))[_LNC]
+    if name.endswith("_f8"):
+        from sglang_neuron.diffusion.kernels import fgcc_f8 as module
+    else:
+        from sglang_neuron.diffusion.kernels import fgcc as module
+    return wrap_nki(getattr(module, name))[_LNC]
 
 
-_FGCC_MAX_ROWS = int(os.environ.get("VIDU_REFINER_FGCC_MAX_ROWS", "1536"))
+_FGCC_MAX_ROWS = os.environ.get("VIDU_REFINER_FGCC_MAX_ROWS")
 
 
 def _compiler(rows: int) -> bool:
     """``VIDU_REFINER_SP_KERNEL``: ``compiler`` for the projections as the compiler's matmuls and plain all-gather /
     reduce-scatter collectives, ``fgcc`` for the FGCC kernels. Unset, ``fgcc`` on up to 8 ranks with at most
-    ``VIDU_REFINER_FGCC_MAX_ROWS`` video rows a rank, else ``compiler``; one choice for all of a forward's
+    ``VIDU_REFINER_FGCC_MAX_ROWS`` video rows a rank (default 1536, 3072 on one device's 4 ranks), else ``compiler``; one choice for all of a forward's
     projections (Avatar with fgcc for its few audio rows and compiler for the video: 788 ms a window). A window:
     - 8 ranks, Editing Mini 832x1248 (~1k rows a rank): compiler 203 -> fgcc 171 ms, the request 6.02 -> 5.58 s;
     - 8 ranks, Avatar Mini 768x1376 (~2k rows a rank): compiler 580, fgcc 640 ms;
     - 32 ranks, Editing Mini: the FGCC matmuls slower than the compiler's; the SP blocks themselves (compiler)
-      took the window 65 -> 58 ms and the request 37.74 -> 35.30 s."""
+      took the window 65 -> 58 ms and the request 37.74 -> 35.30 s;
+    - 4 ranks (one device), Editing Mini (~2k rows a rank): the request compiler 8.41 -> fgcc 8.22 s; its gathers
+      stay on the device, where Avatar's 8-rank ~2k rows a rank lose with fgcc."""
     kernel = os.environ.get("VIDU_REFINER_SP_KERNEL")
     if kernel is None:
-        return not (dist.get_world_size() <= 8 and rows <= _FGCC_MAX_ROWS)
+        world = dist.get_world_size()
+        most = int(_FGCC_MAX_ROWS) if _FGCC_MAX_ROWS is not None else 3072 if world <= 4 else 1536
+        return not (world <= 8 and rows <= most)
     return kernel == "compiler"
 
 
@@ -115,22 +143,46 @@ def _gather_rows(sp: _SP, x: Tensor) -> Tensor:
     return gathered
 
 
-def _gather_matmul(sp: _SP, x: Tensor, weight: Tensor) -> Tensor:
-    """[1, m, K] rows -> [TP * m, N]: the TP group's rows times this rank's ``weight`` [K, N]."""
+def _gather_matmul(sp: _SP, x: Tensor, weight: Tensor, f8=None) -> Tensor:
+    """[1, m, K] rows -> [TP * m, N]: the TP group's rows times this rank's ``weight`` [K, N]; with ``f8`` (its e4m3
+    bits and [1, N] column scales), on the FGCC e4m3 kernel (kernels/fgcc_f8)."""
+    if f8 is not None:
+        return _kernel("allgather_matmul_f8")(x.reshape(x.shape[-2], x.shape[-1]), *f8, groups=sp.groups,
+                                                         ring_ranks=sp.ring_ranks())
     if sp.compiler:
         return _gather_rows(sp, x) @ weight
-    return _kernel("allgather_matmul")(x.reshape(x.shape[-2], x.shape[-1]), weight, groups=sp.groups)
+    return _kernel("allgather_matmul")(x.reshape(x.shape[-2], x.shape[-1]), weight, groups=sp.groups,
+                                       ring_ranks=sp.ring_ranks())
+
+
+def _scatter(sp: _SP, partial: Tensor, m: int) -> Tensor:
+    """[S, N] rank-partial rows (S <= TP * m) -> [1, m, N]: this rank's rows of the group's sum."""
+    if partial.shape[0] < sp.size * m:
+        partial = torch.cat((partial, partial.new_zeros((sp.size * m - partial.shape[0], partial.shape[1]))))
+    out = partial.new_empty((m, partial.shape[1]))
+    dist.reduce_scatter_tensor(out, partial.contiguous(), op=dist.ReduceOp.SUM, group=sp.tp.device_group)
+    return out.unsqueeze(0)
+
+
+#: VIDU_REFINER_MLP_KERNEL: ``fp8`` runs the video MLP as FLUX.3's ROW FP8 MLP (kernels/flux3.fp8_mlp: e4m3 rows and
+#: weights on the double-row matmul) on the gathered rows, then their reduce-scatter; else the BF16 projections.
+_MLP_KERNEL = os.environ.get("VIDU_REFINER_MLP_KERNEL")
+
+
+def mlp_fp8() -> bool:
+    """``VIDU_REFINER_MLP_KERNEL`` ``fp8`` (default; ``bf16`` the BF16 projections): the video MLP on the ROW FP8 MLP,
+    one-device Editing Mini 8.20 -> 7.69 s, Avatar Mini 7.68 -> 7.38 s (its HBM drains gone), each 39.1-39.5 dB from
+    BF16 as the compiler and FGCC BF16 projections are from each other; with the FP8 QKV, 32-core Avatar Mini's
+    refiner window 164.5 -> 153.2 ms."""
+    if _MLP_KERNEL is not None:
+        return _MLP_KERNEL == "fp8"
+    return True
 
 
 def _matmul_scatter(sp: _SP, a: Tensor, weight: Tensor, m: int) -> Tensor:
     """[S, K] rank-partial rows (S <= TP * m) -> [1, m, N]: this rank's rows of the group's sum of ``a @ weight``."""
     if sp.compiler:
-        partial = a @ weight
-        if partial.shape[0] < sp.size * m:
-            partial = torch.cat((partial, partial.new_zeros((sp.size * m - partial.shape[0], partial.shape[1]))))
-        out = partial.new_empty((m, partial.shape[1]))
-        dist.reduce_scatter_tensor(out, partial.contiguous(), op=dist.ReduceOp.SUM, group=sp.tp.device_group)
-        return out.unsqueeze(0)
+        return _scatter(sp, a @ weight, m)
     out = _kernel("matmul_reduce_scatter")(a.contiguous(), weight, groups=sp.groups, padded_rows=sp.size * m)
     return out.unsqueeze(0)
 
@@ -138,16 +190,42 @@ def _matmul_scatter(sp: _SP, a: Tensor, weight: Tensor, m: int) -> Tensor:
 class SPProjection(nn.Module):
     """A Q/K/V (``scatter=False``) or out-projection (``scatter=True``) weight, stored [K, N] for the kernels."""
 
-    def __init__(self, weight: Tensor, scatter: bool):
+    def __init__(self, weight: Tensor, scatter: bool, fp8: bool = False):
         super().__init__()
         self.weight = nn.Parameter(weight.T.contiguous(), requires_grad=False)
         self.scatter = scatter
+        self.fp8 = fp8
+        if fp8:
+            from sglang_neuron.diffusion.models.vidu_s3.fp8_mlp import quantize
+
+            bits, scale = quantize(self.weight)
+            self.register_buffer("weight8", bits, persistent=False)
+            self.register_buffer("weight8_scale", scale[:1].contiguous(), persistent=False)
+            self.weight = None  # its HBM back
+
+    @property
+    def f8(self):
+        """The e4m3 bits and column scales, or None: read from the buffers each call (``.to()`` replaces them; a
+        tuple kept from __init__ held the host copies, and every window sent them to the device again, +87 ms)."""
+        return (self.weight8, self.weight8_scale) if self.fp8 else None
+
+
+#: VIDU_REFINER_QKV_KERNEL: ``fp8`` runs the video Q/K/V projection on the FGCC e4m3 kernel (kernels/fgcc_f8).
+_QKV_KERNEL = os.environ.get("VIDU_REFINER_QKV_KERNEL")
+
+
+def qkv_fp8() -> bool:
+    """``VIDU_REFINER_QKV_KERNEL`` ``fp8`` (default; ``bf16`` the BF16 projection): one-device Editing Mini's refiner
+    window 273 -> 259 ms (7.30 -> 7.15 s synced), 38.8 dB from the FP8-MLP default."""
+    if _QKV_KERNEL is not None:
+        return _QKV_KERNEL == "fp8"
+    return True
 
 
 class SPGatedMLP(nn.Module):
     """``GatedMLP``'s rank shard as [K, N] gate / up slices and the [N, K] down projection."""
 
-    def __init__(self, mlp, sp: _SP):
+    def __init__(self, mlp, sp: _SP, fp8: bool = False):
         super().__init__()
         fc1, fc2 = mlp.linear_fc1.weight, mlp.linear_fc2.weight  # [2 * inner, H] (gate then up), [H, inner]
         inner = fc1.shape[0] // 2
@@ -160,18 +238,28 @@ class SPGatedMLP(nn.Module):
             nn.Parameter(up[bounds[i]:bounds[i + 1]].T.contiguous(), requires_grad=False) for i in range(n))
         self.down = nn.Parameter(fc2.T.contiguous(), requires_grad=False)
         self._sp = sp
+        self.fp8 = None
+        if fp8:
+            from sglang_neuron.diffusion.models.vidu_s3.fp8_mlp import FP8Weights
+
+            self.fp8 = FP8Weights(gate.T, up.T, fc2.T)
+            # The BF16 copies are not used: their HBM back.
+            self.gates, self.ups, self.down = nn.ParameterList(), nn.ParameterList(), None
 
     def forward(self, x: Tensor) -> Tensor:
         sp = self._sp
         m = x.shape[-2]
         rows = x.reshape(m, x.shape[-1])
+        if self.fp8 is not None:
+            return _scatter(sp, self.fp8(_gather_rows(sp, rows)), m)
         if sp.compiler:
             gathered = _gather_rows(sp, rows)
             hidden = [torch.nn.functional.silu(gathered @ g) * (gathered @ u) for g, u in zip(self.gates, self.ups)]
             hidden = hidden[0] if len(hidden) == 1 else torch.cat(hidden, dim=-1)
             return _matmul_scatter(sp, hidden, self.down, m)
         swiglu = _kernel("allgather_swiglu")
-        hidden = [swiglu(rows, g, u, groups=sp.groups) for g, u in zip(self.gates, self.ups)]
+        ring = sp.ring_ranks()
+        hidden = [swiglu(rows, g, u, groups=sp.groups, ring_ranks=ring) for g, u in zip(self.gates, self.ups)]
         hidden = hidden[0] if len(hidden) == 1 else torch.cat(hidden, dim=-1)
         return _matmul_scatter(sp, hidden, self.down, m)
 
@@ -181,7 +269,7 @@ def _project_qkv(self, value: Tensor, projection, counts):
 
     sp = self._vidu_sp
     count = counts[dist.get_rank(self.cp_group)] if self.cp_group is not None else counts[0]
-    qkv = _gather_matmul(sp, value, projection.weight)[:count]
+    qkv = _gather_matmul(sp, value, projection.weight, projection.f8)[:count]
     qkv = qkv.unsqueeze(0).unflatten(-1, (self.heads, 3, self.head_dim)).permute(1, 2, 0, 3, 4)
     return sequence_to_heads(qkv, counts, self.cp_group)
 
@@ -209,7 +297,8 @@ def enable(model: nn.Module, tp) -> int:
         if isinstance(module, RefinerAttention):
             for name in ("x_qkv", "a_qkv"):
                 if getattr(module, name, None) is not None:
-                    setattr(module, name, SPProjection(getattr(module, name).weight, scatter=False))
+                    setattr(module, name, SPProjection(getattr(module, name).weight, scatter=False,
+                                                       fp8=name == "x_qkv" and qkv_fp8()))
             for name in ("x_proj", "a_proj"):
                 if getattr(module, name, None) is not None:
                     setattr(module, name, SPProjection(getattr(module, name).weight, scatter=True))
@@ -217,7 +306,7 @@ def enable(model: nn.Module, tp) -> int:
             module.project_qkv = _project_qkv.__get__(module)
             module.project_output = _project_output.__get__(module)
         elif isinstance(module, RefinerBlock):
-            module.x_mlp = SPGatedMLP(module.x_mlp, sp)
+            module.x_mlp = SPGatedMLP(module.x_mlp, sp, fp8=mlp_fp8())
             if getattr(module, "a_mlp", None) is not None:
                 module.a_mlp = SPGatedMLP(module.a_mlp, sp)
             blocks += 1

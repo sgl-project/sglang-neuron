@@ -60,6 +60,7 @@ import nki.language as nl
 
 from ..utils.kernel_assert import kernel_assert
 from ..utils.kernel_helpers import div_ceil
+from ..utils.nki_compat import PARTITION_STEP_ACCESS
 from ..moe.routed.moe_routed import _stack_skip_id
 from ..tkg_moe import LATENT_SIZE, NUM_EXPERTS, SITU_BETA, SITU_LINEAR_BETA, TOP_K
 
@@ -479,6 +480,18 @@ def build_dispatch_map(
         )
         last_row = _GPSIMD_STRIDE * (n_rows - 1) + 1
         for table, source, label in ((expert_tok, lists, "tok"), (expert_gate, gates, "gate")):
+            if not PARTITION_STEP_ACCESS:
+                # one DMA for each row: nki takes no partition step
+                for row in range(n_rows):
+                    table_stores.append(
+                        nisa.dma_copy(
+                            dst=table.ap(pattern=[[tokens, 1], [1, tokens]], offset=(first + row) * tokens),
+                            src=source[row * _GPSIMD_STRIDE : row * _GPSIMD_STRIDE + 1, 0:tokens],
+                            dge_mode=nisa.dge_mode.none,
+                            name=f"{tag}_{label}_store{row}",
+                        )
+                    )
+                continue
             table_stores.append(
                 nisa.dma_copy(
                     dst=table.ap(pattern=[[tokens, n_rows], [1, tokens]], offset=first * tokens),

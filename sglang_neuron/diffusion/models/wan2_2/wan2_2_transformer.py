@@ -4,7 +4,8 @@ WanTransformer3DModel for Neuron: the Wan2.2 DiT with TP, CP (context parallelis
 parallelism over the TP group.
 
 Raw nn.Parameter with weight loaders (no CPL/RPL modules); the condition embedder is diffusers'.
-BF16 only: there are no FP8 (ROW_MX) modules and no Cache-DiT phases.
+BF16, or with ``quantization="fp8"`` (Trn3) the blocks' QKV, attention output and FFN projections on
+FP8 weights quantized as they load (``quantization/wan_fp8_modules.py``). No Cache-DiT phases.
 
 CP self-attention runs the const-max ring NKI kernel (``ring_attention.ring_cp_self_attention``); where
 the kernel cannot run it falls back to all-gather K/V + flash, a capability check, not a setting.
@@ -88,23 +89,29 @@ logger = logging.getLogger(__name__)
 # Config
 # ===================================================================
 
-_SUPPORTED_QUANTIZATION = ("bf16",)
+_SUPPORTED_QUANTIZATION = ("bf16", "fp8")
 
 
-def _check_bf16_only(quantization: str | None, modules_to_not_convert) -> str:
-    """Return the quantization mode, which must be BF16 (``None`` or ``"bf16"``).
-
-    An FP8 (ROW_MX) checkpoint path is not implemented here, so its arguments are kept only to
-    reject them clearly.
-    """
+def _check_quantization(quantization: str | None, modules_to_not_convert) -> str:
+    """Return the quantization mode: ``"bf16"`` (``None`` or ``"bf16"``), or ``"fp8"`` (online FP8
+    projections, Trn3 only). ``modules_to_not_convert`` must be ``None``: FP8 converts every block's
+    QKV, attention output and FFN projections."""
     mode = (quantization or "bf16").lower()
     if mode not in _SUPPORTED_QUANTIZATION:
         raise ValueError(
             f"quantization={quantization!r} is not supported; the Neuron Wan2.2 DiT runs BF16 "
-            "(quantization=None or 'bf16')."
+            "(quantization=None or 'bf16') or, on Trn3, 'fp8'."
         )
     if modules_to_not_convert is not None:
-        raise ValueError("modules_to_not_convert is only valid with an FP8 quantization")
+        raise ValueError("modules_to_not_convert is not supported: FP8 converts every block")
+    if mode == "fp8":
+        from sglang_neuron.backend.stack import get_platform_target, normalize_target_family
+
+        family = normalize_target_family(get_platform_target())
+        if family != "trn3":
+            raise ValueError(
+                f"Wan2.2 FP8 runs its ROW_MX kernels on Trn3 only, got platform target {family!r}"
+            )
     return mode
 
 
@@ -150,8 +157,9 @@ def _shard_rope_freqs(freqs: torch.Tensor, lane: int, group: Any) -> torch.Tenso
 class WanConfig:
     """Configuration for WanTransformer3DModel.
 
-    ``quantization`` must be ``None`` or ``"bf16"`` (BF16 weights); ``modules_to_not_convert``
-    must be ``None``. Both stay so that configs which carry these keys still load.
+    ``quantization`` is ``None`` or ``"bf16"`` (BF16 weights), or ``"fp8"`` (Trn3: FP8 block
+    projections quantized from the BF16 checkpoint as it loads); ``modules_to_not_convert`` must be
+    ``None``.
 
     CP self-attention runs the ring-attention NKI kernel (see :func:`ring_cp_self_attention`),
     which keeps K/V local and rotates it around the CP group. Where the kernel cannot run at
@@ -184,6 +192,14 @@ class WanConfig:
 # ===================================================================
 
 
+@torch._dynamo.assume_constant_result
+def _odd_heads_on_trn3(num_heads: int) -> bool:
+    """Whether ``num_heads`` per rank is odd on Trn3, where the fused QKV kernel is inaccurate."""
+    from sglang_neuron.diffusion.platform import _platform_target
+
+    return num_heads % 2 == 1 and _platform_target() == "trn3"
+
+
 def _can_use_wan_bf16_fused_qkv(
     hidden: torch.Tensor,
     weight: torch.Tensor,
@@ -194,14 +210,20 @@ def _can_use_wan_bf16_fused_qkv(
     *,
     num_heads: int,
     head_dim: int,
+    odd_heads_fallback: bool = False,
 ) -> bool:
     """Capability gate for the BF16 fused QKV CTE kernel (projection + Q/K RMSNorm + RoPE).
 
     The kernel keeps one batch's per-token Q/K sum(x**2) in SBUF, so it takes batch one; Wan2.2
-    with CFG parallel 2 presents batch one to each CFG replica.
+    with CFG parallel 2 presents batch one to each CFG replica. ``odd_heads_fallback`` (the Wan2.2
+    DiT) takes the torch path for an odd head count per rank on Trn3.
     """
     if not can_run_kernel(hidden):
         return record_kernel_choice("wan_bf16_qkv", False, device_reason(hidden))
+    if odd_heads_fallback and _odd_heads_on_trn3(num_heads):
+        return record_kernel_choice(
+            "wan_bf16_qkv", False, "odd heads per rank on Trn3, a known defect", by_design=True
+        )
     if rotary_emb is None:
         return record_kernel_choice("wan_bf16_qkv", False, "no rotary embedding")
     if hidden.dtype != torch.bfloat16 or hidden.dim() != 3 or weight.dim() != 2 or bias.dim() != 1:
@@ -565,6 +587,7 @@ class WanSelfAttentionBF16Fused(WanSelfAttention):
             rotary_emb,
             num_heads=self.num_heads,
             head_dim=self.head_dim,
+            odd_heads_fallback=True,
         )
         cos_cache = sin_cache = None
         if rotary_emb is not None:
@@ -789,7 +812,8 @@ class WanCrossAttention(nn.Module):
 
 
 class WanTransformerBlock(nn.Module):
-    """Transformer block with self-attention, cross-attention, and FFN (BF16 leaves)."""
+    """Transformer block with self-attention, cross-attention, and FFN: BF16 leaves, or FP8 ones for
+    the ``quantization="fp8"`` that ``WanTransformer3DModel`` resolved."""
 
     def __init__(
         self,
@@ -805,11 +829,25 @@ class WanTransformerBlock(nn.Module):
     ):
         super().__init__()
         if modules_to_not_convert:
-            raise ValueError("modules_to_not_convert is only valid with an FP8 quantization")
-        _check_bf16_only(quantization, None)
-        self_attention_cls = WanSelfAttentionBF16Fused
-        cross_attention_cls = WanCrossAttention
-        feed_forward_cls = TPFeedForward
+            raise ValueError("modules_to_not_convert is not supported: FP8 converts every block")
+        if (quantization or "bf16") not in _SUPPORTED_QUANTIZATION:
+            raise ValueError(f"unsupported quantization mode {quantization!r}")
+        if quantization == "fp8":
+            from sglang_neuron.diffusion.quantization.wan_fp8_modules import (
+                WanCrossAttentionFP8,
+                WanFeedForwardFP8,
+                WanSelfAttentionFP8,
+            )
+
+            self_attention_cls = WanSelfAttentionFP8
+            cross_attention_cls = WanCrossAttentionFP8
+            feed_forward_cls = WanFeedForwardFP8
+            self._leaf_quant = "row"
+        else:
+            self_attention_cls = WanSelfAttentionBF16Fused
+            cross_attention_cls = WanCrossAttention
+            feed_forward_cls = TPFeedForward
+            self._leaf_quant = "none"
 
         head_dim = dim // num_heads
         self.norm1 = FP32LayerNorm(dim, eps, elementwise_affine=False)
@@ -888,6 +926,7 @@ class WanTransformerBlock(nn.Module):
             shift_msa,
             eps=self.norm1.eps,
             norm_type="layer_norm",
+            quant=self._leaf_quant,
         )
         attn1_out = self.attn1(norm_h, rotary_emb)
 
@@ -909,6 +948,7 @@ class WanTransformerBlock(nn.Module):
             norm2_b,
             eps=norm2_eps,
             norm_type=norm2_type,
+            quant=self._leaf_quant,
             residual=hidden_states,
             gate=gate_msa,
         )
@@ -926,6 +966,7 @@ class WanTransformerBlock(nn.Module):
             c_shift_msa,
             eps=self.norm3.eps,
             norm_type="layer_norm",
+            quant=self._leaf_quant,
             residual=hidden_states,
             gate=None,
         )
@@ -973,7 +1014,7 @@ class WanTransformer3DModel(nn.Module):
         tp_sequence_parallel=False,
     ):
         super().__init__()
-        self._quantization_mode = _check_bf16_only(quantization, modules_to_not_convert)
+        self._quantization_mode = _check_quantization(quantization, modules_to_not_convert)
 
         self.config = WanConfig(
             patch_size=patch_size,
@@ -1089,6 +1130,10 @@ class WanTransformer3DModel(nn.Module):
         so the first-step DiT graph projects them once and the steady-state graph reuses
         them for every later step.
         """
+        if self._quantization_mode == "fp8":
+            from sglang_neuron.diffusion.quantization.row_mx_kernels import row_quantize_packed
+
+            encoder_context = row_quantize_packed(encoder_context)
         kv_cache: list[torch.Tensor] = []
         for block in self._wan_blocks:
             kv_cache.extend(block.attn2.project_kv(encoder_context))
@@ -1344,6 +1389,9 @@ class WanTransformer3DModel(nn.Module):
             mappings[f"blocks.{i}.ffn.up_proj_bias"] = f"blocks.{i}.ffn.net.0.proj.bias"
             mappings[f"blocks.{i}.ffn.down_proj_weight"] = f"blocks.{i}.ffn.net.2.weight"
             mappings[f"blocks.{i}.ffn.down_proj_bias"] = f"blocks.{i}.ffn.net.2.bias"
+        for name, _ in self.named_parameters():
+            if name.endswith("_proj_scale"):
+                mappings[name] = mappings[name.removesuffix("scale") + "weight"]
 
         checkpoint = SafetensorsCheckpoint(model_name_or_path)
         logged_casts: set = set()

@@ -792,9 +792,9 @@ that deadline: every rank expires the flush at the same iteration, flushing if i
 ### Idle DP ranks
 
 Under DP attention every rank must meet the same collectives, so a rank without requests runs a dummy step of the
-group's phase and bucket that reads and writes only SGLang's reserved page 0 (`plan_step`, `run_idle`). Its inputs,
-and why a decode dummy carries a 1,024-token context, are in [A DP-attention decode: the DP
-identity](parallelism.md#a-dp-attention-decode-the-dp-identity). How the dummy completes depends on the role:
+group's phase and bucket that reads and writes only SGLang's reserved page 0 (`plan_step`, `run_idle`): a decode
+dummy is a one-token row on block 0 ([Page 0 and padding](runtime.md#page-0-and-padding)). How the dummy completes
+depends on the role:
 
 - **A DP-attention decode** (`async_idle_completion`) keeps the dummy's outputs pending like a real step's and sends
   its result through SGLang's result queue. The dummy therefore completes, reports a failure and releases its inputs at

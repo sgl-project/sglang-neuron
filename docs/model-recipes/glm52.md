@@ -8,7 +8,7 @@ sampler in one program a step, with multi-token prediction inside it. Both roles
 NeuronCore (LNC1). The model is in `sglang_neuron/models/glm52/`, the vendored kernels in `sglang_neuron/models/glm52/kernels/`
 (their [provenance](../../sglang_neuron/models/glm52/kernels/PROVENANCE.md)).
 
-Both roles run on the released Neuron SDK 2.33.0 and nothing else: the launch refuses another compiler, NKI, runtime
+Both roles run on the pinned Neuron SDK 2.34.1 and nothing else: the launch refuses another compiler, NKI, runtime
 or collectives build ([The toolchain](#the-toolchain)).
 
 ## Terms
@@ -293,9 +293,11 @@ the slot each request takes (`[glm52] request <rid> takes GK slot <s>`).
 
 ## The toolchain
 
-The release runs on the pinned Neuron SDK 2.33.0 only (`sglang_neuron/release/neuron_sdk.toml`, every package with its
+The release runs on the pinned Neuron SDK 2.34.1 only (`sglang_neuron/release/neuron_sdk.toml`, every package with its
 published URL and sha256; [the validated release](../getting-started/setup-guide.md#the-validated-release)):
-neuronx-cc `2.28.7631.0+8f7b0cf5`, nki `0.7.0+37713544100.gfede04bb`, runtime `2.35.30.0`, collectives `2.35.43.0`.
+neuronx-cc `2.29.40821.0+49bd17bc` (one version on both architectures), nki `0.8.1+48175565016.gc1567cff`,
+runtime `2.36.47.0`, collectives `2.36.15.0`.
+The [measured](#measured) numbers are from SDK 2.33.0.
 
 A prefill or decode launch refuses any other neuronx-cc, nki, runtime or collectives build, naming the pinned package
 (`release_problems` in `sglang_neuron/models/glm52/launch.py`), and a launch environment that points the runtime at
@@ -348,7 +350,8 @@ with the checkpoint at `/models` and the weight stores and compile caches on per
 [example](../../examples/glm52/) has the 1M decode behind a PP4 or PP16 prefill as scripts, and
 [examples/README.md](../../examples/README.md#run-a-model) gives the order to run them. In the container:
 
-- Keep models, weight stores and caches out of `/workspace`, where the base image installs torch-neuronx.
+- Keep models, weight stores and caches out of `/workspace`, where an image built with `docker/build.sh` has
+  torch-neuronx installed.
 - The OpenAI Responses API (`/v1/responses`) is unavailable: SGLang's runtime set pins `openai==2.6.1`, which lacks the
   types SGLang's Responses server imports, so the server logs that it disabled the route at launch.
   `/v1/chat/completions`, `/v1/completions` and `/generate` serve as usual.

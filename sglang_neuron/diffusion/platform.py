@@ -268,6 +268,10 @@ class NeuronDiffusionPlatform(Platform):
         _refuse_disaggregation(server_args)
         _refuse_unserved_server_args(server_args)
         _apply_env_profiles(getattr(server_args, "model_path", None))
+        # The workers' host copies run on torch-neuronx's side stream, as the LLM schedulers' do.
+        from sglang_neuron.platform import enable_streams
+
+        enable_streams()
         _limit_launcher_threads(int(getattr(server_args, "tp_size", None) or 1))
         for name in _UNSUPPORTED_SERVER_ARGS:
             if hasattr(server_args, name):

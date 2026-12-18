@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""This environment's Neuron SDK against the pin, file by file (``tools/neuron_release.py check [--quick]``).
+"""This environment's Neuron SDK against the pin, file by file (``tools/neuron_release.py check [--quick] [--pin
+<file>]``).
 
-:func:`run` prints one line per part, ``ok`` or what differs, and returns 1 if any part differs: neuronx-cc and nki by
-version, RECORD digest and (unless quick) every file's hash; the runtime and collectives libraries by the file each
-soname resolves to; neuron-ls by version and hash; torch-neuronx by its release line. The host driver and the
-deviations are printed for information. Run it with the launch's PATH, PYTHONPATH and LD_LIBRARY_PATH; it imports
-neither torch nor torch-neuronx, so it can run beside a server."""
+:func:`run` checks against this machine's packaged release pin, or against a validation stack's manifest (``--pin``),
+equally strictly. Its first line names what it checks, a release or a validation stack; then it prints one line per
+part, ``ok`` or what differs, and returns 1 if any part differs: the machine's architecture against the pin's;
+neuronx-cc and nki by version, RECORD digest and (unless quick) every file's hash; the runtime and collectives libraries
+by the file each soname resolves to; neuron-ls by version and hash; torch-neuronx by its release line, or a stack's by
+its build; and the aws-neuronx packages dpkg has installed, each at the pin's version where the pin names it, none held
+at a version the pin does not name and, against a release, none a debug or pre-release build (on a system without dpkg
+the line says so). So on a Debian system a host that keeps another runtime installed and puts the pinned one first on
+LD_LIBRARY_PATH launches, but fails the check. The host driver and the deviations are printed for information. Run it
+with the launch's PATH, PYTHONPATH and LD_LIBRARY_PATH; it imports neither torch nor torch-neuronx, so it can
+run beside a server."""
 
 from __future__ import annotations
 
@@ -23,6 +30,8 @@ from sglang_neuron.release import neuron_sdk
 DRIVER_VERSION_FILE = "/sys/module/neuron/version"
 # how long a program has to answer --version
 VERSION_TIMEOUT_S = 60
+# the Neuron packages the installed-package check lists
+NEURON_DEBS = "aws-neuronx-*"
 
 
 def file_sha256(path: str) -> str:
@@ -73,8 +82,8 @@ def check_wheel(wheel: neuron_sdk.Wheel, quick: bool, dist=None) -> list:
         return problems + [f"{wheel.name}'s RECORD lists no .dist-info/RECORD entry, so its files cannot be "
                            "identified"]
     if neuron_sdk.content_digest(rows, dist_info) != wheel.content:
-        problems.append(f"{wheel.name}'s installed files are not the pinned wheel's ({wheel.url}): their RECORD "
-                        "entries differ")
+        problems.append(f"{wheel.name}'s installed files are not the pinned wheel's ({neuron_sdk.origin(wheel)}): "
+                        "their RECORD entries differ")
     if not quick:
         site = str(dist.locate_file(""))
         changed = [path for path, digest in neuron_sdk.wheel_entries(rows, dist_info)
@@ -86,10 +95,10 @@ def check_wheel(wheel: neuron_sdk.Wheel, quick: bool, dist=None) -> list:
     return problems
 
 
-def check_runtime(deb: neuron_sdk.Deb, environ: Mapping[str, str], release: str) -> list:
-    """The differences of the library ``deb`` provides, as ``environ`` resolves it, from the pin: its version
+def check_runtime(deb: neuron_sdk.Deb, environ: Mapping[str, str], sdk: neuron_sdk.Pin) -> list:
+    """The differences of the library ``deb`` provides, as ``environ`` resolves it, from the pin ``sdk``: its version
     (neuron_sdk.library_problem) and each pinned library file of the package in the directory it resolves to."""
-    problem = neuron_sdk.library_problem(deb, environ, release)
+    problem = neuron_sdk.library_problem(deb, environ, sdk)
     path = neuron_sdk.resolve_library(deb.library, environ)
     problems = [problem] if problem else []
     if path is None:
@@ -138,6 +147,51 @@ def deviation_note(deviation: neuron_sdk.Deviation, paths: Optional[list] = None
     return f"{', '.join(found) or 'not installed'} here; the hardware gates ran {deviation.version}"
 
 
+# the architecture of this machine as a pin names it (neuron_sdk.machine_arch), looked up here so a test can stand in
+machine_arch = neuron_sdk.machine_arch
+
+
+def check_arch(sdk: neuron_sdk.Pin, machine: Optional[str] = None) -> list:
+    """[] when this machine (machine_arch) is of the architecture the pin's files are for, else the problem."""
+    found = machine_arch(machine)
+    return [] if found == sdk.arch else [f"this machine is {found}, and the pin's files are {sdk.arch}'s"]
+
+
+def check_installed_debs(sdk: neuron_sdk.Pin, environ: Mapping[str, str]) -> Optional[list]:
+    """The problems of the aws-neuronx packages dpkg has installed ([] for none): a package the pin names at another
+    version; against a release, a debug or pre-release build of any package (neuron_sdk.UNRELEASED_VERSION), which no
+    release ships under any name; and a package held (apt-mark hold) at a version the pin does not name, as such a
+    build installed by hand is. The host's driver is left to the driver line. None on a system without dpkg-query on
+    PATH."""
+    found = shutil.which("dpkg-query", path=environ.get("PATH"))
+    if found is None:
+        return None
+    try:
+        done = subprocess.run([found, "-W", "-f=${Package}\t${Version}\t${db:Status-Abbrev}\n", NEURON_DEBS],
+                              capture_output=True, text=True, timeout=VERSION_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return [f"{found} did not finish in {VERSION_TIMEOUT_S} s"]
+    except OSError as error:
+        return [f"{found} cannot run ({error})"]
+    # 1: no package matches, which is no problem
+    if done.returncode not in (0, 1):
+        return [f"{found} failed (status {done.returncode}): {done.stderr.strip()}"]
+    problems = []
+    for line in done.stdout.splitlines():
+        name, version, status = line.split("\t")
+        # not installed, or only its configuration files are left; or the host's driver, which the driver line reports
+        if status[1:2] in ("n", "c") or name == sdk.driver.name:
+            continue
+        pinned = sdk.debs.get(name)
+        if pinned is not None and version != pinned.version:
+            problems.append(f"{name} {version} is installed, not {pinned.version}")
+        elif sdk.is_release and neuron_sdk.UNRELEASED_VERSION.search(version):
+            problems.append(f"{name} {version} is a debug or pre-release build, which no release ships")
+        if status[:1] == "h" and (pinned is None or version != pinned.version):
+            problems.append(f"{name} {version} is held, and the pin names no such build")
+    return problems
+
+
 def driver_version(path: str = DRIVER_VERSION_FILE) -> Optional[str]:
     try:
         with open(path) as f:
@@ -146,25 +200,32 @@ def driver_version(path: str = DRIVER_VERSION_FILE) -> Optional[str]:
         return None
 
 
-def run(quick: bool = False) -> int:
-    """Check every part of the pin and print the result; 1 if any part differs. ``quick`` skips hashing every
-    installed file of the wheels."""
-    sdk = neuron_sdk.pin()
+def run(quick: bool = False, sdk: Optional[neuron_sdk.Pin] = None) -> int:
+    """Check every part of ``sdk`` (a validation stack's manifest, neuron_sdk.load; the packaged release pin when None)
+    and print the result; 1 if any part differs. ``quick`` skips hashing every installed file of the wheels."""
+    sdk = sdk or neuron_sdk.pin()
     environ = os.environ
-    print(f"{sdk.release}: {sdk.image_reference}@{sdk.image_digest}")
-    results = []
+    kind = "release" if sdk.is_release else "validation stack, not a release"
+    print(f"{sdk.release} ({kind}): {sdk.image_reference}@{sdk.image_digest}")
+    results = [(f"arch {sdk.arch}", check_arch(sdk))]
     for wheel in sdk.wheels.values():
         results.append((f"{wheel.name} {wheel.version}", check_wheel(wheel, quick)))
     for deb in sdk.debs.values():
         problems = []
         if deb.library:
-            problems += check_runtime(deb, environ, sdk.release)
+            problems += check_runtime(deb, environ, sdk)
         if deb.program:
             problems += check_program(deb, environ)
         results.append((f"{deb.name} {deb.version}", problems))
-    results.append((f"torch-neuronx {sdk.torch_neuronx_line}", neuron_sdk.torch_neuronx_problems(sdk)))
+    torch_neuronx = sdk.torch_neuronx_line if sdk.is_release else sdk.torch_neuronx_build
+    results.append((f"torch-neuronx {torch_neuronx}", neuron_sdk.torch_neuronx_problems(sdk)))
+    installed = check_installed_debs(sdk, environ)
+    if installed is not None:
+        results.append((f"installed {NEURON_DEBS} packages", installed))
     for name, problems in results:
         print(f"  {name}: " + ("ok" if not problems else "; ".join(problems)))
+    if installed is None:
+        print(f"  installed {NEURON_DEBS} packages: not a Debian system: debs not checked")
     for deviation in sdk.deviations.values():
         print(f"  {deviation.name} (information): {deviation_note(deviation)}")
     driver = driver_version()

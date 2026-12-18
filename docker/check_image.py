@@ -5,7 +5,7 @@ Run inside the image, with this checkout mounted (the Dockerfile's build-time ch
 (the QA image), offline. Nothing here needs a Neuron device: on a host without one (a docker build) it sets
 NO_DEVICE_ENV first, so torch-neuronx imports without starting its device backend.
 
-    python3 docker/check_image.py --sglang-commit <sha> --runtime-requirements <file>
+    python3 docker/check_image.py --sglang-commit <sha> --runtime-requirements <file> [--pin <file>]
 
 It checks:
 1. SGLang and the plugin are installed packages (not a source tree on the path), SGLang at the pinned commit, and the
@@ -20,7 +20,8 @@ It checks:
 5. every installed requirement holds but the two known ones (PIP_CHECK_KNOWN), and SGLang's runtime set holds;
 6. SGLang's serving modules import, SGLang Diffusion's and the plugin's diffusion pipelines included
    (tools/import_sglang_entrypoints.py --diffusion);
-7. the Neuron SDK parts match the release pin and the installed plugin passes the source guard (tools/neuron_release.py);
+7. the Neuron SDK parts match the release pin, or the validation stack's manifest --pin names, and the installed plugin
+   passes the source guard (tools/neuron_release.py);
 8. LD_LIBRARY_PATH has no empty entry;
 9. /opt/sglang-neuron holds the checkout's public part (PUBLIC_REPO) byte for byte, root-owned and writable by root
    only, with nothing else there (the QA image's checkout aside), and its sglang_neuron/ is the installed package: the
@@ -29,7 +30,6 @@ Exit status 0 when every check passes, 1 otherwise.
 """
 import argparse
 import hashlib
-import importlib
 import importlib.metadata as md
 import os
 import stat
@@ -43,13 +43,13 @@ NIXL_NAMES_SEEN_ON_PYPI = {"nixl", "nixl-cu12", "nixl-cu13"}
 NIXL_VERSION = "1.5.0"  # tools/build_nixl.sh's release
 # the repository's public part, which the public image ships beside the install at its repository paths (docker/
 # Dockerfile's public stage; the gate allows nothing else under /opt/sglang-neuron there): files, directories and
-# patterns of files, relative to the checkout. Not tests/, docker/, scripts/, the NIXL series' tests or other tools.
+# patterns of files, relative to the checkout. Not docker/, scripts/ or other tools.
 PUBLIC_REPO_ROOT = Path("/opt/sglang-neuron")
 PUBLIC_REPO = ("README.md", "LICENSE", "pyproject.toml", "docs", "examples", "sglang_neuron", "patches/nixl/README.md",
                "patches/nixl/*.patch", "tools/glm52/build_latent_store.py")
 # pip check lines the image is built to have: SGLang's pyproject pins the CUDA stack, which the plugin replaces with
 # SGLang's runtime set (checked on its own below); and NIXL's meta package names both its CUDA 12 and CUDA 13 builds
-# without a marker, while it imports the one that matches torch (here nixl-cu13), as upstream publishes it
+# without a marker, while it imports the one installed here (nixl-cu13), as upstream publishes it
 PIP_CHECK_KNOWN = ("sglang ", f"nixl {NIXL_VERSION} requires nixl-cu12, which is not installed.")
 # torch-neuronx without a device: no backend autoload, and the target it would otherwise read from the device
 NO_DEVICE_ENV = {"TORCH_DEVICE_BACKEND_AUTOLOAD": "0", "NEURON_PLATFORM_TARGET_OVERRIDE": "trn3",
@@ -209,31 +209,23 @@ def source_pins() -> None:
                "torch.distributed.init_process_group": torch.distributed.init_process_group}
     for name, sources in torch_pins.SOURCES.items():
         check(f"pinned source {name}", torch_pins.source_md5_or_empty(wrapped[name]) in sources)
-    # the build the executor binding cache and the direct submit were written for, or torch-neuronx 2.14.3.1's
-    # (Neuron SDK 2.34.0), whose sources they also hold (their _SOURCES_2_14_3_1)
     for name, want in executor_cache._SOURCES.items():
-        check(f"pinned source Executor.{name}", torch_pins.source_md5_or_empty(Executor.__dict__.get(name))
-              in (want, executor_cache._SOURCES_2_14_3_1[name]))
+        check(f"pinned source Executor.{name}", torch_pins.source_md5_or_empty(Executor.__dict__.get(name)) == want)
     found = {"NeuronOutputCode.__call__": cache_artifact.NeuronOutputCode.__dict__.get("__call__"),
              "neuron_backend_fx_compiler": backend.neuron_backend_fx_compiler}
     for name, want in direct_submit._SOURCES.items():
-        check(f"pinned source {name}", torch_pins.source_md5_or_empty(found[name])
-              in (want, direct_submit._SOURCES_2_14_3_1[name]))
+        check(f"pinned source {name}", torch_pins.source_md5_or_empty(found[name]) == want)
 
 
 def nixl() -> None:
+    from sglang_neuron.distributed import nixl_build
     from sglang_neuron.distributed.pp_seam import loaded_plugin_drops_failed_notifications
     from sglang_neuron.models.kimi_k3.launch import nixl_problems
 
-    import torch
-
-    from sglang_neuron.disaggregation.nixl_backend import nixl_backend_module
-
-    variant = nixl_backend_module(torch.version.cuda).replace("_", "-")
     dists = sorted((d.metadata["Name"].lower(), d.version) for d in md.distributions()
                    if (d.metadata["Name"] or "").lower() in NIXL_NAMES_SEEN_ON_PYPI)
-    check(f"NIXL is installed once: the patched build's nixl and {variant} {NIXL_VERSION}",
-          dists == sorted([("nixl", NIXL_VERSION), (variant, NIXL_VERSION)]), dists)
+    check(f"NIXL is installed once: the patched build's nixl and {nixl_build.DISTRIBUTION} {NIXL_VERSION}",
+          dists == sorted([("nixl", NIXL_VERSION), (nixl_build.DISTRIBUTION, NIXL_VERSION)]), dists)
     # tools/build_nixl.sh installs its wheel by name, so no build directory reaches the image's metadata
     recorded = sorted(d.metadata["Name"] for d in md.distributions()
                       if (d.metadata["Name"] or "").lower() in NIXL_NAMES_SEEN_ON_PYPI and d.read_text("direct_url.json"))
@@ -252,7 +244,7 @@ def nixl() -> None:
     from sglang_neuron.disaggregation import _set_nixl_progress_delay
 
     _set_nixl_progress_delay(250)  # what a PD role does at launch: wraps the NIXL binding's agent
-    api = importlib.import_module(f"{variant.replace('-', '_')}._api")
+    api = nixl_build.api()
     check("the PD launch's NIXL hook wraps the patched binding", getattr(api.nixlBind, "_neuron_progress_delay", False),
           api.__file__)
 
@@ -311,6 +303,8 @@ def main() -> int:
                         help="the sglang-neuron checkout the image was built from (default: this file's)")
     parser.add_argument("--runtime-requirements", type=Path, required=True,
                         help="SGLang's runtime set the image installed (tools/sglang_runtime_requirements.py's output)")
+    parser.add_argument("--pin", type=Path, help="the validation stack's manifest the image is built on (default: "
+                                                 "the packaged release pin)")
     args = parser.parse_args()
     if not Path("/dev/neuron0").exists():
         for name, value in NO_DEVICE_ENV.items():
@@ -327,7 +321,9 @@ def main() -> int:
     section("the environment", environment)
     run_tool("SGLang's serving modules import",
              [str(args.checkout / "tools/import_sglang_entrypoints.py"), "--diffusion"])
-    run_tool("the Neuron SDK parts match the release pin", [str(args.checkout / "tools/neuron_release.py"), "check"])
+    pin = ["--pin", str(args.pin)] if args.pin else []
+    run_tool(f"the Neuron SDK parts match {args.pin or 'the release pin'}",
+             [str(args.checkout / "tools/neuron_release.py"), "check", *pin])
     if root is not None:
         run_tool("the installed plugin passes the source guard",
                  [str(args.checkout / "tools/neuron_release.py"), "guard", "source", str(root)])

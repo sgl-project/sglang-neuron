@@ -3,7 +3,8 @@
 
 Each copy under sglang_neuron/models/kimi_k3/kernels/ (``prefill/``, ``decode/``) is a fork of Kimi-K3 NKI kernels,
 maintained there (PROVENANCE.md there lists every edit). A copy's ``MANIFEST.json`` records the sha256 of each of its
-files, so an edit that is not also recorded there fails ``--check`` instead of reaching a NEFF unnoticed. The repository keeps these records beside the kernels; the wheel ships none of them.
+files, so an edit that is not also recorded there fails ``--check`` instead of reaching a NEFF unnoticed. The
+repository keeps these records beside the kernels; the wheel ships none of them.
 After an intended edit, list it in PROVENANCE.md and rewrite the manifest:
 
     python tools/kimi_k3/kernel_manifests.py --write decode

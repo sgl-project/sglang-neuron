@@ -5,8 +5,8 @@
 Disaggregated serving, also called PD (prefill-decode) serving, splits a request between two SGLang servers. A prefill
 server computes the prompt's KV cache and its first token, and writes the KV straight into a decode server's KV pool
 with NIXL WRITEs over EFA. The decode server generates the rest of the answer. A deployment runs any number of prefill
-and decode servers (xPyD: x prefill servers, y decode servers), each on one node with its own parallel layout (a Kimi-K3
-decode spans two nodes, in the layout its model declares). A balancer in front sends every request to one prefill server
+and decode servers (xPyD: x prefill servers, y decode servers), each on one node with its own parallel layout (the
+decodes of Kimi-K3 and GPT-OSS span two nodes, each in the layout its model declares). A balancer in front sends every request to one prefill server
 and one decode server at the same time.
 
 On Trainium the split pays off in four ways:
@@ -139,7 +139,9 @@ ranks already keep every host core busy; the longer pause delays a request's KV 
 Python wrapper creates agents without a pause, which would leave each rank's progress thread spinning on a host core
 beside the threads that drive the device.
 Each rank's `FI_EFA_IFACE` is set to its Neuron device's EFA interface unless the launch sets it. If the lookup fails,
-the rank logs a warning and transfers without that affinity (`sglang_neuron/model_executor/runtime_init.py`).
+the rank logs a warning and transfers without that affinity (`sglang_neuron/model_executor/runtime_init.py`). On a Trn3
+Gen2 host (trn3en.24xlarge) each chip has an EFA device of its own, which the table pairs it with
+(`sglang_neuron/utils/hardware_config.py`).
 
 ## Request flow
 
@@ -409,11 +411,12 @@ table with every request.
 `tools/build_nixl.sh` builds it: it takes NIXL's `release/1.5.0` at the commit the PyPI 1.5.0 wheels were built from and
 applies the series. It checks the patched tree against a pinned one, builds one wheel with only the LIBFABRIC plugin and
 without etcd, and installs it with the pinned `nixl` 1.5.0 meta wheel
-([NIXL patches](../../patches/nixl/README.md#building) has the inputs, the steps and the checks). NIXL's meta package
-imports the module `nixl_cu<N>`, where N is the CUDA major version the container's torch reports, so the script gives
-the wheel that name although the wheel links no CUDA. The plugin's progress-delay hook imports the same module, so a PD
-launch in an environment without it stops at hook registration. The processes the launch starts exit with
-"sglang_neuron: runtime registration failed (ModuleNotFoundError: No module named 'nixl_cu<N>')".
+([NIXL patches](../../patches/nixl/README.md#building) has the inputs, the steps and the checks). The wheel is named
+`nixl_cu13` although it links no CUDA: NIXL's meta package imports that module under a CUDA 13 torch and, as its first
+fallback, under a CPU torch, so one name serves every base (`sglang_neuron/distributed/nixl_build.py`). The plugin's
+progress-delay hook imports the same module, so a PD launch in an environment without it stops at hook registration.
+The processes the launch starts exit with
+"sglang_neuron: runtime registration failed (ModuleNotFoundError: No module named 'nixl_cu13')".
 
 ```bash
 NIXL_WHEELS=<dir> [NIXL_PACKAGECACHE=<dir>] [NIXL_REPO=<url or path>] bash tools/build_nixl.sh <out dir>
@@ -919,8 +922,8 @@ with none or without it").
 | `--disaggregation-decode-retraction-backup` | `none` | decode | the Neuron KV pool keeps no host copy; `cpu_tensor` and `host_pool` are refused |
 
 A transfer backend other than `nixl` (but `fake` on a decode measured alone), and `--nnodes` above 1 outside a decode
-layout that the model declares (Kimi-K3's two-node decode), are refused. Both roles start the Neuron runtime with the
-DMA settings their graphs were validated with, unless the launch sets them
+layout that the model declares (the two-node decodes of Kimi-K3 and GPT-OSS), are refused. Both roles start the Neuron
+runtime with the DMA settings their graphs were validated with, unless the launch sets them
 ([Neuron runtime defaults](../guides/reference-configuration.md#neuron-runtime-defaults)).
 
 ### Timeouts and intervals
@@ -956,6 +959,11 @@ Every model in the catalog is tested disaggregated, all prefill on one node and 
   EP128) on the decode node's 128 physical cores; and
   one prefill server of two pipeline stages of 18 layers, each TP8 EP8, in front of the DP-attention decode and in
   front of a decode of the same two stages ([Pipeline parallelism](pipeline-parallelism.md)).
+- Qwen3-8B and GPT-OSS-120B on Trn3 Gen2 nodes: Qwen3-8B in its trn3 layout on two; GPT-OSS on two, one prefill server
+  of four TP4 EP2 replicas in front of one decode server of two DP-attention replicas (attention TP8, TP16, EP16) or of
+  one TP16 EP16 replica without DP attention, and on three, the same prefill in front of one decode server over two
+  nodes, TP32 EP32 with four DP-attention replicas of attention TP8 (the layout GPT-OSS's `ModelSpec.decode_layouts`
+  declares).
 - GLM-5.2 on two trn3 nodes: one prefill server of four TP32 EP32 or sixteen TP8 EP8 pipeline stages in front of its
   giga-kernel decode of TP128 EP128 ([GLM-5.2](../model-recipes/glm52.md)).
 - Qwen3.5 on two trn3 nodes: one prefill server of TP128 with eight DP-attention replicas (attention TP 16, EP128) on
@@ -995,8 +1003,8 @@ The rest of a model's onboarding is in [Onboarding a model](../model-dev/onboard
 ## Limitations
 
 - Each server runs on one node, except a decode in a multi-node layout that its model declares
-  (`ModelSpec.decode_layouts`: Kimi-K3's two-node decode). Every other prefill or decode server over several nodes is
-  refused.
+  (`ModelSpec.decode_layouts`: the two-node decodes of Kimi-K3 and GPT-OSS). Every other prefill or decode server over
+  several nodes is refused.
 - A prefill whose page size, KV dtype or published KV layout differs from the decode's stops the decode server at the
   first request that names it. This is SGLang's check, which raises in the scheduler loop.
 - SGLang refuses `--disaggregation-decode-allocation-policy prefill_complete` with any transfer backend but Mooncake,

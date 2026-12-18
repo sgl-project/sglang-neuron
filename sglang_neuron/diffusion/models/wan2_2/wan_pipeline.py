@@ -16,7 +16,10 @@ The Neuron pipelines run Wan2.2 A14B BF16 checkpoints only (two experts and a ``
 in ``model_index.json``, no ``quantization_config``). SGLang picks a pipeline by
 ``model_index.json``'s ``_class_name``, which every Wan checkpoint shares, so every ``WanPipeline``
 / ``WanImageToVideoPipeline`` checkpoint reaches them; any other one (Wan2.1, Wan2.2 TI2V-5B, a
-quantized export) is refused when the pipeline is constructed, before anything loads.
+quantized export) is refused when the pipeline is constructed, before anything loads. On Trn3,
+``--quantization fp8`` (or ``--transformer-quantization`` / ``--transformer-2-quantization`` for one
+expert) runs the T2V DiT's block projections on FP8 weights that quantize from the BF16 checkpoint as
+it loads.
 
 Defaults follow the reference pipeline the goldens were made with, not SGLang's (``NeuronWan22*``
 configs below): flow shift 5.0 (SGLang's T2V default is 12.0), guidance 5.0 for both experts, and
@@ -50,6 +53,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBa
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 
 from sglang_neuron.diffusion.models.wan2_2.checkpoint import is_wan22_a14b
+from sglang_neuron.diffusion.quantization.components import dit_quantizations
 from sglang_neuron.diffusion.output import to_golden_frames, to_output_video
 
 logger = logging.getLogger(__name__)
@@ -470,6 +474,7 @@ class _NeuronWanPipelineBase(ComposedPipelineBase):
     hf_model_paths: tuple[str, ...] = ()
 
     def __new__(cls, model_path: str, server_args, *args, **kwargs):
+        cls.dit_quantization(server_args)
         if not is_wan22_a14b(model_path, cls.pipeline_name):
             raise ValueError(
                 f"{model_path} is not a Wan2.2 A14B {cls.pipeline_name} checkpoint with BF16 "
@@ -522,6 +527,7 @@ class _NeuronWanPipelineBase(ComposedPipelineBase):
                 dtype=torch.bfloat16,
                 vae_patch_parallel_size=vae_patch_parallel_size,
                 boundary_ratio=boundary_ratio,
+                quantization=self.dit_quantization(server_args),
             )
             model.load_weights()
         finally:
@@ -546,6 +552,25 @@ class _NeuronWanPipelineBase(ComposedPipelineBase):
         )
         runtime.freeze_gc_heap()
         return {"neuron_wan": model}
+
+    @classmethod
+    def dit_quantization(cls, server_args) -> dict[str, str | None]:
+        """Each expert's quantization (``transformer``, ``transformer_2``), resolved as SGLang's
+        transformer loader resolves it. Only ``fp8`` is quantized, for T2V; I2V, ignored layers
+        and other components' quantization are refused."""
+        resolved = dit_quantizations(server_args, "Wan2.2", ("transformer", "transformer_2"))
+        for name, (method, ignored) in resolved.items():
+            if ignored:
+                raise ValueError(
+                    f"Wan2.2 on Neuron takes no ignored layers, got {ignored} for {name}"
+                )
+            if method is None:
+                continue
+            if method != "fp8":
+                raise ValueError(f"Wan2.2 on Neuron quantizes fp8 only, got {method!r} for {name}")
+            if cls.i2v:
+                raise ValueError(f"Wan2.2 I2V on Neuron runs BF16 only, got fp8 for {name}")
+        return {name: method for name, (method, _) in resolved.items()}
 
     @classmethod
     def vae_patch_parallel_size(cls, server_args, world: int) -> tuple[int, str]:

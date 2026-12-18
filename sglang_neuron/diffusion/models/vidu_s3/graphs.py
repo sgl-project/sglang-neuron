@@ -162,6 +162,8 @@ def install() -> None:
 
     def graph_forward_with_positions(self, state, audio_ref, positions):
         method = sp_refiner.forward_with_positions if hasattr(self, "_vidu_sp") else forward_with_positions
+        if hasattr(self, "_vidu_sp"):
+            self._vidu_sp.stamp_rank(state.device)  # in eager: made inside the trace, it fails the next call's guards
         return _compiled(self, "_neuron_forward_graph", method, REFINER_COMPILER_ARGS)(state, audio_ref, positions)
 
     from sglang.multimodal_gen.runtime.models.dits.vidu_s3 import mini

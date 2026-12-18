@@ -15,8 +15,7 @@
 """Give the Kimi-K3 kernels the Trn2 / Trn3 differences they branch on.
 
 Call these functions only while a kernel is traced: they read the target of the trace with
-``nisa.get_nc_version()``. Trn2 is NeuronCore-v3 (``gen3``); Trn3 is NeuronCore-v4 (``gen4``, Trn3 and
-Trn3 pre-production). Other generations are refused.
+``nisa.get_nc_version()``. Trn2 is NeuronCore-v3 (``gen3``); Trn3 is NeuronCore-v4 (``gen4``, Trn3). Other generations are refused.
 
 A kernel keeps its Trn3 code as it is and puts a Trn2 change behind ``is_trn2()``, so that the Trn3
 programs do not change. ``dma_priority`` gives the Trn3 call ``priority`` as given, so its keyword arguments do not

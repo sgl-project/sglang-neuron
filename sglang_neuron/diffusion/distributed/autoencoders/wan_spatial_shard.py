@@ -15,8 +15,9 @@ boundary exact:
   3x3) first exchanges a 1-pixel halo with its neighbours in two all-gathers:
   width, then height on the width-padded tensor, so the corners arrive without a
   third exchange. Ranks on the frame border pad with zeros, which is exactly the
-  convolution's own zero padding. The decoder and the encoder gather over the
-  whole group, so every rank's graph names the same process group;
+  convolution's own zero padding. The width exchange gathers over the rank's grid
+  row and the height exchange over its grid column only (line groups), so a 2x8 grid
+  moves 8 and 2 edges per convolution instead of 16 twice;
 * the mid-block ``WanAttentionBlock`` (global over one frame's 60x104 latent)
   all-gathers the full frame, runs unchanged, and keeps its own block;
 * everything else -- RMSNorm (over channels), SiLU, nearest-neighbour upsampling,
@@ -37,10 +38,18 @@ stride-2 downsamples (Wan's right/bottom zero pad, then a 3x3 stride-2
 convolution) take a one-pixel right/bottom halo only, which is exact on blocks
 whose sides are divisible by 8.
 
+A frame whose height does not split into the grid's rows (480 rows on 8 grid rows give
+60-pixel blocks, not a multiple of 8) can be padded at the bottom to the next multiple
+(``pad_rows``, ``SpatialShardContext.set_row_padding``). The pad rows are zeroed before every
+halo exchange and cropped around the attention and from the output, which is exactly the
+convolutions' zero padding, so the padded decode and encode are the unpadded ones.
+
 The grid is the caller's choice; 2x8 at 480x832 (16 cores at LNC 1) is the validated one.
 """
 
 from __future__ import annotations
+
+import functools
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -73,6 +82,24 @@ ENCODER_COMPILER_ARGS = (
 )
 
 
+def _line_group(partition, backend):
+    """A ``GroupCoordinator`` over ``partition`` (one grid line per entry), as SGLang builds the
+    DiT's TP / CP groups. Collective: every rank creates every line's device group (and its Gloo
+    group), in the same order; the coordinator keeps this rank's."""
+    import os
+
+    import torch.distributed as dist
+    from sglang.multimodal_gen.runtime.distributed import group_coordinator
+
+    return group_coordinator.GroupCoordinator(
+        group_ranks=[list(p) for p in partition],
+        local_rank=int(os.environ.get("LOCAL_RANK", dist.get_rank())),
+        torch_distributed_backend=backend,
+        use_device_communicator=False,
+        group_name="vae_shard_line",
+    )
+
+
 def _default_all_gather(group):
     def gather(tensor: torch.Tensor) -> torch.Tensor:
         return funcol.all_gather_tensor(tensor.contiguous(), gather_dim=0, group=group)
@@ -91,8 +118,8 @@ class SpatialShardContext:
     Inside the compiled graphs the rank enters only as ``rank_tensor``, an ``int32`` tensor of
     shape ``(1,)`` holding ``rank`` (the ``rank_in_group_tensor`` convention of ``groups.py``):
     the halo neighbours, the border zeros and the attention block's own-block keep are one-hot
-    masks built from it in the graph (no runtime-indexed gather), so every rank traces the same
-    graph and the ranks share one compiled graph per variant. It stays 1-D: ``torch.compile``
+    masks built from it in the graph (no runtime-indexed gather), so the ranks' graphs differ
+    only in the names of their row / column groups. It stays 1-D: ``torch.compile``
     constant-folds a 0-D rank. ``rank`` (a Python int) is for host-side code only. The wrappers
     move ``rank_tensor`` to the VAE's device and hold it as a buffer of their graph module.
     """
@@ -115,10 +142,17 @@ class SpatialShardContext:
 
     @classmethod
     def for_group(cls, group, n_h: int, n_w: int) -> SpatialShardContext:
-        """Context for ``group``.
+        """Context for ``group``, with its grid-row and grid-column subgroups.
 
-        A traced all-gather records its process group's name, so every rank exchanges over the
-        whole group and the ranks compile one shared graph.
+        The halos exchange within these subgroups: the width exchange over the rank's grid row,
+        the height exchange over its grid column (a grid side of 1 has no subgroups and no
+        exchange); the whole group carries the frame gathers (the mid-block attention's and
+        the output's). The rows and the columns are SGLang ``GroupCoordinator``s, as the DiT's
+        TP / CP groups are (collective: every rank of the world calls this in the same order,
+        and every rank creates every row's group, then every column's). Their device groups stay
+        on the context (``row_group`` / ``col_group``, with their full partitions) for
+        :func:`register_shard_replica_groups`, which maps each row (column) group's name to the
+        full row (column) partition.
 
         The grid must span the whole world: the replica-group table registered for torch-neuronx
         covers exactly the grid's ranks.
@@ -129,16 +163,31 @@ class SpatialShardContext:
         import torch.distributed as dist
 
         global_world = dist.get_world_size()
-        if global_world != n_h * n_w and _grid_blocks(group, n_h * n_w) is None:
+        if global_world != n_h * n_w:
             raise ValueError(
                 f"a spatially-sharded VAE needs the world to be its {n_h}x{n_w} grid "
-                f"({n_h * n_w} ranks), or a block of consecutive ranks of a world of such blocks; "
-                f"the world has {global_world} ranks"
+                f"({n_h * n_w} ranks); the world has {global_world} ranks"
             )
         world = dist.get_world_size(group)
         if world != n_h * n_w:
             raise ValueError(f"group of {world} ranks cannot form a {n_h}x{n_w} grid")
-        return cls(n_h=n_h, n_w=n_w, rank=dist.get_rank(group), all_gather=_default_all_gather(group))
+        rank = dist.get_rank(group)
+        ctx = cls(n_h=n_h, n_w=n_w, rank=rank, all_gather=_default_all_gather(group))
+        ranks = dist.get_process_group_ranks(group)
+        rows = [[ranks[r * n_w + c] for c in range(n_w)] for r in range(n_h)]
+        cols = [[ranks[r * n_w + c] for r in range(n_h)] for c in range(n_w)]
+        backend = dist.get_backend()
+        if n_w > 1:
+            ctx.row_coordinator = _line_group(rows, backend)
+            ctx.row_group = ctx.row_coordinator.device_group
+            ctx.row_partition = rows
+            ctx.row_gather = _default_all_gather(ctx.row_group)
+        if n_h > 1:
+            ctx.col_coordinator = _line_group(cols, backend)
+            ctx.col_group = ctx.col_coordinator.device_group
+            ctx.col_partition = cols
+            ctx.col_gather = _default_all_gather(ctx.col_group)
+        return ctx
 
     @property
     def world(self) -> int:
@@ -156,6 +205,72 @@ class SpatialShardContext:
         return self.rank % self.n_w
 
     # -- geometry --------------------------------------------------------------
+    # -- row padding ------------------------------------------------------------
+    #
+    # A frame whose height does not divide into ``n_h`` rows is padded at the bottom to the
+    # next multiple (``set_row_padding``): ``rows_real`` of ``rows_padded`` rows are the frame,
+    # at the resolution the padding was set at; every other level scales both by the same
+    # factor (the VAE's up/downsamples are powers of two). The pad rows sit at the bottom of the
+    # last grid row's blocks. They are zeroed before every exchange (``halo``, ``halo_after``),
+    # so a convolution reads zeros past the frame's real bottom edge, exactly its zero padding;
+    # the attention crops them (``crop_rows`` / ``pad_rows``); the wrappers pad the input and
+    # crop the output.
+    rows_real: int | None = field(default=None, repr=False)
+    rows_padded: int | None = field(default=None, repr=False)
+
+    def set_row_padding(self, real: int, padded: int) -> None:
+        """Pad ``real`` frame rows to ``padded`` (a multiple of ``n_h``; one partial grid row)."""
+        if padded % self.n_h or not 0 < real <= padded or padded - real >= padded // self.n_h:
+            raise ValueError(
+                f"cannot pad {real} rows to {padded} on {self.n_h} grid rows (only the last grid "
+                "row may hold pad rows)"
+            )
+        self.rows_real, self.rows_padded = (None, None) if real == padded else (real, padded)
+
+    def padded_height(self, height: int) -> int:
+        """``height`` real rows at some level -> its padded rows (unchanged without padding)."""
+        if self.rows_padded is None:
+            return height
+        if (height * self.rows_padded) % self.rows_real:
+            raise ValueError(f"{height} rows do not scale to the {self.rows_padded}-row padding")
+        return height * self.rows_padded // self.rows_real
+
+    def _real_rows(self, full_padded: int) -> int:
+        return full_padded * self.rows_real // self.rows_padded
+
+    def _pad_tail(self, block_rows: int) -> int:
+        """Pad rows at the bottom of a last-grid-row block of ``block_rows`` rows (0: none)."""
+        if self.rows_padded is None:
+            return 0
+        full = block_rows * self.n_h
+        return full - self._real_rows(full)
+
+    def zero_pad_rows(self, x: torch.Tensor) -> torch.Tensor:
+        """``x`` (this rank's block) with its pad rows set to +0 (a no-op off the last grid row;
+        selected by ``rank_tensor``, so every rank's graph is the same)."""
+        h = x.shape[-2]
+        tail = self._pad_tail(h)
+        if not tail:
+            return x
+        last = self._grid_coord(False) == self.n_h - 1
+        bottom = x.narrow(-2, h - tail, tail)
+        bottom = torch.where(last.reshape(*([1] * x.ndim)), bottom.new_zeros(()), bottom)
+        return x.slice_scatter(bottom, dim=-2, start=h - tail)
+
+    def crop_rows(self, x_full: torch.Tensor) -> torch.Tensor:
+        """A gathered padded frame ``[..., H_pad, W]`` -> its real rows."""
+        if self.rows_padded is None:
+            return x_full
+        return x_full.narrow(-2, 0, self._real_rows(x_full.shape[-2])).contiguous()
+
+    def pad_rows(self, x_real: torch.Tensor) -> torch.Tensor:
+        """A real frame ``[..., H, W]`` -> padded with zero rows at the bottom."""
+        if self.rows_padded is None:
+            return x_real
+        return torch.nn.functional.pad(
+            x_real, (0, 0, 0, self.padded_height(x_real.shape[-2]) - x_real.shape[-2])
+        )
+
     def local_extent(self, height: int, width: int) -> tuple[int, int]:
         """The size of each rank's block of a ``height x width`` map.
 
@@ -207,6 +322,18 @@ class SpatialShardContext:
 
     # ``rank`` as a graph input; built on the host from ``rank`` when not given.
     rank_tensor: torch.Tensor | None = field(default=None, repr=False)
+    # The halo exchange's gathers over this rank's grid row / column (rank order within the
+    # row / column; ``funcol.all_gather_tensor`` semantics). Required on a grid side > 1.
+    row_gather: Callable[[torch.Tensor], torch.Tensor] | None = field(default=None, repr=False)
+    col_gather: Callable[[torch.Tensor], torch.Tensor] | None = field(default=None, repr=False)
+    # The subgroups and their full partitions (``for_group``), for the replica-group tables.
+    row_group: object = field(default=None, repr=False)
+    col_group: object = field(default=None, repr=False)
+    row_partition: list | None = field(default=None, repr=False)
+    col_partition: list | None = field(default=None, repr=False)
+    # The rows' and columns' GroupCoordinators (for_group); they hold the device groups above.
+    row_coordinator: object = field(default=None, repr=False)
+    col_coordinator: object = field(default=None, repr=False)
 
     # -- in-graph rank arithmetic ----------------------------------------------
     #
@@ -254,26 +381,40 @@ class SpatialShardContext:
     def _neighbour_masks(self, width: bool, device):
         """One-hot masks of the previous / next neighbour along the grid's width or height.
 
-        Over the slots of the gathered tensor's leading dim (the whole group's ranks). A side
-        without a neighbour (the frame border) gets an all-false mask, i.e. zeros.
+        Over the slots of the line gather's leading dim (this rank's row / column, in grid
+        order). A side without a neighbour (the frame border) gets an all-false mask, i.e.
+        zeros.
         """
         index = self._grid_coord(width)
         count = self.n_w if width else self.n_h
-        base, step = self._rank64(), 1 if width else self.n_w
-        slots = torch.arange(self.world, device=device)
-        before = (slots == base - step) & (index > 0)
-        after = (slots == base + step) & (index < count - 1)
+        slots = torch.arange(count, device=device)
+        before = (slots == index - 1) & (index > 0)
+        after = (slots == index + 1) & (index < count - 1)
         return before, after
+
+    def _gather_line(self, x: torch.Tensor, width: bool) -> torch.Tensor:
+        """``[count, *x.shape]``: ``x`` of every rank in this rank's grid row (``width``) or
+        column, in grid order."""
+        gather = self.row_gather if width else self.col_gather
+        if gather is None:
+            raise ValueError(
+                f"a {self.n_h}x{self.n_w} grid's halo exchange needs the context's "
+                f"{'row_gather' if width else 'col_gather'}"
+            )
+        count = self.n_w if width else self.n_h
+        return gather(x.unsqueeze(0)).reshape(count, *x.shape)
 
     def halo(self, x: torch.Tensor, radius: int = 1) -> torch.Tensor:
         """Pad the last two dims by ``radius`` with the neighbours' pixels (zeros at the border).
 
-        Two all-gathers: width first, then height on the width-padded tensor (so the
-        corner pixels arrive without a third exchange).
+        Two all-gathers, each over one grid line: width first (over the rank's row), then
+        height on the width-padded tensor (over its column), so the corner pixels arrive
+        without a third exchange.
         """
-        # TODO: the halo exchange is an all-gather because collective_permute does not lower
-        # reliably on Neuron yet; switch to a neighbour-only exchange once collective_permute
-        # works.
+        x = self.zero_pad_rows(x)
+        # TODO: each exchange all-gathers the edges over the rank's whole grid row / column, not
+        # just its two neighbours', because collective_permute does not lower reliably on Neuron
+        # yet; a collective_permute would move only the neighbours' edges.
         if self.n_w > 1:
             x = self._exchange(x, radius, dim=-1)
         else:
@@ -293,6 +434,7 @@ class SpatialShardContext:
         the bottom-right corner arrives without a third exchange. Zeros on the frame
         border.
         """
+        x = self.zero_pad_rows(x)
         if self.n_w > 1:
             x = self._exchange_after(x, radius, dim=-1)
         else:
@@ -306,7 +448,7 @@ class SpatialShardContext:
     def _exchange_after(self, x, radius, *, dim):
         """Append the following neighbour's leading edge along ``dim`` (zeros at the border)."""
         edge = x.narrow(dim, 0, radius)
-        line = self._gather_ranks(edge)  # [world, ...]
+        line = self._gather_line(edge, dim == -1)  # [count, ...]
         _, after = self._neighbour_masks(dim == -1, line.device)
         # The next neighbour's leading edge; +0 on the frame border.
         return torch.cat([x, self._masked_select(line, after, 0)], dim=dim)
@@ -314,7 +456,8 @@ class SpatialShardContext:
     def _exchange(self, x, radius, *, dim):
         size = x.shape[dim]
         edges = torch.stack([x.narrow(dim, 0, radius), x.narrow(dim, size - radius, radius)])
-        line = self._gather_ranks(edges)  # [world, 2, ...]
+        # Only this row's (width) / column's (height) ranks, in grid order.
+        line = self._gather_line(edges, dim == -1)  # [count, 2, ...]
         before, after = self._neighbour_masks(dim == -1, line.device)
         # Neighbour before me sends its trailing edge; neighbour after me its leading edge.
         # +0 on the frame border.
@@ -370,16 +513,23 @@ def install_spatial_shard(module: torch.nn.Module, ctx: SpatialShardContext) -> 
 
 
 def register_shard_replica_groups(ctx: SpatialShardContext, group) -> None:
-    """Expose a shard group to torch-neuronx's collective lowering (its mesh registry).
+    """Expose a shard group and its row / column subgroups to torch-neuronx's collective
+    lowering (its mesh registry).
 
     The grid spans the whole world (checked by :meth:`SpatialShardContext.for_group`), so the
-    group's table is the single group of every rank.
+    group's table is the single group of every rank. Each row (column) subgroup keeps its own
+    name, mapped to the full row (column) partition, as the DiT's TP / CP groups are
+    registered: the ranks of different rows (columns) trace graphs that differ only in that
+    name and lower to the same collectives.
     """
     from sglang_neuron.diffusion.neuron_api import register_process_group_replica_groups
 
     register_process_group_replica_groups(
         group.group_name, _grid_blocks(group, ctx.world) or [list(range(ctx.world))]
     )
+    for sub, partition in ((ctx.row_group, ctx.row_partition), (ctx.col_group, ctx.col_partition)):
+        if sub is not None:
+            register_process_group_replica_groups(sub.group_name, [list(p) for p in partition])
 
 
 def _grid_blocks(group, size: int) -> list[list[int]] | None:
@@ -412,10 +562,18 @@ class ShardedWanDecoderFrame(torch.nn.Module):
         self.register_buffer("rank_tensor", ctx.rank_tensor, persistent=False)
 
     def forward(self, z_frame, *flat_cache, first_chunk):
-        x = self.post_quant_conv(self.ctx.select_block(z_frame))
-        feat_cache = list(flat_cache)
+        from sglang_neuron.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
+            first_frame_caches,
+        )
+
+        x = self.post_quant_conv(self.ctx.select_block(self.ctx.pad_rows(z_frame)))
+        # The session's first frame has zero history: no cache is read (see
+        # ``WanCausalConv3d._no_history_single_frame``), and the zero caches are rebuilt after it.
+        feat_cache = [None] * len(flat_cache) if first_chunk else list(flat_cache)
         out = self.decoder(x, feat_cache=feat_cache, feat_idx=[0], first_chunk=first_chunk)
-        return self.ctx.gather_full(out), *feat_cache
+        if first_chunk:
+            feat_cache = first_frame_caches(feat_cache, flat_cache)
+        return self.ctx.crop_rows(self.ctx.gather_full(out)), *feat_cache
 
 
 class SpatialShardedWanDecoder:
@@ -427,9 +585,21 @@ class SpatialShardedWanDecoder:
     rank's block-sized cache.
     """
 
-    def __init__(self, vae, group, n_h: int, n_w: int, *, ctx: SpatialShardContext | None = None):
+    def __init__(
+        self,
+        vae,
+        group,
+        n_h: int,
+        n_w: int,
+        *,
+        ctx: SpatialShardContext | None = None,
+        pad_rows: bool = False,
+    ):
+        """``pad_rows``: a latent whose height does not divide into ``n_h`` rows is padded at
+        the bottom to the next multiple (see ``SpatialShardContext.set_row_padding``)."""
+        self.pad_rows = pad_rows
         self.vae = vae
-        # The decoder uses whole-group halo all-gathers (validated on 2x8 and 2x4).
+        # Row / column halo all-gathers (line groups).
         self.ctx = ctx if ctx is not None else SpatialShardContext.for_group(group, n_h, n_w)
         self.group = group
         _place_rank_tensor(self.ctx, vae.post_quant_conv.weight.device)
@@ -513,7 +683,9 @@ class SpatialShardedWanDecoder:
         if vae.config.patch_size is not None:
             raise NotImplementedError("spatially-sharded decode does not support patchified VAEs")
         height, width = int(latent.shape[3]), int(latent.shape[4])
-        local_h, local_w = self.ctx.local_extent(height, width)
+        if self.pad_rows:
+            self.ctx.set_row_padding(height, -(-height // self.ctx.n_h) * self.ctx.n_h)
+        local_h, local_w = self.ctx.local_extent(self.ctx.padded_height(height), width)
         state.check_spatial_shape((height, width))
 
         start = time.perf_counter()
@@ -533,9 +705,12 @@ class SpatialShardedWanDecoder:
             result = self._graph(first)(frame, *feat_map, first_chunk=first)
             feat_map = list(result[1:])
             if keep:
-                frames_out.append(result[0].cpu())
+                # Read back after the chunk's launches: a device-to-host copy waits for the
+                # queued work, so a copy here would hold the next frame's launch behind it.
+                frames_out.append(result[0])
             frames_decoded += 1
 
+        frames_out = [frame.cpu() for frame in frames_out]
         out = torch.clamp(torch.cat(frames_out, dim=2), -1.0, 1.0) if keep else torch.empty(0)
         state.feat_map = feat_map
         state.spatial_shape = (height, width)
@@ -569,10 +744,17 @@ class ShardedWanEncoderChunk(torch.nn.Module):
         self.register_buffer("rank_tensor", ctx.rank_tensor, persistent=False)
 
     def forward(self, x_block, *flat_cache, first_chunk):
-        feat_cache = list(flat_cache)
+        from sglang_neuron.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
+            first_frame_caches,
+        )
+
+        # As the decoder: the first frame reads no (zero) history.
+        feat_cache = [None] * len(flat_cache) if first_chunk else list(flat_cache)
         out = self.encoder(x_block, feat_cache=feat_cache, feat_idx=[0], first_chunk=first_chunk)
         out = self.quant_conv(out)
-        return self.ctx.gather_full(out), *feat_cache
+        if first_chunk:
+            feat_cache = first_frame_caches(feat_cache, flat_cache)
+        return self.ctx.crop_rows(self.ctx.gather_full(out)), *feat_cache
 
 
 class SpatialShardedWanEncoder:
@@ -598,14 +780,18 @@ class SpatialShardedWanEncoder:
         n_w: int,
         *,
         ctx: SpatialShardContext | None = None,
+        pad_rows: bool = False,
     ):
+        """``pad_rows``: a frame whose block rows would not be whole latent cells is padded at
+        the bottom (see ``SpatialShardContext.set_row_padding``)."""
+        self.pad_rows = pad_rows
         if n_w == 1 and n_h > 1:
             # n_h x 1 strip grids are not validated on Neuron.
             raise ValueError(
                 f"a {n_h}x1 encoder grid is not supported on Neuron; split the width too"
             )
         self.vae = vae
-        # Whole-group halo all-gathers, as the decoder: one graph shared by every rank.
+        # Row / column halo all-gathers, as the decoder.
         self.ctx = ctx if ctx is not None else SpatialShardContext.for_group(group, n_h, n_w)
         self.group = group
         _place_rank_tensor(self.ctx, vae.quant_conv.weight.device)
@@ -631,9 +817,17 @@ class SpatialShardedWanEncoder:
     def _graph(self, first: bool):
         return self._graphs.get(first, self._step)
 
+    def _set_padding(self, height: int) -> None:
+        """``pad_rows``: pad the frame's ``height`` pixel rows so every block is a multiple of
+        the spatial compression (the latent then divides into ``n_h`` rows too)."""
+        if self.pad_rows:
+            unit = self.ctx.n_h * int(self.vae.spatial_compression_ratio)
+            self.ctx.set_row_padding(height, -(-height // unit) * unit)
+
     def block_extent(self, height: int, width: int) -> tuple[int, int]:
         """This rank's pixel block size; rejects grids the downsamples cannot split exactly."""
-        h, w = self.ctx.local_extent(height, width)
+        self._set_padding(height)
+        h, w = self.ctx.local_extent(self.ctx.padded_height(height), width)
         ratio = int(self.vae.spatial_compression_ratio)
         if h % ratio or w % ratio:
             raise ValueError(
@@ -720,7 +914,7 @@ class SpatialShardedWanEncoder:
         else:
             height, width = int(x.shape[3]), int(x.shape[4])
             self.block_extent(height, width)
-            x = self.ctx.local_slice_haloed(x, 1)
+            x = self.ctx.local_slice_haloed(self.ctx.pad_rows(x), 1)
         state.check_spatial_shape((height, width))
 
         start = time.perf_counter()
@@ -748,3 +942,29 @@ class SpatialShardedWanEncoder:
         state.chunks_done += 1
         state.chunk_seconds.append(time.perf_counter() - start)
         return out
+
+    def encode_step(self, x_block: torch.Tensor, state, *, full_size, launch) -> torch.Tensor:
+        """One encoder step of ``state``'s session from this rank's haloed device block: the
+        session's first pixel frame (``[1, 3, 1, h + 2, w + 2]``), then 4 pixel frames per step.
+        One graph launch through ``launch(graph, *args)`` (the caller's launch, e.g. on
+        ``backend.device_io``'s in-flight bound),
+        with no host round trip and no eager device op; returns the step's full posterior
+        moments ``[1, 2 * z_dim, 1, h, w]`` on the device (every rank). Collective, as
+        :meth:`encode_chunk`."""
+        first = state.frames_encoded == 0
+        span = 1 if first else 4
+        if x_block.ndim != 5 or int(x_block.shape[2]) != span:
+            raise ValueError(
+                f"a {'first' if first else 'continuation'} encoder step takes {span} pixel "
+                f"frames; got {tuple(x_block.shape)}"
+            )
+        height, width = (int(v) for v in full_size)
+        if tuple(x_block.shape[-2:]) != self.input_extent(height, width):
+            raise ValueError(f"block {tuple(x_block.shape[-2:])} does not match {height}x{width}")
+        state.check_spatial_shape((height, width))
+        feat_map = state.feat_map if state.feat_map is not None else self._init_cache(x_block)
+        result = launch(functools.partial(self._graph(first), first_chunk=first), x_block, *feat_map)
+        state.feat_map = list(result[1:])
+        state.spatial_shape = (height, width)
+        state.frames_encoded += span
+        return result[0]

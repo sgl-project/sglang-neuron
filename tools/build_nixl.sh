@@ -7,7 +7,8 @@
 # one torch-neuronx links statically, so a process importing both crashes. SGLang's KV transfer does not use NIXL's
 # etcd metadata exchange. patches/nixl/README.md says what each patch fixes.
 #
-# usage (on a node of the serving container, which has gcc, the EFA headers and the interpreter the servers run):
+# usage (on a node of the serving container, on either arch, which has gcc, the EFA installer's libfabric, hwloc's and
+# numa's development files and the interpreter the servers run):
 #   NIXL_WHEELS=<dir> [NIXL_PACKAGECACHE=<dir>] [NIXL_REPO=<url or path>] bash tools/build_nixl.sh <out dir>
 # NIXL_WHEELS holds the build tools and the meta wheel pinned below (pip download them on a machine with PyPI access);
 # NIXL_PACKAGECACHE holds NIXL's meson subproject archives for a node that cannot reach their hosts: abseil-cpp, asio,
@@ -23,14 +24,18 @@ unset CC CXX CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CUDA_HOME CUDA_PATH PKG_CONFIG_LIB
 
 BASE_COMMIT=075b2397029fc67a0b69a34df566c1ae3d00f5ab   # release/1.5.0, the commit the PyPI 1.5.0 wheels were built at
 SOURCE_TREE=6c6792fde6bdcc5d6da18de75141daca1b4764d6   # git tree of BASE_COMMIT with patches/nixl applied
+# The wheel is nixl_<VARIANT> though it links no CUDA: nixl_cu13 is the module NIXL's 1.5.0 meta package imports under a
+# CUDA 13 torch and, first of its fallbacks, under a CPU torch, so it loads on every base. The plugin names the same
+# module (sglang_neuron/distributed/nixl_build.py)
+VARIANT=cu13
 NIXL_REPO=${NIXL_REPO:-https://github.com/ai-dynamo/nixl.git}
 TOOL_WHEELS="meson==1.6.1 --hash=sha256:3f41f6b03df56bb76836cc33c94e1a404c3584d48b3259540794a60a21fad1f9
 pybind11==3.1.0 --hash=sha256:b8488090f8acffbcb6b5d6a85571a6827a0a2981ffb75e5a0b27b87c4a6b7dd0
-pkgconf==3.0.7.post0 --hash=sha256:bd3ee4b5294a888d58462324cb83b7c0bc7150cc15b64b36aaf983e4b0ab90d5
+pkgconf==3.0.7.post0 --hash=sha256:bd3ee4b5294a888d58462324cb83b7c0bc7150cc15b64b36aaf983e4b0ab90d5 --hash=sha256:4ece8d4e650ee172ddadff762ad31a590a4d91a070806aee09eb92a89e67f559
 meson-python==0.18.0 --hash=sha256:3b0fe051551cc238f5febb873247c0949cd60ded556efa130aa57021804868e2
 pyproject-metadata==0.9.1 --hash=sha256:ee5efde548c3ed9b75a354fc319d5afd25e9585fa918a34f62f904cc731973ad
 packaging==25.0 --hash=sha256:29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484
-ninja==1.13.2 --hash=sha256:65a24341b5ac09fcadcc37082660be40a94174e51a937fabf6e2cae26225fa2c"
+ninja==1.13.2 --hash=sha256:65a24341b5ac09fcadcc37082660be40a94174e51a937fabf6e2cae26225fa2c --hash=sha256:d775a5e43e9088f507a6250d57fcf5678eb31268c545feb5064ffeee33735622"
 META_WHEEL="nixl==1.5.0 --hash=sha256:1be21929dcf331b7637e4daafd538169c70467b0dfb9445621b4036e4831fb38"
 # taskflow is the one subproject NIXL takes by git tag ([wrap-git] v3.10.0, no hash): the build rewrites its wrap as the
 # same release's archive at a sha256 (a [wrap-file]), so meson checks the bytes it unpacks and NIXL_PACKAGECACHE can
@@ -46,6 +51,9 @@ patch_directory = taskflow
 [provide]
 taskflow = taskflow_dep"
 EFA=/opt/amazon/efa
+# the build's PATH is its own tools and these directories only: it compiles with the system's toolchain, and with uv on
+# PATH NIXL's build would resolve its meta wheel's build requirements from PyPI
+SYSTEM_PATH=/usr/bin:/bin
 # what the overlay must neither need nor export: etcd's client and what it pulls in
 FORBIDDEN_LIBS='libetcd|libgrpc|libprotobuf|libcpprest'
 FORBIDDEN_SYMS='google::protobuf|grpc::|etcd::'
@@ -63,21 +71,17 @@ case $OUT in /*) ;; *) OUT=$PWD/$OUT ;; esac
 [ -d "${NIXL_WHEELS:-}" ] || die "NIXL_WHEELS must name the directory of the pinned build wheels"
 PATCHES=$(cd "$(dirname "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd)/patches/nixl
 PY=$(command -v python3) || die "no python3 on PATH"
-for t in git gcc g++ patchelf readelf nm; do command -v $t > /dev/null || die "no $t on PATH"; done
+command -v git > /dev/null || die "no git on PATH"
+for t in gcc g++ patchelf readelf nm; do
+  PATH=$SYSTEM_PATH command -v $t > /dev/null || die "no $t in $SYSTEM_PATH"
+done
+# the build's pkg-config (PyPI's pkgconf) has no search path of its own; the system's .pc files are in the multiarch
+# directory of the gcc the build compiles with
+MULTIARCH=$(PATH=$SYSTEM_PATH gcc -print-multiarch) && [ -n "$MULTIARCH" ] \
+  || die "the system's gcc names no multiarch triplet (not a Debian toolchain), so its pkg-config files cannot be found"
 [ -f $EFA/include/rdma/fabric.h ] || die "no libfabric headers under $EFA"
+[ -e $EFA/lib/libfabric.so ] || die "no libfabric.so in $EFA/lib, where NIXL's build links it"
 ! pkg-config --exists etcd-cpp-api 2>/dev/null || die "etcd-cpp-api is installed here, and NIXL would link it"
-# NIXL's meta package imports nixl_cu<N>, N the CUDA major of the torch it runs with, so the wheel is named after the
-# container torch's CUDA major whatever it links (it links no CUDA)
-# (read from torch/version.py: importing torch here would start torch-neuronx)
-CUDA_MAJOR=$("$PY" -I -c "
-import importlib.util, os, re
-path = os.path.join(importlib.util.find_spec('torch').submodule_search_locations[0], 'version.py')
-m = re.search(r'^cuda\b.*=\s*[\'\"](\d+)\.', open(path).read(), re.M)
-print(m.group(1) if m else '')") || die "cannot read the CUDA version of the container's torch"
-# a torch without CUDA (the Neuron SDK 2.34 container's CPU build): the meta package then loads the first installed of
-# nixl_cu13 and nixl_cu12 (nixl/__init__.py _load_cuda_backend), so the wheel is the cu13 one, as before
-[ -n "$CUDA_MAJOR" ] || CUDA_MAJOR=13
-VARIANT=cu$CUDA_MAJOR
 
 shopt -s nullglob
 SERIES=("$PATCHES"/[0-9][0-9][0-9][0-9]-*.patch)
@@ -105,16 +109,19 @@ printf '%s\n' "$TASKFLOW_WRAP" > "$SRC/subprojects/taskflow.wrap"
 
 "$PY" -m venv "$W/bvenv"
 BPY=$W/bvenv/bin/python
+# the platform tag (PEP 425) of the wheel this interpreter builds
+TAG=$("$BPY" -I -c 'import sysconfig; print(sysconfig.get_platform().replace("-", "_").replace(".", "_"))')
 printf '%s\n' "$TOOL_WHEELS" > "$W/tools.txt"
 PIP_FIND_LINKS=$NIXL_WHEELS "$BPY" -m pip install --quiet --no-deps --no-index --require-hashes -r "$W/tools.txt" \
   || die "cannot install the build tools from $NIXL_WHEELS"
 mkdir -p "$W/bin"
 ln -s "$("$BPY" -c 'import os, pkgconf; print(os.path.join(os.path.dirname(pkgconf.__file__), ".bin", "pkgconf"))')" \
   "$W/bin/pkg-config"
-# system tools only: with uv on PATH NIXL's build would resolve its meta wheel's build requirements from PyPI
-export PATH=$W/bin:$W/bvenv/bin:/usr/bin:/bin
-export PKG_CONFIG_PATH=/usr/lib/x86_64-linux-gnu/pkgconfig:/usr/share/pkgconfig:$EFA/lib/pkgconfig
+export PATH=$W/bin:$W/bvenv/bin:$SYSTEM_PATH
+export PKG_CONFIG_PATH=/usr/lib/$MULTIARCH/pkgconfig:/usr/share/pkgconfig:$EFA/lib/pkgconfig
 ! command -v uv > /dev/null || die "uv is on the build PATH"
+# NIXL's libfabric utilities require hwloc and numa: a base without them fails here, not deep in the wheel build's log
+pkg-config --exists --print-errors hwloc numa || die "the build needs libhwloc-dev and libnuma-dev"
 
 if [ -n "${NIXL_PACKAGECACHE:-}" ]; then
   CACHED=("$NIXL_PACKAGECACHE"/*)
@@ -134,8 +141,8 @@ CS=(); for a in "${SETUP[@]}"; do CS+=("-Csetup-args=$a"); done
 "$BPY" -m pip wheel --quiet --no-deps --no-build-isolation --no-index -w "$W/dist" "${CS[@]}" -Cbuild-dir="$W/build" \
   "$SRC" > "$W/wheel.log" 2>&1 || die "the NIXL wheel build failed ($W/wheel.log)"
 grep -q "ETCD CPP API library not found" "$W/build/meson-logs/meson-log.txt" || die "meson found etcd"
-WHEEL=("$W"/dist/nixl_${VARIANT}-1.5.0-cp*-linux_x86_64.whl)
-[ ${#WHEEL[@]} -eq 1 ] || die "expected one nixl_$VARIANT 1.5.0 wheel in $W/dist"
+WHEEL=("$W"/dist/nixl_"$VARIANT"-1.5.0-cp*-"$TAG".whl)
+[ ${#WHEEL[@]} -eq 1 ] || die "expected one nixl_$VARIANT 1.5.0 wheel for $TAG in $W/dist"
 
 printf '%s\n' "$META_WHEEL" > "$W/meta.txt"
 # Two builds lay down the same bytes: the wheel installs by name from the build's own dist directory, not by its path

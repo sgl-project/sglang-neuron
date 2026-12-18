@@ -32,6 +32,8 @@ import os
 import sys
 import textwrap
 
+import torch
+
 from sglang_neuron.sglang_patches import source_guard
 
 logger = logging.getLogger(__name__)
@@ -722,6 +724,10 @@ def _install_bf16_tp_attention() -> None:
             dequantize_int8_linears(model, torch.bfloat16)
             if tp.world_size > 1:
                 tp_attention.shard(model, tp)
+                from sglang_neuron.diffusion.models.vidu_s3 import fp8_mlp
+
+                if component_name != "transformer_2" and fp8_mlp.backbone_enabled(server_args):
+                    fp8_mlp.convert_backbone(model)
                 from sglang_neuron.diffusion.models.vidu_s3 import sp_refiner
 
                 if component_name == "transformer_2" and sp_refiner.enabled(
@@ -787,7 +793,78 @@ def _install_text_encoder_tp_fold() -> None:
     load_customized = cls.load_customized
     name = f"{_LOADER_MODULE}.ViduS3TextLoader.load_customized"
     source_guard.check(load_customized, _TEXT_LOADER_MD5, name, __name__)
-    cls.load_customized = source_guard.with_substitutions(load_customized, [(_TEXT_FOLD, _TEXT_FOLD_TP)])
+    device = source_guard.with_substitutions(load_customized, [(_TEXT_FOLD, _TEXT_FOLD_TP)])
+    # T5Gemma whole on the host of every rank, outside SGLang's residency manager.
+    host = source_guard.with_substitutions(load_customized, [
+        ("fold = fold_text_encoder(server_args)", "fold = False"),
+        ("not fold and server_args.explicit_residency_mode(component_name) is None", "True")])
+
+    def load(self, component_model_path, server_args, component_name):
+        if not text_encoder_on_host(server_args):
+            model = device(self, component_model_path, server_args, component_name)
+            if text_embedding_on_host():
+                model.encoder.embed_tokens = _HostEmbedding(model.encoder.embed_tokens)
+            return model
+        global _text_on_host
+        _text_on_host = True
+        return host(self, component_model_path, server_args, component_name)
+
+    cls.load_customized = load
+    _run_text_encoder_outside_residency()
+
+
+_text_on_host = False
+
+
+def text_embedding_on_host() -> bool:
+    """``VIDU_TEXT_EMBEDDING_HOST`` (default on): with T5Gemma on the device, its 256000 x 3584 token table (1.8 GB,
+    whole on every core) stays on the host; a prompt's lookup is a few MB."""
+    return os.environ.get("VIDU_TEXT_EMBEDDING_HOST", "1") == "1"
+
+
+class _HostEmbedding(torch.nn.Module):
+    """An ``nn.Embedding`` whose table ``.to()`` does not move: looked up on the host, the rows sent to the device of
+    ``weight``, an empty anchor that does move (the text stage places the tokens by it)."""
+
+    def __init__(self, embedding: torch.nn.Embedding):
+        super().__init__()
+        self.__dict__["table"] = embedding.weight.detach().cpu()
+        self.padding_idx = embedding.padding_idx
+        self.register_buffer("weight", torch.empty(0, dtype=embedding.weight.dtype), persistent=False)
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.embedding(ids.cpu(), self.table, self.padding_idx).to(self.weight.device)
+
+
+def text_encoder_on_host(server_args) -> bool:
+    """``VIDU_TEXT_ENCODER_HOST`` (default on for Avatar Mini on one device, ``--num-gpus`` 4 or fewer): its
+    T5Gemma's 5.6 GB a core folded over 4 ranks leaves no HBM for the request (NRT_RESOURCE); on the host the first
+    encode of a prompt costs ~3 s, a cached prompt nothing. Editing Mini fits with it on the device (8.41 s)."""
+    value = os.environ.get("VIDU_TEXT_ENCODER_HOST")
+    if value is not None:
+        return value == "1"
+    return server_args.model_variant == "avatar-mini" and server_args.num_gpus <= 4
+
+
+def _run_text_encoder_outside_residency() -> None:
+    """Encode on the host module as loaded: SGLang's residency manager has no host-execution mode, and on its use
+    it moves the resident T5Gemma to the NeuronCore (17 GB, a one-device replica's whole HBM)."""
+    import contextlib
+
+    cls = importlib.import_module(_STAGES_MODULE).ViduS3TextEncodingStage
+    use, finish = cls.use_declared_component, cls.finish_unused_declared_component
+
+    def use_declared_component(self, *, component_name, module=None, **kwargs):
+        if component_name == "text_encoder" and _text_on_host:
+            return contextlib.nullcontext(module)
+        return use(self, component_name=component_name, module=module, **kwargs)
+
+    def finish_unused_declared_component(self, *, component_name, module=None):
+        if component_name != "text_encoder" or not _text_on_host:
+            finish(self, component_name=component_name, module=module)
+
+    cls.use_declared_component = use_declared_component
+    cls.finish_unused_declared_component = finish_unused_declared_component
 
 
 def _install_refiner_host_noise() -> None:

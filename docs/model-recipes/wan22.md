@@ -5,7 +5,8 @@ With this plugin, SGLang Diffusion runs Wan2.2 A14B text-to-video
 trn2.48xlarge: BF16 weights, torch-neuronx, one 81-frame video per request at 480 x 832,
 720 x 1280 or 1072 x 1920 (height x width), 40 steps. The model runs 4-way tensor parallel x
 8-way context parallel x 2-way CFG parallel (TP4 x CP8 x CFG2) on the 64 logical NeuronCores
-(LNC=2). Its defaults are those of the reference pipeline it is validated against.
+(LNC=2). Its defaults are those of the reference pipeline it is validated against. A Trn3 instance
+runs the same commands ([Trn3](#trn3)).
 
 ## The model
 
@@ -23,6 +24,18 @@ trn2.48xlarge: BF16 weights, torch-neuronx, one 81-frame video per request at 48
 
 The TP, CP and CFG groups are SGLang's own. On trn2.48xlarge they are placed on the 8 x 8 physical
 mesh so that each group is a torus ring (`sglang_neuron/diffusion/distributed/parallel_state.py`).
+
+## Trn3
+
+A Trn3 instance has 16 Neuron devices and 64 logical NeuronCores at LNC=2. It runs the same
+TP4 x CP8 x CFG2 layout and the [Setup](#setup) and [Serving](#serving) commands unchanged. The TP,
+CP and CFG groups keep SGLang's own rank order there. Text-to-video and image-to-video at
+480 x 832, 720 x 1280 and 1072 x 1920 are validated on Trn3. Each case is gated on SSIM
+against its Trn3 golden, the same gate as on trn2.
+
+With an odd number of heads per rank (TP8: 5 heads), the self-attention on Trn3 runs the torch QKV
+path instead of the fused kernel ([Self-attention QKV](#self-attention-qkv)), because the kernel's
+output is inaccurate there. The recipe's TP4 layout has 10 heads per rank and runs the kernel.
 
 ## Setup
 
@@ -218,11 +231,69 @@ docker run --rm --init --ipc=host --cap-add SYS_NICE \
       --output-path /out --output-file-name t2v_480p.mp4
 ```
 
+## FP8 on Trn3
+
+On Trn3, `--quantization fp8` runs the T2V DiT's block projections on FP8 weights, in both experts.
+`--transformer-quantization fp8` or `--transformer-2-quantization fp8` quantizes only the high-noise
+or the low-noise expert. Each block's QKV, attention output and FFN weights are quantized from the
+BF16 checkpoint while they load, with one FP32 scale per output column, so no other checkpoint is
+needed. The AdaLN kernel before each of these projections also quantizes its output rows to FP8,
+with one scale per row. The norms, RoPE, attention and every other weight stay BF16.
+
+The projections run nkilib's ROW_MX kernels at LNC=2. The attention output projections run on the
+output projection CTE. Every other projection runs on QKV CTE: self-attention's with the Q/K
+RMSNorm and RoPE fused in, and the FFN's up and down projections with the GELU between them.
+Cross-attention keeps all 40 heads on every rank, so it reads each rank's own rows and needs no
+sequence-parallel gather or reduce-scatter.
+
+The layout and the commands are those of [Serving](#serving), plus `--quantization fp8`. T2V at
+480p:
+
+```bash
+SGLANG_NEURON_WAN_VAE_PATCH_PARALLEL_SIZE=16 \
+sglang generate --model-path Wan-AI/Wan2.2-T2V-A14B-Diffusers \
+  --num-gpus 64 --tp-size 4 --cfg-parallel-size 2 --quantization fp8 \
+  --prompt "A fluffy orange cat walking gracefully across a sunny garden path, high quality, detailed" \
+  --negative-prompt "orange, cat, animal" \
+  --height 480 --width 832 --num-frames 81 --num-inference-steps 40 \
+  --guidance-scale 5.0 --guidance-scale-2 5.0 --seed 42 \
+  --output-path out --output-file-name t2v_480p_fp8.mp4
+```
+
+From Python, pass `quantization="fp8"` to `DiffGenerator.from_pretrained`. Each worker logs one
+line per FP8 kernel when it traces the DiT:
+
+```
+[nki_kernel] wan_row_mx_qkv path=nki reason=eligible
+[nki_kernel] wan_row_mx_cross_attention path=nki reason=eligible
+[nki_kernel] wan_row_mx_mlp path=nki reason=eligible
+```
+
+The FP8 projections have no torch path: where NKI cannot run, they raise.
+
 ## Compiled shapes
 
 The first request at a new size compiles every graph. torch-neuronx caches the compiled graphs in
 `TORCH_NEURONX_NEFF_CACHE_DIR` (default `/tmp/neff_cache`): use one persistent directory per
 configuration, and give the first request a client timeout that covers the compile.
+
+## Self-attention QKV
+
+The DiT's self-attention runs the QKV projection, Wan's Q/K RMSNorm over all heads and RoPE in one
+NKI kernel (`sglang_neuron/diffusion/kernels/wan/qkv_cte.py`). The kernel all-reduces the Q/K sum
+of squares over the TP group itself. Wan's checkpoint pairs the RoPE lanes `(2j, 2j+1)`, and the
+kernel pairs `(i, i + 64)`. So the loader permutes the Q/K weight and bias columns and the norm
+gammas within each head, which leaves Q·Kᵀ unchanged.
+
+No flag selects this path. Each worker logs its choice once, at trace time:
+
+```
+[nki_kernel] wan_bf16_qkv path=nki reason=eligible
+```
+
+A `path=torch` line gives the reason for the torch fallback, which runs the same math. With
+`SGLANG_NEURON_REQUIRE_NKI_KERNELS=1` the fallback raises instead, except for the Trn3 odd-head
+fallback ([Trn3](#trn3)), which logs `(by design)`.
 
 ## Ring attention
 
@@ -293,5 +364,8 @@ is expected. The 3600 s lock timeout lets the other ranks wait while one rank co
 - An I2V size whose height or width is not a multiple of 16 raises; T2V rounds it down (Serving).
 - A `WanPipeline` or `WanImageToVideoPipeline` checkpoint other than Wan2.2 A14B with BF16 weights
   (Wan2.1, Wan2.2 TI2V-5B, a quantized export), at model load (Setup).
+- A DiT quantization other than `fp8`, FP8 on a host other than Trn3, FP8 for I2V, ignored layers
+  (`--quantization-ignored-layers`, `--component-quantization-ignored-layers.*`), and any other
+  component's quantization flag (such as `--text-encoder-quantization`), at model load.
 - Cache-DiT is not implemented.
 - One prompt per request; several videos per prompt run one after another.

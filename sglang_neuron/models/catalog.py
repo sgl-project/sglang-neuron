@@ -22,6 +22,7 @@ from sglang_neuron.models.glm52 import points as _glm52_points
 from sglang_neuron.models.glm52.prefill import recipe as _glm52_recipe
 # imports only models.capability
 from sglang_neuron.models.kimi_k3.decode import capability as _k3_decode
+from sglang_neuron.models.capability import DecodeLaunchLayout
 
 # Names the package SGLang builds the model from (SGLang's variable). The platform sets it in the launching process;
 # every process the launch starts imports that package strictly (general_plugin._register_model_package) and its ranks
@@ -202,6 +203,9 @@ MODELS = {
         pipeline_stages=True,
         decode_context_parallel=True,
         hybrid_swa_memory=True,
+        # a PD decode over two 16-core Trn3 Gen2 nodes: four DP-attention replicas of the trn3 decode's attention TP 8
+        decode_layouts=(DecodeLaunchLayout(name="GPT-OSS 2-node decode", nnodes=2, tp_size=32, dp_size=4, ep_size=32,
+                                           dcp_size=1, logical_nc=2),),
     ),
     "Qwen3ForCausalLM": ModelSpec(package="sglang_neuron.models.qwen3", kv_cache_dtypes=("auto", "bf16", "bfloat16")),
     "Glm4ForCausalLM": ModelSpec(package="sglang_neuron.models.glm4", kv_cache_dtypes=("auto", "bf16", "bfloat16")),

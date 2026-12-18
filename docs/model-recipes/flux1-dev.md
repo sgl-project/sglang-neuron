@@ -48,6 +48,11 @@ The SGLang launcher is the process you start (`sglang generate`, `sglang serve` 
    2. once torch-neuronx is loaded, the Neuron device is torch's accelerator, and SGLang
       Diffusion queries it at import, which starts the runtime on every visible core. The
       workers then cannot claim their cores.
+   3. the Neuron SDK 2.34 container's torchao-neuron loads torch-neuronx and reads the device
+      when transformers or diffusers import its MX formats. The plugin's LLM platform entry
+      point (`sglang_neuron:activate`), which `import sglang` runs, replaces that check
+      (`sglang_neuron/torchao_neuron.py`), so a `DiffGenerator` script imports SGLang before
+      transformers or diffusers, or calls `sglang_neuron.torchao_neuron.install()` first.
 
    The platform fails at start, naming the variable, when the launcher has started the
    runtime.

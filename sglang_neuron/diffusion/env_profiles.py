@@ -148,12 +148,25 @@ WAN22 = DiffusionEnvProfile(
 )
 
 # LingBot-World-V2 real-time serving: every component at LNC 1 (the DiT TP8 x CP8 on 64 physical
-# cores, the role workers' 16-rank world on cores 64-79). The Wan runtime debug buffers (intra-RDH
-# channel buffer, CC DMA packet size) stay at the runtime defaults, as the pipeline was validated.
-# A cold load compiles the 2 x 8 VAE / encoder world for a long time, hence the 14400 s NEFF
+# cores, the role workers' world on the next 8 or 16 visible cores). The Wan runtime debug buffers
+# (intra-RDH channel buffer, CC DMA packet size) stay at the runtime defaults, as the pipeline was
+# validated. A cold load compiles the VAE / encoder world for a long time, hence the 14400 s NEFF
 # lock. No compile artifacts under the working directory (a served process).
 # LNC 1 is assigned, not defaulted: the Neuron container exports NEURON_LOGICAL_NC_CONFIG=2, and
-# the core layout (TP8 x CP8 on 64 physical cores, the role workers on 64-79) is LNC 1's.
+# the core layout (TP8 x CP8 on 64 physical cores, the role workers after them) is LNC 1's.
+# TORCH_NEURONX_ENABLE_STREAMS=1 is assigned too: the DiT runtime reads back on torch-neuronx's side
+# stream (device_io.check_streams refuses a process without it), and a rank launcher may
+# apply this profile without the platform's enable_streams().
+# The DiT keeps up to 16 graph launches in flight (backend.device_io's bound): a chunk boundary
+# queues the next chunk whole (its prep, 4 denoise steps and the commit) behind the current
+# chunk's commit and, with monolithic serving, the current chunk's decode (3 launches) and the
+# next chunk's condition encode (4, until its fixed point), about 14 launches. With the bound
+# above them the host reaches the frames' readback without waiting for the oldest launches, so a
+# chunk's frames are read as soon as its decode finishes. The runtime's queue per execution unit
+# (NEURON_RT_XU_COMPUTE_MAX_QUEUED_REQUESTS) is set to 32 above the bound, as the LLM servers
+# run with (model_executor.runtime_init; 63 on a decode server). Both are defaults: any bound of 2 or more serves (fewer of the next
+# chunk's launches are queued early), the bound must stay below NEURON_RT_IO_RING_CACHE_SIZE
+# (device_io.check_io_ring), and the runtime queue above the bound.
 LINGBOT_WORLD = DiffusionEnvProfile(
     NEURON_RT_DBG_INTRA_RDH_CHANNEL_BUFFER_SIZE=None,
     NEURON_RT_DBG_CC_DMA_PACKET_SIZE=None,
@@ -161,7 +174,13 @@ LINGBOT_WORLD = DiffusionEnvProfile(
     TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS=None,
     TORCH_NEURONX_DEBUG_DIR=None,
     TORCH_NEURONX_NEFF_CACHE_LOCK_TIMEOUT="14400",
-    extra=EnvWrites(assign={"NEURON_LOGICAL_NC_CONFIG": "1"}),
+    extra=EnvWrites(
+        assign={"NEURON_LOGICAL_NC_CONFIG": "1", "TORCH_NEURONX_ENABLE_STREAMS": "1"},
+        setdefault={
+            "SGLANG_NEURON_MAX_INFLIGHT_LAUNCHES": "16",
+            "NEURON_RT_XU_COMPUTE_MAX_QUEUED_REQUESTS": "32",
+        },
+    ),
 )
 
 # Process-wide defaults, written by the platform for every model before workers spawn.

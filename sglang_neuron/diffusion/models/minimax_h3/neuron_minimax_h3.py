@@ -220,7 +220,11 @@ class NeuronMiniMaxH3Model(nn.Module):
         dtype: torch.dtype = torch.bfloat16,
         vae_patch_parallel_size: int = 64,
         model_config: dict | None = None,
+        quantization: str | None = None,
+        quantization_ignored_layers: list[str] | None = None,
     ):
+        """``quantization`` / ``quantization_ignored_layers``: the DiT's online quantization
+        (``MiniMaxH3Transformer3DModel``)."""
         super().__init__()
         self.model_path = model_path
         self.device = neuron_device()
@@ -250,7 +254,11 @@ class NeuronMiniMaxH3Model(nn.Module):
         )
         cfg.update(model_config or {})
         # Not cast: a cast would round the FP32 rope.inv_freq buffer to BF16.
-        self.transformer = MiniMaxH3Transformer3DModel(**cfg)
+        self.transformer = MiniMaxH3Transformer3DModel(
+            **cfg,
+            quantization=quantization,
+            quantization_ignored_layers=quantization_ignored_layers,
+        )
         # ((conditioned, video timesteps, audio timesteps), each step's block_modulations).
         self._adaln_cache: tuple[tuple, list[tuple[torch.Tensor, ...]]] | None = None
         # Eager until compile_denoise_update.

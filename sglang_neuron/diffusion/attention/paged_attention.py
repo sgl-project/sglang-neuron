@@ -333,8 +333,8 @@ def visible_history_blocks(
 #: The LNCs the paged FA2 kernel runs at (LNC 2: the two cores split the heads).
 FA2_PAGED_SUPPORTED_LNC = (1, 2)
 #: Platform targets without instructions the paged FA2 kernel's Trainium 3 engine plan uses
-#: (``nisa.exponential``, ``nisa.activate2``); they take ``attention_cte``.
-FA2_PAGED_UNSUPPORTED_TARGETS = frozenset({"trn3pre"})
+#: (``nisa.exponential``, ``nisa.activate2``); they take ``attention_cte``. Every released target has them.
+FA2_PAGED_UNSUPPORTED_TARGETS = frozenset()
 
 
 @functools.cache

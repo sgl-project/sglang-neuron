@@ -1,7 +1,8 @@
 # MiniMax-H3 on Neuron
 
 With this plugin, SGLang Diffusion serves `MiniMaxAI/MiniMax-H3` on a trn2.48xlarge, with BF16
-weights, on torch-neuronx: one video with a stereo soundtrack per request, for two tasks:
+weights, and on Trn3 with the DiT in FP8 ([FP8 on Trn3](#fp8-on-trn3)), on torch-neuronx: one
+video with a stereo soundtrack per request, for two tasks:
 
 - **t2va**: the prompt alone;
 - **fl2va**: the prompt and a first keyframe, a last keyframe, or both.
@@ -172,6 +173,46 @@ docker run --rm --init --ipc=host --cap-add SYS_NICE \
       --num-gpus 64 --tp-size 8 --warmup-mode request --host 0.0.0.0 --port 30000
 ```
 
+## FP8 on Trn3
+
+`--quantization fp8` runs the DiT's projections on FP8 weights, quantized from the BF16 checkpoint
+as they load: E4M3 with one FP32 scale per output column. The FP8 projections are the text
+projection (`context_embedder`), the Q/K/V, output and FFN projections of the token refiner and of
+the blocks, the blocks' AdaLN projections and `norm_out`'s. The Qwen3-VL conditioner, the VAEs,
+the timestep embedding, the patch embeddings and output projections, the norms, RoPE, the
+attention and the biases stay BF16. The kernels quantize the activations: under SP the blocks'
+attention and FFN projections in MX blocks of 32 values (MXFP8), every other projection per row.
+
+Add the flag to the launch. Python:
+
+```python
+generator = DiffGenerator.from_pretrained(
+    model_path="/work/models/MiniMax-H3", num_gpus=64, tp_size=8, quantization="fp8"
+)
+```
+
+Server:
+
+```bash
+/work/venv/bin/sglang serve --model-type diffusion --model-path /work/models/MiniMax-H3 \
+  --num-gpus 64 --tp-size 8 --warmup-mode request --quantization fp8 --port 30000
+```
+
+`--quantization-ignored-layers` keeps layers in BF16. It takes the names of SGLang's MiniMax-H3
+DiT, matched as SGLang matches them: a pattern names a layer, one of its dotted prefixes, or a
+run of dotted segments inside it. For example, `blocks.49` keeps the last block in BF16, `mlp`
+every FFN, `condition_proj` the text projection and `final_layer.adaln_proj.linear` `norm_out`'s
+projection.
+A whole module stays BF16 when a pattern names one of its linears: a block's attention, its FFN,
+its AdaLN projection, a refiner block's attention or FFN. So `blocks.0.attn.out_proj` keeps block
+0's Q/K/V in BF16 too. The fused Q/K/V matches by its shards' names (`q_proj`, `k_proj`,
+`v_proj`), and a pattern list that keeps some of its shards but not all is refused.
+
+The transformer's per-component flags work too, as SGLang's transformer loader reads them:
+`--transformer-quantization fp8` is `--quantization fp8`, and with it
+`--component-quantization-ignored-layers.transformer` takes the place of
+`--quantization-ignored-layers`.
+
 ## Compiled shapes
 
 The DiT's packed sequence holds the text, keyframe, video and audio rows, so the first request at
@@ -193,6 +234,9 @@ filled before the file existed, record it with
 - CFG parallel: the checkpoint is guidance-distilled.
 - More than one prompt or output per request, fewer than 2 steps, the condition noise
   augmentation, Cache-DiT, Spectrum and rollout.
+- `--quantization` other than `fp8`, and `fp8` on a platform other than Trn3.
+- Quantization of any component other than the transformer (`--text-encoder-quantization`, for
+  example).
 
 ## Limitations
 

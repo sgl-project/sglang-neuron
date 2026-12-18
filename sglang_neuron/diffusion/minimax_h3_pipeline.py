@@ -3,8 +3,9 @@
 
 Requests are SGLang's MiniMax-H3 requests (``task``, ``conditions``, ``target``), resolved by its
 admission before the queue. One stage runs ``NeuronMiniMaxH3Model.generate`` on every rank in
-lockstep. Launch with ``--num-gpus 64 --tp-size 8`` on trn2.48xlarge; the model builds its own
-TP x CP groups.
+lockstep. Launch with ``--num-gpus 64 --tp-size 8`` on trn2.48xlarge or a Trn3 instance; the model
+builds its own TP x CP groups. ``--quantization fp8`` or ``--transformer-quantization fp8`` (Trn3)
+runs the DiT's projections on FP8 weights quantized as they load.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from sglang.multimodal_gen.runtime.utils.vision import load_image
 
 from sglang_neuron.diffusion.distributed.groups import get_world_group
 from sglang_neuron.diffusion.models.minimax_h3 import MINIMAX_H3_CLASS_NAME
+from sglang_neuron.diffusion.quantization.components import dit_quantizations
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +51,16 @@ MINIMAX_H3_ALLOW_PATTERNS = (
     "scheduler/*",
     "audio_scheduler/*",
 )
+
+
+def transformer_quantization(server_args) -> tuple[str | None, list[str] | None]:
+    """The DiT's quantization method and ignored layers as SGLang's transformer loader resolves them
+    (``_server_args_for_transformer_component``): ``--transformer-quantization`` and
+    ``--component-quantization-ignored-layers.transformer`` over ``--quantization`` and
+    ``--quantization-ignored-layers``. Another component's quantization is refused: the Neuron
+    model loads the text encoder and the VAEs unquantized."""
+    return dit_quantizations(server_args, "MiniMax-H3", ("transformer",))["transformer"]
+
 
 @dataclass
 class NeuronMiniMaxH3PipelineConfig(PipelineConfig):
@@ -275,6 +287,7 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
         )
         model_path = _local_model_path(self.model_path)
         t0 = time.perf_counter()
+        quantization, quantization_ignored_layers = transformer_quantization(server_args)
         # The Neuron modules create their parameters in the model dtype (torch's default here).
         previous_dtype = torch.get_default_dtype()
         torch.set_default_dtype(torch.bfloat16)
@@ -284,6 +297,8 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
                 dtype=torch.bfloat16,
                 vae_patch_parallel_size=world,
                 model_config=server_args.pipeline_config.transformer_overrides,
+                quantization=quantization,
+                quantization_ignored_layers=quantization_ignored_layers,
             )
             model.load_weights()
         finally:

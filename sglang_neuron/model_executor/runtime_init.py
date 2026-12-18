@@ -75,10 +75,10 @@ def runtime_defaults(role: str, giga_decode: bool = False, scratchpad_page_mb: i
     thread. So every role of it gets the giga-kernel decode's settings: the DMA settings, 63 queued executions, no
     low-latency completion thread and the highest DMA service level.
 
-    A model's declared decode layout (``decode_layout``: its ``runtime_env`` pairs, ServingPolicy.decode_runtime_env)
-    runs the model's own programs, compiled for the layout's settings: its ranks start with those settings and with
-    none of the role's defaults above, which the platform's own graphs are compiled and validated with (their
-    scratchpad page among them)."""
+    A model's declared decode layout with runtime settings (``decode_layout``: its ``runtime_env`` pairs,
+    ServingPolicy.decode_runtime_env) runs the model's own programs, compiled for those settings: its ranks start with
+    them and with none of the role's defaults above, which the platform's own graphs are compiled and validated with
+    (their scratchpad page among them). A layout that declares none (GPT-OSS's) starts with the role's defaults."""
     if decode_layout:
         return dict(decode_layout)
     settings = {

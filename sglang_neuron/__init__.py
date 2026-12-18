@@ -9,4 +9,8 @@ def activate() -> str | None:
     """
     if find_spec("torch_neuronx") is None:
         return None
+    # before SGLang imports transformers, whose torchao quantizer would otherwise import torch_neuronx (torchao_neuron)
+    from sglang_neuron import torchao_neuron
+
+    torchao_neuron.install()
     return "sglang_neuron.platform.NeuronSRTPlatform"

@@ -90,17 +90,19 @@ def _check_dcp_widening(allocator) -> None:
 # declares when its pages are zeroed (``zero_policy``) and offers one fill, ``zero_pages(page_ids)``; this allocator
 # runs that fill on one path, at the point the policy names:
 #   on_free  - when a page returns to the free list (_release_page_ids; every free path reaches it). The default: the
-#              MLA / DSA pools. Decode-safe: a decode's freed pages are staged behind the launches issued up to the
-#              free (merge_and_sort_free), so the fill runs before a NIXL receive can target the page again.
+#              MLA / DSA and MHA pools. Decode-safe: a decode's freed pages are staged behind the launches issued up to
+#              the free and behind the fill itself (merge_and_sort_free), so the fill has finished on the device before
+#              a NIXL receive can target the page again.
 #   on_alloc - when a page is handed out (alloc, alloc_extend, alloc_decode; every allocation takes its pages from
 #              free_pages). For a pool that zeroes pages for kernels reading whole blocks past a sequence's end only on
 #              the pages it hands out (the FP8 MLA row pool, KVLayout.zero_fresh_pages). Refused on a PD decode: a
 #              decode's pages receive their KV over NIXL right after the allocation, which the device does not order
 #              behind the fill.
-# A device fill rewrites more of a buffer than the pages it names (measured with the HiCache host tier: bytes a
-# concurrent HiCache load DMA wrote into other pages went back), so whichever fill runs first waits on the host for the
-# HiCache loads in flight (host_pool.wait_for_loads; free with no HiCache) unless the pool declares its fill
-# load-safe (``zero_fill_load_safe``).
+# A device fill can rewrite more of a buffer than the pages it names: with the HiCache host tier, bytes a concurrent
+# HiCache load DMA wrote into other pages went back (measured on the MLA pools' fill). So whichever fill runs first
+# waits on the host for the HiCache loads in flight (host_pool.wait_for_loads; free with no HiCache) unless the pool
+# declares its fill load-safe (``zero_fill_load_safe``); the MHA pools' fill is a compiled index_fill_ too, so it
+# waits as well.
 ZERO_ON_FREE = "on_free"
 ZERO_ON_ALLOC = "on_alloc"
 ZERO_POLICIES = (ZERO_ON_FREE, ZERO_ON_ALLOC)
@@ -199,16 +201,21 @@ class NeuronPagedTokenToKVPoolAllocator(PageSetFreeMixin, PagedTokenToKVPoolAllo
         _refuse_unserved_fresh_pages(self)
 
     def clear(self):
-        # this thread's launch count (device_io.launches) when each staged batch was freed, in staged_pages' order
+        # this thread's launch count (device_io.launches) when each staged batch was freed, in staged_pages' order, and
+        # the event after the batch's zero fill (device_io.queued_event; None without a fill or off a NeuronCore)
         self._staged_launches = []
+        self._staged_fills = []
         super().clear()
 
     def _release_page_ids(self, *page_ids: torch.Tensor):
         # every free path reaches here, so a pool zeroing on free zeroes a page exactly when it returns to the free list
         zero = page_zeroer(getattr(self, "_kvcache", None), ZERO_ON_FREE)
+        filled = False
         if zero is not None:
             for pages in page_ids:
-                zero(pages)
+                if pages.numel():
+                    zero(pages)
+                    filled = True
         # getattr: a bare instance (a unit test's object.__new__) has no launch bookkeeping
         launch_guarded = getattr(self, "launch_guarded", False)
         if launch_guarded:
@@ -225,7 +232,11 @@ class NeuronPagedTokenToKVPoolAllocator(PageSetFreeMixin, PagedTokenToKVPoolAllo
                                    "may still write them")
         super()._release_page_ids(*page_ids)
         if launch_guarded:
+            # the fill is queued behind the launches so far and before the next, and a NIXL receive is ordered behind
+            # neither, so the batch waits for its fill as for its launches
+            fill = device_io.queued_event() if filled else None
             self._staged_launches.extend([device_io.launches()] * len(page_ids))
+            self._staged_fills.extend([fill] * len(page_ids))
 
     def merge_and_sort_free(self, need_pages: Optional[int] = None):
         """Return the staged pages to the free list.
@@ -234,10 +245,11 @@ class NeuronPagedTokenToKVPoolAllocator(PageSetFreeMixin, PagedTokenToKVPoolAllo
         finished request's row stays in the steps already launched (one, or the result lag's in-flight bound), and the
         page's next owner may get its KV over NIXL, which the device doesn't order behind them. Each staged batch
         carries this thread's launch count at its free and is safe once device_io.retired_launches, a lower bound,
-        reaches it. The safe batches go back without a wait; the rest wait for this thread's launches only when the
-        safe ones leave an allocation of ``need_pages`` short, or when the caller names no need (SGLang's own merges,
-        which take every staged page). The decode radix cache's evictions and duplicate inserts free through
-        free_segment too, so their pages are staged the same way.
+        reaches it, and once its zero fill (a pool zeroing on free) has finished, which runs after those launches and
+        is no launch itself. The safe batches go back without a wait; the rest wait for this thread's launches and
+        their fills only when the safe ones leave an allocation of ``need_pages`` short, or when the caller names no
+        need (SGLang's own merges, which take every staged page). The decode radix cache's evictions and duplicate
+        inserts free through free_segment too, so their pages are staged the same way.
 
         A prefill's staged pages go back as upstream's do (launch_guarded). A prefill frees a request's pages once its
         KV transfer has ended, so its own forward has finished before the transfer starts; the launches still in flight
@@ -251,7 +263,7 @@ class NeuronPagedTokenToKVPoolAllocator(PageSetFreeMixin, PagedTokenToKVPoolAllo
             return super().merge_and_sort_free()
         if not self.staged_pages:
             return
-        if len(self._staged_launches) != len(self.staged_pages):
+        if not len(self._staged_launches) == len(self._staged_fills) == len(self.staged_pages):
             # SGLang staged a batch past _release_page_ids, so the counts no longer say which batch is safe
             raise RuntimeError(f"{len(self.staged_pages)} staged page batches but {len(self._staged_launches)} launch "
                                f"counts: SGLang staged pages another way than {__name__} was written against; "
@@ -260,20 +272,33 @@ class NeuronPagedTokenToKVPoolAllocator(PageSetFreeMixin, PagedTokenToKVPoolAllo
 
         retired = device_io.retired_launches()
         safe = [freed <= retired for freed in self._staged_launches]
+        # the fills finish in queue order on one stream, so the newest finished one covers every older one
+        for i in reversed(range(len(self._staged_fills))):
+            fill = self._staged_fills[i]
+            if fill is None or not safe[i]:
+                continue
+            if fill.query():
+                break
+            safe[i] = False
         if not all(safe):
             safe_pages = sum(pages.numel() for pages, ok in zip(self.staged_pages, safe) if ok)
             if need_pages is not None and len(self.free_pages) + safe_pages >= need_pages:
                 self._merge_staged(safe)
                 return
             device_io.wait_launches()
+            for fill, ok in zip(self._staged_fills, safe):
+                if fill is not None and not ok:
+                    fill.synchronize()
         super().merge_and_sort_free()
         self._staged_launches = []
+        self._staged_fills = []
 
     def _merge_staged(self, take: list) -> None:
         """Move the staged batches ``take`` marks to the free list, sorted as SGLang's merge sorts it."""
         taken = [pages for pages, moved in zip(self.staged_pages, take) if moved]
         self.staged_pages = [pages for pages, moved in zip(self.staged_pages, take) if not moved]
         self._staged_launches = [freed for freed, moved in zip(self._staged_launches, take) if not moved]
+        self._staged_fills = [fill for fill, moved in zip(self._staged_fills, take) if not moved]
         self.num_staged_pages = sum(pages.numel() for pages in self.staged_pages)
         self.free_pages, _ = torch.sort(torch.cat((self.free_pages, *taken)))
 

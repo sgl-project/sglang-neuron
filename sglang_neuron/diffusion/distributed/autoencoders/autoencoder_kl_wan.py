@@ -241,6 +241,24 @@ def _tail_cache(x):
     return x[:, :, -CACHE_T:, :, :].clone(memory_format=torch.contiguous_format)
 
 
+def first_frame_caches(feat_cache, templates):
+    """A session's caches after its first frame ran on ``None`` (zero) history.
+
+    With no history, a layer caches only the frames it saw (or nothing, where it skips its
+    temporal convolution on the first frame). The zero-initialized caches the next frame
+    expects hold zeros there, so each entry is front-padded with zero frames to its
+    template's shape (``None``: all zeros).
+    """
+    out = []
+    for cache, ref in zip(feat_cache, templates, strict=True):
+        if cache is None:
+            cache = torch.zeros_like(ref)
+        elif cache.shape[2] < ref.shape[2]:
+            cache = F.pad(cache, (0, 0, 0, 0, ref.shape[2] - cache.shape[2], 0))
+        out.append(cache)
+    return out
+
+
 class WanCausalConv3d(nn.Conv3d):
     r"""
     A custom 3D causal convolution layer with feature caching support.
@@ -360,22 +378,45 @@ class WanCausalConv3d(nn.Conv3d):
     # halo (attached on the host), so only time is padded.
     _input_haloed = False
 
+    def _no_history_single_frame(self, x, cache_x) -> bool:
+        """Whether only the last temporal tap sees a nonzero frame: one frame with no history.
+
+        The causal padding then puts ``kernel_t - 1`` zero frames before it, so the
+        ``(kernel_t, k, k)`` convolution equals the ``(1, k, k)`` convolution with the last
+        temporal slice of the filters (exact: the dropped taps multiply zeros). This is a
+        session's first frame, whose history is zero; it avoids the temporal concatenation,
+        which the compiler lowers to per-pixel transposes at one frame. Only the spatially
+        sharded convolutions take it; the other decodes keep their convolution as it is.
+        """
+        return (
+            (self._input_haloed or self._spatial_shard is not None)
+            and cache_x is None
+            and x.shape[2] == 1
+            and self.stride[0] == 1
+            and self._padding[4] == self.kernel_size[0] - 1 > 0
+        )
+
     def forward(self, x, cache_x=None):
         padding = list(self._padding)
-        if cache_x is not None and self._padding[4] > 0:
+        no_history = self._no_history_single_frame(x, cache_x)
+        if no_history:
+            padding[4] = 0
+        elif cache_x is not None and self._padding[4] > 0:
             x = torch.cat([cache_x, x], dim=2)
             padding[4] -= cache_x.shape[2]
 
         if self._input_haloed:
             x = F.pad(x, (0, 0, 0, 0, padding[4], padding[5]))
-            return F.conv3d(x, self.weight, self.bias, self.stride)
+            weight = self.weight[:, :, -1:] if no_history else self.weight
+            return F.conv3d(x, weight, self.bias, self.stride)
 
         if self._spatial_shard is not None:
             # Exact sharded conv: exchange the spatial halo (after the temporal cache
             # prepend, so cached frames' edges travel too), then pad time only.
             x = self._spatial_shard.halo(x, self._padding[0])
             x = F.pad(x, (0, 0, 0, 0, padding[4], padding[5]))
-            return F.conv3d(x, self.weight, self.bias, self.stride)
+            weight = self.weight[:, :, -1:] if no_history else self.weight
+            return F.conv3d(x, weight, self.bias, self.stride)
 
         nki_out = self._maybe_nki_forward(x, padding)
         if nki_out is not None:
@@ -711,7 +752,9 @@ class WanAttentionBlock(nn.Module):
         if self._spatial_shard is not None:
             # Global over the frame: gather the full frame, attend, keep this block.
             ctx = self._spatial_shard
-            return ctx.select_block(self._forward_full(ctx.gather_full(x)))
+            # A padded frame attends over its real rows only.
+            full = ctx.crop_rows(ctx.gather_full(x))
+            return ctx.select_block(ctx.pad_rows(self._forward_full(full)))
         return self._forward_full(x)
 
     def _forward_full(self, x):

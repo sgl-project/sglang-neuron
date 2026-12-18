@@ -122,8 +122,10 @@ therefore serve the launch without it, so registration fails closed:
   `dp_controller_blocking_recv`, `prefill_dispatch_dp_rank`, `pd_status_lock`, `pd_decode_result_lag`,
   `bootstrap_listen_backlog`, `detokenizer_sender` and three of the NIXL patches (`nixl_head_major`,
   `nixl_peer_refusal`, `nixl_settle_then_ack`) are built this way.
-- The torch and torch-neuronx functions the plugin wraps are pinned the same way, against torch 2.14.0 and torch-neuronx
-  2.14.3.0.2115+149b6fca1 (`sglang_neuron/backend/torch_pins.py`, `sglang_neuron/backend/executor_cache.py`,
+- The torch and torch-neuronx functions the plugin wraps are pinned the same way, against torch 2.14.0 and the
+  torch-neuronx build the release pin names (`[torch-neuronx] build` in the machine's pin,
+  `sglang_neuron/release/neuron_sdk.toml` or `neuron_sdk_arm64.toml`;
+  `sglang_neuron/backend/torch_pins.py`, `sglang_neuron/backend/executor_cache.py`,
   `sglang_neuron/backend/direct_submit.py`, `sglang_neuron/distributed/gloo_device.py`).
 - A launch hook that fails is recorded, and the platform defaults refuse the launch with its error, where the user sees
   it. A runtime hook that fails raises `SystemExit("sglang_neuron: runtime registration failed (...)")`, which SGLang's
@@ -148,7 +150,7 @@ the hook that notes a pass carries a chunked request (AROUND). The hooks, by wha
 | | `init_model_parallel_group` (AROUND) | Turns every device communicator off: the groups are gloo, and the device collectives run inside the graphs. |
 | | `dp_attention.memcpy_func` (REPLACE) | SGLang's torch copy instead of its CUDA-only Triton copy. |
 | | `get_available_gpu_memory` (AROUND), `KVCacheConfigurator._apply_token_constraints` (AROUND) | The KV pool sized from the NeuronCore's HBM ([Pool size](#pool-size)). |
-| | `_bind_threads_if_cpu`, `adjust_config_with_unaligned_cpu_tp` (AROUND, skipped) | SGLang's CPU-engine thread binding and TP head re-alignment do not apply: `cpu` is only where SGLang's tensors live. |
+| | `_bind_threads_if_cpu`, `_init_cpu_threads_env`, `adjust_config_with_unaligned_cpu_tp` (AROUND, skipped) | SGLang's CPU-engine thread binding, its `sgl_kernel` setup (which an arm64 host would run; the image has no `sgl_kernel`) and TP head re-alignment do not apply: `cpu` is only where SGLang's tensors live. |
 | | `get_numa_node_if_available` (AROUND) | Each scheduler binds to its NeuronCore's NUMA node ([Process groups and placement](#process-groups-and-placement)). |
 | | `ModelRunner.sample` (AROUND), `SamplingBatchInfo.from_schedule_batch` (AROUND, sampled device modes only) | The device sampler's tokens instead of SGLang's sampler, which runs only on the host sampler's logits, and a seed for every row ([Device sampling](#device-sampling), [The host sampler](#the-host-sampler)). |
 | | `PrefillAdder.add_one_req`, `preempt_to_schedule` (AROUND); `add_chunked_req` (REPLACE, and AROUND); `add_one_req_ignore_eos`, `Scheduler.init_deterministic_inference_config` (AROUND) | One request per prefill forward, on the chunk grid ([One request per prefill forward](#one-request-per-prefill-forward)). |
@@ -208,8 +210,9 @@ flowchart LR
    ([The serving policy](#the-serving-policy)).
 9. **Decode batch sizes.** Without `--cuda-graph-bs-decode` or decode sizes in `--cuda-graph-config`, the platform sets
    SGLang's decode batch sizes ([Buckets](#buckets)).
-10. **Process settings.** `TORCH_NEURONX_ENABLE_STREAMS=1` is set whatever the environment holds, and
-    `NEURON_LOGICAL_NC_CONFIG` is set from the layout: 1 on the giga-kernel decode, else the model's degree (2, or 1
+10. **Process settings.** `TORCH_NEURONX_ENABLE_STREAMS=1` is set whatever the environment holds
+    (`platform.enable_streams`); the diffusion platform sets it the same way for its workers. `NEURON_LOGICAL_NC_CONFIG`
+    is set from the layout: 1 on the giga-kernel decode, else the model's degree (2, or 1
     for GLM-5.2, catalog `logical_nc`). The launching
     process has already imported torch-neuronx, whose import writes an unset variable back (streams as `0`, the LNC as
     the host's default), so a launch's own value cannot be told from none. The platform logs a replaced
@@ -445,9 +448,10 @@ sequenceDiagram
   registration and the rank tensors a graph reads are in
   [The groups the plugin builds](parallelism.md#the-groups-the-plugin-builds) and
   [One program for every rank](parallelism.md#one-program-for-every-rank).
-- **CPUs.** On a trn3 host the launching process leaves vCPU 2 and its hyperthread siblings out of its CPU affinity,
-  which every process it starts inherits: the hypervisor takes them from time to time
-  (`sglang_neuron/cpu_placement.py`).
+- **CPUs.** On an x86 Trn3 host the launching process leaves vCPU 2 and its hyperthread
+  siblings out of its CPU affinity, which every process it starts inherits: the hypervisor takes them from time to time
+  (`sglang_neuron/cpu_placement.py`). A Trn3 Gen2 host keeps every CPU, since the steal was measured on x86 Trn3
+  hosts only.
 - **NUMA.** Every role binds each scheduler to the NUMA node of its NeuronCore, read from `neuron-ls` (NeuronCore
   numbering is not PCI order), unless the launch passes `--numa-node`. An unbound scheduler's pages migrate under the
   kernel's automatic NUMA balancing, whose page faults land inside its steps' submits, and one rank's late launch holds
@@ -481,7 +485,7 @@ module of its own PD KV hand-off (`kv_handoff`), for a decode whose KV lives in 
 
 | Architecture | Package | KV dtypes | Other |
 | --- | --- | --- | --- |
-| `GptOssForCausalLM` | `sglang_neuron.models.gpt_oss` | `fp8_e4m3` | quantization `mxfp4`; launch setting `NKILIB_EXPERIMENTAL_ATTN_TKG_NO_SWAP=1` |
+| `GptOssForCausalLM` | `sglang_neuron.models.gpt_oss` | `fp8_e4m3` | quantization `mxfp4`; launch setting `NKILIB_EXPERIMENTAL_ATTN_TKG_NO_SWAP=1`; on the PD decode, one declared decode layout (`decode_layouts`: two nodes, TP32, four DP-attention groups, EP32) |
 | `Qwen3ForCausalLM` | `sglang_neuron.models.qwen3` | `auto`, `bf16`, `bfloat16` | |
 | `Glm4ForCausalLM` | `sglang_neuron.models.glm4` | `auto`, `bf16`, `bfloat16` | |
 | `Qwen3MoeForCausalLM` | `sglang_neuron.models.qwen3_moe` | `auto`, `bf16`, `bfloat16` | |
@@ -733,22 +737,24 @@ without a stamp (`sglang_neuron/backend/compile_cache.py`). `python -m sglang_ne
 stamps a cache its operator knows this checkout's sources built.
 
 The compiler needs no stamp: torch-neuronx keys a NEFF on the version of the neuronxcc package the process imports,
-and the release compiles with the pinned neuronx-cc only (`release/neuron_sdk.toml`). That key describes the
+and the release compiles with the pinned neuronx-cc only (the machine's release pin). That key describes the
 compile only while the `neuronx-cc` first on `PATH` runs that same package, which a GLM-5.2 launch checks before it
 compiles (`Toolchain.same_install` in `sglang_neuron/release/toolchain.py`). `python tools/neuron_release.py digest
 --show` prints the toolchain this environment compiles with.
 
 ### The executor binding cache
 
-torch-neuronx runs a compiled graph through its `Executor`, which prepares every input in Python on every call and
-checks every mutated input's copy-back target before and after the execution. A serving graph has hundreds of inputs
-(weights, KV buffers, tables), and a step changes a few. The executor binding cache
+torch-neuronx runs a compiled graph through its `Executor`, which on every call prepares each input that needs it (in
+Python) and checks every mutated input's copy-back target before and after the execution. A serving graph has
+hundreds of inputs (weights, KV buffers, tables), and a step changes a few. The executor binding cache
 (`sglang_neuron/backend/executor_cache.py`) keeps, per executor and input position, the prepared tensor of an input that
 preparation did not copy, and reuses it while the input is the same object. It skips the copy-back checks while their
 objects are unchanged, and drops the tensor dumper when `TORCH_NEURONX_DYNAMO_TENSOR_DUMPS` is unset. A KV bind
 invalidates it. It also hands each submit the NEFF key of the graph about to run, which the fence reads, and reports
 each executor's first call to the SPMD check, which compares that executor's NEFF key across the ranks. Its wrapped
-methods are pinned to torch-neuronx 149b6fca1, and another build refuses to install it, naming the method.
+methods are pinned to the torch-neuronx build the release pin names, and another build refuses to install it, naming
+the method. An input it does not reuse goes through torch-neuronx's own `Executor._prepare_input`, pinned with the
+wrapped methods, so the cache holds no copy of that preparation to drift from it.
 
 The giga-kernel decode also skips the layers above the executor, through a direct submit
 (`sglang_neuron/backend/direct_submit.py`). Its graph serves one shape under tensor guards only, so dynamo's guards and
@@ -820,10 +826,12 @@ methods raise, since the graphs run attention.
 `build_model_inputs` pads the metadata to the bucket. A prefill takes one request: its token ids are zero-padded, its
 positions padded with the last position, its slots padded with 0 (so padded tokens write page 0), and its block table is
 the context's width (plus one chunk of -1 columns on the chunk grid). A decode pads its rows: padded rows get slot 0 and
-a block table whose column 0 is page 0, so each has one valid key, since a fully masked row would fault the decode
-kernel. Under async execution a decode's graph takes no host `input_ids`. It reads the previous step's device token
-vector, and a `token_control` input names, for each row, the entry of that vector to take or a host token id to use
-instead. The graph returns a fixed width of tokens, the largest batch bucket
+position 0, so each has one valid key, its own token (a fully masked row faults the decode kernel). Column 0 of a
+padded row's table is the first real row's first block, so no padded row makes a real row's tile read page 0; under
+DCP, and in a batch with no real row, it is page 0 ([Page 0 and padding](#page-0-and-padding)). Under async execution a
+decode's graph takes no host `input_ids`. It reads the previous step's device token vector, and a `token_control` input
+names, for each row, the entry of that vector to take or a host token id to use instead. The graph returns a fixed
+width of tokens, the largest batch bucket
 ([Fixed-width decode token I/O](async-scheduling-and-execution.md#fixed-width-decode-token-io)).
 
 A prefill's token ids, positions, slots, block table, cached prefix and sampling position go up in one upload (in a
@@ -1106,9 +1114,27 @@ declare, cache parameters of another shape or dtype, and a radix cache whose che
 ### Page 0 and padding
 
 Page 0 absorbs everything that is not a real request's KV. A prefill's padded tokens write slot 0, and a decode's padded
-rows write slot 0 and read block 0 at column 0. Warm-up and an idle DP rank's dummy steps write only slot 0 and read
-only block 0; a decode dummy reads a live context of 1024 tokens laid over block 0 and -1 after it, since a one-token
-context makes an idle rank's dummy step slower than the real ranks' steps, which all wait for it.
+rows write slot 0. Warm-up and an idle DP rank's dummy steps write only slot 0 and attend only their own token: a decode
+dummy is a one-token row at position 0 on block 0.
+
+The decode kernel reads every column of a row's table, gathering a `-1` column from pool pages spread over the cache
+(page 0 among them, page 0 alone for a cache under 128 blocks), and puts the positions it masks through P@V as 0 x V,
+over the whole batch in one tile: one non-finite value in a page a row reads, masked or not, reaches every row. So the
+reads stay on finite bytes:
+
+- the warm-up's dummies write slot 0 while reading it, so the runtime zeroes page 0 of its MHA pools once its shapes
+  are warm (`zero_reserved_kv_page`);
+- on the transformer core a real row's columns past its pages repeat its own first block, and a decode's padded rows
+  name the first real row's first block, so no row of a batch with a real row reads page 0 there. GPT-OSS's kernels
+  take `-1` columns, which gather pool pages spread over the cache, so they rely on every page staying finite: zeroed
+  as the pool is built and on free (below), and page 0 again after the warm-up, written since only through slot 0
+  (padded tokens and rows, idle-rank dummies, under DCP the tokens another rank owns);
+- a freed page is zeroed before it is handed out again, so its tail past a new row's position holds no earlier
+  request's bytes: the MHA pools' and the paged MLA / DSA pools' zero-page contract (`mem_cache/allocator.py`; the
+  [MLA pool](#the-mla-pool) zeroes pages only as it hands them out, and only when its model declares it). Each
+  pool's fill waits for the HiCache loads in flight.
+  On a disaggregated decode a freed page goes back only once its launches and its zero fill have finished, since a
+  NIXL receive is ordered behind neither.
 
 ### Sliding-window layers
 
@@ -1402,9 +1428,9 @@ never serving it with an option silently dropped.
 - the launch hooks not installed (an SGLang that changed under a hook), and a launch without `SGLANG_PLATFORM=neuron`;
 - an architecture the catalog does not list;
 - `--attn-cp-size` above 1, and `--nnodes` above 1 (an xPyD deployment runs several single-node servers), except a PD
-  decode in a layout over that many nodes that its model declares (`ModelSpec.decode_layouts`: Kimi-K3's two-node
-  decode). `serving_policy.declared_decode_layout` selects the layout by `--nnodes` and `--tp-size`, and refuses the
-  launch, naming each flag of the layout it misses;
+  decode in a layout over that many nodes that its model declares (`ModelSpec.decode_layouts`: the two-node decodes of
+  Kimi-K3 and GPT-OSS). `serving_policy.declared_decode_layout` selects the layout by `--nnodes` and `--tp-size`, and
+  refuses the launch, naming each flag of the layout it misses;
 - `--dcp-size` above 1 on any launch but these, with every reason named
   ([Decode context parallelism](decode-context-parallelism.md#how-it-works)): a PD decode of one TP group (no DP
   attention, no `--dp-size`) of a model that declares decode context parallelism; a PD decode in a decode layout its

@@ -9,8 +9,8 @@ registration (the Kimi-K3 decode, models/kimi_k3/decode/sgl_pools.py):
   registration, after the DCP frame. A prefill reads it by its own prefix; upstream's parser and the DCP frame's
   reader ignore it.
 
-A pool without either attribute changes nothing. Registered on a decode of a model-declared decode layout, after
-dcp_page_transfer.register_decode, whose source pins cover both targets."""
+A pool without either attribute changes nothing. Registered on a decode of a model-declared decode layout with DCP,
+after dcp_page_transfer.register_decode, whose source pins cover both targets."""
 
 from __future__ import annotations
 

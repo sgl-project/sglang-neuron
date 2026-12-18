@@ -783,6 +783,7 @@ class NeuronWanModel(nn.Module):
         vae_patch_parallel_size: int = 16,
         boundary_ratio: float | None = None,
         model_config: dict | None = None,
+        quantization: dict[str, str | None] | None = None,
     ):
         """Build every component on the CPU (DiT weights load in ``load_weights``).
 
@@ -796,6 +797,8 @@ class NeuronWanModel(nn.Module):
             boundary_ratio: Expert boundary; ``None`` uses ``model_index.json``'s. 1.0 drops the
                 high-noise expert, 0.0 the low-noise one.
             model_config: Transformer config overrides (default ``tp_sequence_parallel=True``).
+            quantization: Each expert's ``quantization`` (``WanTransformer3DModel``) by component
+                name (``transformer``, ``transformer_2``), where set.
         """
         nn.Module.__init__(self)
         from transformers import AutoTokenizer
@@ -850,13 +853,26 @@ class NeuronWanModel(nn.Module):
         self.is_vae_rank = self.vae is not None
 
         overrides = dict(DEFAULT_TRANSFORMER_OVERRIDES if model_config is None else model_config)
+        expert_overrides = {
+            name: {"quantization": method}
+            for name, method in (quantization or {}).items()
+            if method is not None
+        }
         self.transformer = None
         self.transformer_2 = None
         if load_transformer:
-            config = {**load_component_config(model_path, "transformer"), **overrides}
+            config = {
+                **load_component_config(model_path, "transformer"),
+                **overrides,
+                **expert_overrides.get("transformer", {}),
+            }
             self.transformer = WanTransformer3DModel(**transformer_kwargs(config))
         if load_transformer_2:
-            config = {**load_component_config(model_path, "transformer_2"), **overrides}
+            config = {
+                **load_component_config(model_path, "transformer_2"),
+                **overrides,
+                **expert_overrides.get("transformer_2", {}),
+            }
             self.transformer_2 = WanTransformer3DModel(**transformer_kwargs(config))
         active = self.transformer if self.transformer is not None else self.transformer_2
         if active is None:

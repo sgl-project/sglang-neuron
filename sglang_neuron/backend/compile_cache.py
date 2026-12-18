@@ -17,7 +17,7 @@ that names a kernel library may set what the library reads when it traces a kern
 which no key covers.
 
 The compiler needs no stamp: torch-neuronx's key holds neuronx-cc's version, and the release compiles with the pinned
-neuronx-cc only (release/neuron_sdk.toml). The key is true only while the compiler on PATH runs the package whose
+neuronx-cc only (this machine's release pin). The key is true only while the compiler on PATH runs the package whose
 version it names, which a model's launch rules check before the first compile
 (release.toolchain.Toolchain.same_install)."""
 

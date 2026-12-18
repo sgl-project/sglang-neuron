@@ -610,10 +610,10 @@ def _psum_alloc(shape, dtype, sbm, address_offset=0):
 
 
 def is_trn3_b1() -> bool:
-    """Check if running on Trn3 B1 silicon (NeuronCore-v4 sub-version 1).
+    """Check if running on a Trn3 NeuronCore (NeuronCore-v4 sub-version 1).
 
     Returns True when the target is trn3, which supports additional
-    instructions like nisa.exponential. Returns False for trn3pre (A0) and
-    all earlier generations.
+    instructions like nisa.exponential. Returns False for every
+    other target.
     """
     return nisa.get_nc_version() == nisa.nc_version.gen4 and nisa.get_nc_sub_version() == 1

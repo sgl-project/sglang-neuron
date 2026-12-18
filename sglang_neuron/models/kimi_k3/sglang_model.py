@@ -379,8 +379,10 @@ class KimiK3ForConditionalGeneration(ModelHost):
             kda[i] = (state.tensors[conv][index], state.tensors[temporal][index])
         draft = []
         if graph.drafter_writer:
+            from sglang_neuron.mem_cache.memory_pool import zeroed_bytes
+
             width = graph.drafter.row_width
-            draft = [torch.zeros((full.num_blocks, STRIPE, width), dtype=torch.uint8, device=neuron_device())
+            draft = [zeroed_bytes((full.num_blocks, STRIPE, width), neuron_device())
                      for _ in range(graph.drafter.num_layers)]
         self.draft_row_pools = draft
         # the drafter rows live at the MLA pool's pages: a HiCache host copy of a page carries them too

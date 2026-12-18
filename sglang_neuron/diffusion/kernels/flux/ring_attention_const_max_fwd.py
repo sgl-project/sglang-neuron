@@ -56,6 +56,9 @@ from nkilib.core.utils.kernel_assert import kernel_assert
 from nkilib.core.utils.kernel_helpers import div_ceil
 from nkilib.core.utils.modular_allocator import ModularAllocator
 from nkilib.core.utils.stream_shuffle_broadcast import stream_shuffle_broadcast
+
+from sglang_neuron.diffusion.kernels.kv_ring import KMAX_CARRY_SCALE
+
 from .attention_const_max import (
     _attention_const_max_hbm_acc,
     _attention_const_max_partial,
@@ -150,6 +153,25 @@ def _issue_kv_permute(cur_k, nxt_k, cur_v, nxt_v, replica_group):
     )
 
 
+def _issue_ring_permute(kv_bufs, k_bufs, v_bufs, src, dst, chunk_start, chunk_end, replica_group):
+    """Rotate ring buffer ``src`` into ``dst`` for heads [chunk_start, chunk_end): one joint K|V
+    permute when the chunk spans every head of joint buffers, else separate K and V permutes."""
+    if kv_bufs and chunk_end - chunk_start == kv_bufs[src].shape[1]:
+        ncc.collective_permute_implicit(
+            srcs_by_channel=[[kv_bufs[src]]],
+            dsts_by_channel=[[kv_bufs[dst]]],
+            replica_group=replica_group,
+        )
+    else:
+        _issue_kv_permute(
+            k_bufs[src][chunk_start:chunk_end],
+            k_bufs[dst][chunk_start:chunk_end],
+            v_bufs[src][chunk_start:chunk_end],
+            v_bufs[dst][chunk_start:chunk_end],
+            replica_group,
+        )
+
+
 def _shard_batch_runs(batch_heads, num_heads_per_shard, head_offset, has_remainder, shard_id):
     """Contiguous `_HeadRange` runs of heads this LNC shard owns.
 
@@ -211,16 +233,21 @@ def _heads_per_chunk(num_token_groups, head_dim):
     return max(1, budget // bytes_per_head)
 
 
-def _sbuf_acc_fits_resident_kv(num_owned, num_token_groups, head_dim, seq_padded):
+def _sbuf_acc_fits_resident_kv(num_owned, num_token_groups, head_dim, seq_padded, extra_bytes=0):
     """Whether a core's ``num_owned`` resident accumulators fit SBUF next to one head's resident K
-    and [V|1] (_resident_kv_bytes), with the usual reserve. Decides where the ring keeps its
-    cross-step accumulator at inference (see ring_attention_const_max_fwd)."""
+    and [V|1] (_resident_kv_bytes) and ``extra_bytes`` per partition, with the usual reserve. Decides where
+    the ring keeps its cross-step accumulator at inference (see ring_attention_const_max_fwd)."""
     return (
         num_owned * _acc_bytes_per_head(num_token_groups, head_dim)
         + _resident_kv_bytes(seq_padded, head_dim)
+        + extra_bytes
         + _ACC_SBUF_RESERVE_BYTES
         <= nl.tile_size.sbuf_fmax_bytes
     )
+
+
+# Bytes per partition of the local-first bound's resident tiles and of its carry-decode scratch.
+_LOCAL_FIRST_SBUF_BYTES = 4 * _P + 2 * 4 + 4 * _P + 2 * 2 * _P + 3 * _P * (4 + 2)
 
 
 def _head_chunks(batch_heads, chunk_width):
@@ -671,6 +698,157 @@ def _assemble_c_row(
     allocator.set_current_address(scratch_addr)
 
 
+def _load_token_row(dst_tile, row, seqlen):
+    """Load one fp32 per-token row [seqlen] into dst_tile[g, r] = row[g*128 + r], zeros past seqlen."""
+    full_groups = seqlen // _P
+    tail = seqlen - full_groups * _P
+    if tail:
+        nisa.memset(dst_tile, 0.0)
+    if full_groups:
+        nisa.dma_copy(dst=dst_tile[0:full_groups, 0:_P], src=row.ap(pattern=[[_P, full_groups], [1, _P]], offset=0))
+    if tail:
+        nisa.dma_copy(
+            dst=dst_tile[full_groups : full_groups + 1, 0:tail],
+            src=row.ap(pattern=[[_P, 1], [1, tail]], offset=full_groups * _P),
+        )
+
+
+def _stage_dmajor_k(k_buf, k, qk_sumsq_rows, k_maxsq_out, q_heads, head_dim, seqlen, seq_padded, runs, allocator):
+    """Copy each owned head's d-major K into the ring buffer (unless k_buf is None) and store its max over tokens
+    of ‖k_j‖² from qk_sumsq_rows [batch * 2 * q_heads, seqlen] (per batch: the Q heads, then the K heads)."""
+    scratch_addr = allocator.get_current_address()
+    row_tile = allocator.alloc_sbuf_tensor(shape=(_P, _P), dtype=nl.float32)
+    group_max = allocator.alloc_sbuf_tensor(shape=(_P, 1), dtype=nl.float32)
+    num_token_groups = div_ceil(seqlen, _P)
+    for run in runs:
+        for head_idx in range(run.start, run.end):
+            if k_buf is not None:
+                nisa.dma_copy(
+                    dst=k_buf.select(dim=0, index=head_idx).ap(pattern=[[seq_padded, head_dim], [1, seqlen]], offset=0),
+                    src=k.select(dim=0, index=head_idx).ap(pattern=[[seqlen, head_dim], [1, seqlen]], offset=0),
+                )
+            batch_idx, head = divmod(head_idx, q_heads)
+            _load_token_row(row_tile, qk_sumsq_rows.select(dim=0, index=(2 * batch_idx + 1) * q_heads + head), seqlen)
+            nisa.memset(group_max, 0.0)
+            nisa.tensor_reduce(
+                dst=group_max[0:num_token_groups, :], op=nl.maximum, data=row_tile[0:num_token_groups, 0:_P], axis=[1]
+            )
+            nisa.tensor_partition_reduce(group_max, nl.max, group_max)
+            nisa.dma_copy(dst=k_maxsq_out[head_idx : head_idx + 1], src=group_max[0:1, :])
+    allocator.set_current_address(scratch_addr)
+
+
+def _assemble_c_row_dmajor(qk_sumsq_rows, q_heads, k_maxsq, c_row_hbm, softmax_scale, seqlen, runs, allocator):
+    """Build c_i = scale·‖q_i‖·max_j‖k_j‖ per owned head from token-order ‖q_i‖² rows: the same per-element
+    activation as _assemble_c_row, with the tokens already on the free axis, so no transpose."""
+    num_token_groups = div_ceil(seqlen, _P)
+    scratch_addr = allocator.get_current_address()
+    k_scale_sq = allocator.alloc_sbuf_tensor(shape=(_P, 1), dtype=nl.float32)
+    q_sumsq_tile = allocator.alloc_sbuf_tensor(shape=(_P, _P), dtype=nl.float32)
+    c_token = allocator.alloc_sbuf_tensor(shape=(_P, _P), dtype=c_row_hbm.dtype)
+    for run in runs:
+        for head_idx in range(run.start, run.end):
+            batch_idx, head = divmod(head_idx, q_heads)
+            _load_token_row(q_sumsq_tile, qk_sumsq_rows.select(dim=0, index=2 * batch_idx * q_heads + head), seqlen)
+            nisa.dma_copy(dst=k_scale_sq[0:1, :], src=k_maxsq[head_idx : head_idx + 1, :])
+            nisa.tensor_scalar(
+                dst=k_scale_sq[0:1, :],
+                data=k_scale_sq[0:1, :],
+                op0=nl.multiply,
+                operand0=float(softmax_scale) ** 2,
+            )
+            stream_shuffle_broadcast(src=k_scale_sq, dst=k_scale_sq)
+            nisa.activation(
+                dst=c_token[0:num_token_groups, 0:_P],
+                op=nl.sqrt,
+                data=q_sumsq_tile[0:num_token_groups, 0:_P],
+                scale=k_scale_sq[0:num_token_groups, :],
+            )
+            nisa.dma_copy(
+                dst=c_row_hbm[head_idx].ap(pattern=[[_P, num_token_groups], [1, _P]], offset=0),
+                src=c_token[0:num_token_groups, 0:_P],
+            )
+    allocator.set_current_address(scratch_addr)
+
+
+def _carried_kmax_rows(k_buf, run, groups, seqlen, seq_padded, dst_rows, allocator, dense_carries=0):
+    """Exact max ||k||^2 per head of `run` from the qkv_cte kv_ring_kmax carries (K pad columns, or with dense_carries
+    the extra column's rows), into dst_rows [n * groups, 1] fp32, each head's value on its `groups` partitions."""
+    pad = dense_carries or seq_padded - seqlen
+    pattern = [[0, groups], [seq_padded, 3], [1, pad]]
+    if dense_carries:
+        pattern = [[0, groups], [seq_padded, 3], [3 * seq_padded, pad]]
+    rows = run.count * groups
+    scratch_addr = allocator.get_current_address()
+    parts_f = allocator.alloc_sbuf_tensor(shape=(_P, 3 * pad), dtype=nl.float32)
+    parts = allocator.alloc_sbuf_tensor(shape=(_P, 3 * pad), dtype=k_buf.dtype)
+    for local in range(run.count):
+        nisa.dma_copy(
+            dst=parts[local * groups : (local + 1) * groups, 0 : 3 * pad],
+            src=k_buf.select(dim=0, index=run.start + local).ap(pattern=pattern, offset=seqlen),
+        )
+    nisa.tensor_copy(dst=parts_f[0:rows, :], src=parts[0:rows, :])
+    nisa.tensor_tensor(
+        dst=parts_f[0:rows, 0:pad], data1=parts_f[0:rows, 0:pad], data2=parts_f[0:rows, pad : 2 * pad], op=nl.add
+    )
+    nisa.tensor_tensor(
+        dst=parts_f[0:rows, 0:pad], data1=parts_f[0:rows, 0:pad], data2=parts_f[0:rows, 2 * pad : 3 * pad], op=nl.add
+    )
+    nisa.tensor_reduce(dst=dst_rows[0:rows, 0:1], op=nl.maximum, data=parts_f[0:rows, 0:pad], axis=[1], keepdims=True)
+    nisa.tensor_scalar(
+        dst=dst_rows[0:rows, 0:1], data=dst_rows[0:rows, 0:1], op0=nl.multiply, operand0=1.0 / KMAX_CARRY_SCALE
+    )
+    allocator.set_current_address(scratch_addr)
+
+
+def _load_q_sumsq_rows(qk_sumsq_rows, q_heads, run, groups, seqlen, dst_rows):
+    """Every owned head's per-token ||q||^2 as dst_rows[h * groups + g, r] = row[g * 128 + r], zero past seqlen."""
+    full = seqlen // _P
+    tail = seqlen - full * _P
+    nisa.memset(dst_rows[0 : run.count * groups, 0:_P], 0.0)
+    for local in range(run.count):
+        batch_idx, head = divmod(run.start + local, q_heads)
+        row = qk_sumsq_rows.select(dim=0, index=2 * batch_idx * q_heads + head)
+        base = local * groups
+        if full:
+            nisa.dma_copy(dst=dst_rows[base : base + full, 0:_P], src=row.ap(pattern=[[_P, full], [1, _P]], offset=0))
+        if tail:
+            nisa.dma_copy(
+                dst=dst_rows[base + full : base + full + 1, 0:tail],
+                src=row.ap(pattern=[[_P, 1], [1, tail]], offset=full * _P),
+            )
+
+
+def _c_rows_from_kmax(q_rows, kmax_rows, c_rows, c_row_hbm, run, groups, softmax_scale, allocator):
+    """c_i = scale * ||q_i|| * max ||k|| for every owned row at once, into c_rows [n * groups, 128] bf16 and
+    c_row_hbm; the same per-element activation as _assemble_c_row_dmajor."""
+    rows = run.count * groups
+    scratch_addr = allocator.get_current_address()
+    k_scale_sq = allocator.alloc_sbuf_tensor(shape=(_P, 1), dtype=nl.float32)
+    nisa.tensor_scalar(
+        dst=k_scale_sq[0:rows, :], data=kmax_rows[0:rows, :], op0=nl.multiply, operand0=float(softmax_scale) ** 2
+    )
+    nisa.activation(dst=c_rows[0:rows, 0:_P], op=nl.sqrt, data=q_rows[0:rows, 0:_P], scale=k_scale_sq[0:rows, :])
+    nisa.dma_copy(
+        dst=c_row_hbm.ap(pattern=[[_P, rows], [1, _P]], offset=run.start * groups * _P), src=c_rows[0:rows, 0:_P]
+    )
+    allocator.set_current_address(scratch_addr)
+
+
+def _local_to_global_scale(c_local, c_global, acc_scale, run, groups, allocator):
+    """acc_scale[r, h * groups + g] = exp(c_local - c_global) of query row g * 128 + r of owned head h: the factor
+    that moves step 0's accumulator from the local to the global bound (<= 1)."""
+    rows = run.count * groups
+    scratch_addr = allocator.get_current_address()
+    ratio = allocator.alloc_sbuf_tensor(shape=(_P, _P), dtype=nl.float32)
+    ratio_psum = nl.ndarray((_P, _P), dtype=nl.float32, buffer=nl.psum)
+    nisa.tensor_tensor(dst=ratio[0:rows, 0:_P], data1=c_local[0:rows, 0:_P], data2=c_global[0:rows, 0:_P], op=nl.subtract)
+    nisa.activation(dst=ratio[0:rows, 0:_P], op=nl.exp, data=ratio[0:rows, 0:_P])
+    nisa.nc_transpose(ratio_psum[0:_P, 0:rows], ratio[0:rows, 0:_P])
+    nisa.tensor_copy(dst=acc_scale[0:_P, 0:rows], src=ratio_psum[0:_P, 0:rows])
+    allocator.set_current_address(scratch_addr)
+
+
 # Token-groups the normalize writes before it stores them, and how many such chunks are in flight.
 # The output store is COALESCED over a chunk (one strided DMA for _NORM_STORE_GROUPS whole token-groups)
 # because a store per token-group puts that many doorbells and completion waits on the in-order Sync
@@ -969,6 +1147,8 @@ def _partial_attention_into_acc(
     c_row_hbm,
     kv_pad_rows=0,
     resident_kv=False,
+    acc_scale=None,
+    kv_rows=None,
 ):
     """Fold one partial attention over heads [head_start, head_start+head_count) into the resident
     SBUF accumulator, starting at compacted slot `acc_slot` (init when is_accumulate_step=False,
@@ -993,6 +1173,8 @@ def _partial_attention_into_acc(
         kv_pad_rows=kv_pad_rows,
         num_shifted_buffers=_num_shifted_buffers(),
         kv_roots=(k_buf, v_buf, head_start) if resident_kv else None,
+        acc_scale=acc_scale,
+        kv_rows=kv_rows,
     )
 
 
@@ -1018,9 +1200,12 @@ def _run_last_step_and_normalize(
     resident_kv=False,
     split=None,
     tp_out=False,
+    acc_scale=None,
+    kv_rows=None,
 ):
     """Last ring step: fold each head's attention into the accumulator, then immediately
-    normalize + write that head — interleaved per head. A ``split`` share follows the runs.
+    normalize + write that head — interleaved per head. A ``split`` share follows the runs. With
+    acc_scale, the fold first scales the accumulator rows (see _attention_const_max_partial).
 
     A separate whole-tensor normalize pass runs fully exposed after all compute (the DMA
     tail). By interleaving per head, head h's normalize+output-write (Vector + DMA, reading
@@ -1054,6 +1239,8 @@ def _run_last_step_and_normalize(
                 c_row_hbm,
                 kv_pad_rows,
                 resident_kv,
+                acc_scale,
+                kv_rows,
             )
             _normalize_one_batch(
                 o_aug_acc_sb,
@@ -1117,6 +1304,7 @@ def _run_partial_step(
     kv_pad_rows=0,
     resident_kv=False,
     split=None,
+    kv_rows=None,
 ):
     """Per-step attention folding its output straight into the resident SBUF accumulator.
 
@@ -1146,6 +1334,7 @@ def _run_partial_step(
             c_row_hbm,
             kv_pad_rows,
             resident_kv,
+            kv_rows=kv_rows,
         )
         acc_slot += run.count
     if split is not None:
@@ -1272,6 +1461,7 @@ def _rolled_step(
 
 
 def _run_ring_rolled(
+    kv_bufs,
     k_bufs,
     v_bufs,
     num_kv_buf,
@@ -1318,12 +1508,9 @@ def _run_ring_rolled(
         k_priv, v_priv = next_kv
         produce_step = step_idx + prefetch_depth
         if produce_step <= last_step:
-            _issue_kv_permute(
-                k_bufs[(produce_step - 1) % num_kv_buf][chunk_start:chunk_end],
-                k_bufs[produce_step % num_kv_buf][chunk_start:chunk_end],
-                v_bufs[(produce_step - 1) % num_kv_buf][chunk_start:chunk_end],
-                v_bufs[produce_step % num_kv_buf][chunk_start:chunk_end],
-                replica_group,
+            _issue_ring_permute(
+                kv_bufs, k_bufs, v_bufs, (produce_step - 1) % num_kv_buf, produce_step % num_kv_buf,
+                chunk_start, chunk_end, replica_group,
             )
         is_last = step_idx == last_step
         # Left to the scheduler, the copy's triggers sink behind every static block's DMAs, so it
@@ -1345,6 +1532,7 @@ def _run_ring_rolled(
 
 
 def _run_ring_static(
+    kv_bufs,
     k_bufs,
     v_bufs,
     num_kv_buf,
@@ -1405,12 +1593,9 @@ def _run_ring_static(
         step_idx += 1
         produce_step = step_idx + prefetch_depth
         if produce_step <= last_step:
-            _issue_kv_permute(
-                k_bufs[(produce_step - 1) % num_kv_buf][chunk_start:chunk_end],
-                k_bufs[produce_step % num_kv_buf][chunk_start:chunk_end],
-                v_bufs[(produce_step - 1) % num_kv_buf][chunk_start:chunk_end],
-                v_bufs[produce_step % num_kv_buf][chunk_start:chunk_end],
-                replica_group,
+            _issue_ring_permute(
+                kv_bufs, k_bufs, v_bufs, (produce_step - 1) % num_kv_buf, produce_step % num_kv_buf,
+                chunk_start, chunk_end, replica_group,
             )
         _step(step_idx)
 
@@ -1418,8 +1603,8 @@ def _run_ring_static(
 @nki.jit
 def ring_attention_const_max_fwd(
     q: nl.NkiTensor,
-    k: nl.NkiTensor,
-    v: nl.NkiTensor,
+    k: nl.NkiTensor = None,
+    v: nl.NkiTensor = None,
     replica_groups: tuple = None,
     num_workers: int = 1,
     softmax_scale: float = None,
@@ -1427,7 +1612,14 @@ def ring_attention_const_max_fwd(
     lse_dtype: nki.dtype = nl.float32,
     kv_prefetch_depth: int = 2,
     num_pad_keys: int = 0,
+    fuse_kv_permute: bool = False,
     tp_out: bool = False,
+    early_kv_permute: bool = False,
+    qk_dmajor: bool = False,
+    qk_sumsq: nl.NkiTensor = None,
+    kv_ring: nl.NkiTensor = None,
+    local_first_bound: bool = False,
+    kv_ring_dense: bool = False,
 ):
     """Fixed-max ring attention forward (non-causal) built on `attention_const_max`.
 
@@ -1449,8 +1641,10 @@ def ring_attention_const_max_fwd(
 
     Args:
         q (nl.NkiTensor): Query, token-major [b, seqlen, h, d]. Transposed to d-major internally.
+            d-major [b, h, d, seqlen] with qk_dmajor.
         k (nl.NkiTensor): Key, token-major [b, seqlen, h, d]. Transposed to d-major internally into
-            the ring send buffer, so the collective rotates the already-transposed K.
+            the ring send buffer, so the collective rotates the already-transposed K. d-major
+            [b, h, d, seqlen] with qk_dmajor.
         v (nl.NkiTensor): Value, token-major [b, seqlen, h, d].
         replica_groups (tuple): Replica groups for the CP collective.
         num_workers (int): Ring size (context-parallel degree).
@@ -1461,10 +1655,33 @@ def ring_attention_const_max_fwd(
             [1, num_workers-1].
         num_pad_keys (int): Keys in the whole ring whose K and V the caller zeroed, e.g. sequence
             padding. They drop out of every row's softmax exactly. Default 0.
+        fuse_kv_permute (bool): Hold each ring buffer as one joint K|V tensor and rotate it with one
+            collective-permute per ring step when a head chunk spans every head. Default False.
         tp_out (bool): Emit the output d-major, [b, h, d, seqlen], which is what the o-projection
             kernels consume -- the caller then needs no HBM transpose of the whole attention
             output. Costs one 128x128 PE transpose and a PSUM bank per output tile inside the
             kernel. Default False (token-major [b, h, seqlen, d]).
+        early_kv_permute (bool): Issue the first ring permutes as soon as K and V are staged, ahead
+            of the Q transpose and the bound assembly, so the transfer overlaps them. Needs a single
+            head chunk. Default False.
+        qk_dmajor (bool): q and k arrive d-major [b, h, d, seqlen] with their per-token ‖·‖² in
+            qk_sumsq, so the prologue runs no Q/K transposes and no norm reductions. Needs
+            seqlen <= 16384. Default False.
+        qk_sumsq (nl.NkiTensor): With qk_dmajor, fp32 [b, 2h, seqlen]: per-token sum of squares
+            over d of each Q head, then each K head (the qkv_cte qk_dmajor_out layout).
+        kv_ring (nl.NkiTensor): With qk_dmajor, the first ring buffer already filled: [2, b*h, d*seq_padded]
+            with K d-major [b*h, d, seq_padded] and V [b*h, seq_padded, d], zero past seqlen (the qkv_cte
+            kv_ring_out layout). Replaces k and v, so the prologue copies nothing before the first permute.
+            Needs fuse_kv_permute, early_kv_permute and a ring of at most kv_prefetch_depth + 1 workers, so that no
+            permute writes into it. Default None.
+        local_first_bound (bool): With kv_ring from qkv_cte kv_ring_kmax on a 2-rank ring, skip the max-norm
+            all-reduce: ring step 0 runs on the local bound, the peer's max ||k||^2 arrives in the K|V buffer's pad
+            columns, and step 1's fold rescales step 0's accumulator rows by exp(c_local - c_global) <= 1 before it
+            adds, so the result (and the num_pad_keys drop) changes only by rounding. Other shapes keep the all-reduce
+            (gated on values every LNC core shares). Default False.
+        kv_ring_dense (bool): With local_first_bound, kv_ring is the qkv_cte kv_ring_dense layout [2, b*h, d*(seqlen+1)]:
+            no pad keys in HBM, the K max carries in K's extra column, so each permute moves seqlen + 1 instead of
+            seq_padded rows; the resident K/V tiles zero the last tile's pad keys. Default False.
 
     Numerics of the bound. Output is mathematically invariant to c — a uniform over-estimate rescales
     every probability in a row by one common factor that cancels in o = SUM(PV)/SUM(P) — so slack in
@@ -1494,14 +1711,47 @@ def ring_attention_const_max_fwd(
 
     # q/k/v are token-major [b, seqlen, h, d] — the qkv-projection + RoPE producer layout, with every
     # head of a token adjacent. Q/K are transposed to d-major internally.
-    batch, seqlen, q_heads, head_dim = q.shape
-    _, k_seqlen, k_heads, k_head_dim = k.shape
+    if kv_ring is not None:
+        batch, q_heads, head_dim, seqlen = q.shape
+        kernel_assert(not kv_ring_dense or local_first_bound, "kv_ring_dense needs local_first_bound")
+        kernel_assert(
+            qk_dmajor and fuse_kv_permute and early_kv_permute and num_workers > 1 and not training,
+            "kv_ring needs qk_dmajor, fuse_kv_permute, early_kv_permute, a ring and training=False",
+        )
+        kernel_assert(k is None and v is None, "kv_ring replaces k and v; pass neither")
+        kernel_assert(kv_ring.dtype == q.dtype, f"kv_ring needs q's dtype; got {kv_ring.dtype} and {q.dtype}")
+        ring_rows = seqlen + 1 if kv_ring_dense else div_ceil(seqlen, _P) * _P
+        kernel_assert(
+            tuple(kv_ring.shape) == (2, batch * q_heads, head_dim * ring_rows),
+            f"kv_ring needs [2, b*h, d*{ring_rows}]; got kv_ring={kv_ring.shape}, q={q.shape}",
+        )
+        kernel_assert(
+            qk_sumsq is not None and tuple(qk_sumsq.shape) == (batch, 2 * q_heads, seqlen),
+            f"qk_dmajor needs qk_sumsq [b, 2h, seqlen]; got {None if qk_sumsq is None else qk_sumsq.shape}",
+        )
+        kernel_assert(div_ceil(seqlen, _P) <= _P, f"qk_dmajor needs seqlen <= {_P * _P}, got {seqlen}")
+        k_seqlen, k_heads, k_head_dim = seqlen, q_heads, head_dim
+    elif qk_dmajor:
+        batch, seqlen, q_heads, head_dim = v.shape
+        kernel_assert(
+            tuple(q.shape) == (batch, q_heads, head_dim, seqlen) and tuple(k.shape) == tuple(q.shape),
+            f"qk_dmajor needs d-major q and k [b, h, d, seqlen]; got q={q.shape}, k={k.shape}, v={v.shape}",
+        )
+        kernel_assert(
+            qk_sumsq is not None and tuple(qk_sumsq.shape) == (batch, 2 * q_heads, seqlen),
+            f"qk_dmajor needs qk_sumsq [b, 2h, seqlen]; got {None if qk_sumsq is None else qk_sumsq.shape}",
+        )
+        kernel_assert(div_ceil(seqlen, _P) <= _P, f"qk_dmajor needs seqlen <= {_P * _P}, got {seqlen}")
+        k_seqlen, k_heads, k_head_dim = seqlen, q_heads, head_dim
+    else:
+        batch, seqlen, q_heads, head_dim = q.shape
+        _, k_seqlen, k_heads, k_head_dim = k.shape
 
     kernel_assert(q_heads == k_heads, "expects q_heads == kv_heads, broadcast before calling")
     kernel_assert(head_dim == _P, f"head_dim must be 128, got {head_dim}")
     kernel_assert(
         k_seqlen == seqlen and k_head_dim == head_dim,
-        f"q and k must be token-major [b, seqlen, h, d]; got q={q.shape}, k={k.shape}",
+        f"q and k must be token-major [b, seqlen, h, d]; got q={q.shape}, k={getattr(k, 'shape', None)}",
     )
 
     if replica_groups is None:
@@ -1521,6 +1771,7 @@ def ring_attention_const_max_fwd(
     # (<128 out of seqlen) and nothing at all when seqlen is already a 128-multiple.
     seq_padded = num_token_groups * _P
     kv_pad_rows = seq_padded - seqlen
+    seq_ring = seqlen + 1 if kv_ring_dense else seq_padded
     softmax_scale = softmax_scale or (1.0 / float(head_dim**0.5))
 
     # Collapse (heads, d) into one token row: [batch, seqlen, heads*head_dim]. A head is then a
@@ -1528,9 +1779,18 @@ def ring_attention_const_max_fwd(
     # token-strided access pattern — so the framework never has to materialize a [b, h, seqlen, d]
     # permutation of q/k/v just to feed this kernel. Q/K are staged once up front so the per-step
     # attention and the collective always see the (batch_heads, head_dim, seqlen) layout.
-    q = q.reshape((batch, seqlen, q_heads * head_dim))
-    k = k.reshape((batch, seqlen, k_heads * head_dim))
-    v = v.reshape((batch, seqlen, q_heads * head_dim))
+    kv_dtype = kv_ring.dtype if kv_ring is not None else k.dtype
+    v_dtype = kv_ring.dtype if kv_ring is not None else v.dtype
+    if qk_dmajor:
+        q = q.reshape((batch * q_heads, head_dim, seqlen))
+        if kv_ring is None:
+            k = k.reshape((batch * q_heads, head_dim, seqlen))
+        qk_sumsq = qk_sumsq.reshape((batch * 2 * q_heads, seqlen))
+    else:
+        q = q.reshape((batch, seqlen, q_heads * head_dim))
+        k = k.reshape((batch, seqlen, k_heads * head_dim))
+    if kv_ring is None:
+        v = v.reshape((batch, seqlen, q_heads * head_dim))
 
     # Final outputs
     o = nl.ndarray(
@@ -1572,9 +1832,27 @@ def ring_attention_const_max_fwd(
     # Collective-permute KV buffer ring
     prefetch_depth = min(max(kv_prefetch_depth, 1), max(num_workers - 1, 1))
     num_kv_buf = prefetch_depth + 1
+    kernel_assert(
+        kv_ring is None or num_workers <= num_kv_buf,
+        f"kv_ring is the first ring buffer, so the ring may have at most {num_kv_buf} workers; got {num_workers}",
+    )
+    kv_bufs = []
     k_bufs = []
     v_bufs = []
     for buf_idx in range(num_kv_buf):
+        if fuse_kv_permute:
+            kv_buf = kv_ring
+            if kv_ring is None or buf_idx > 0:
+                kv_buf = nl.ndarray(
+                    (2, batch_heads, head_dim * seq_ring),
+                    dtype=kv_dtype,
+                    buffer=nl.shared_hbm,
+                    name=f"cm_kv_buf_{buf_idx}",
+                )
+            kv_bufs.append(kv_buf)
+            k_bufs.append(kv_buf[0].reshape((batch_heads, head_dim, seq_ring)))
+            v_bufs.append(kv_buf[1].reshape((batch_heads, seq_ring, head_dim)))
+            continue
         k_bufs.append(
             nl.ndarray(
                 (batch_heads, head_dim, seq_padded), dtype=k.dtype, buffer=nl.shared_hbm, name=f"cm_k_buf_{buf_idx}"
@@ -1626,7 +1904,13 @@ def ring_attention_const_max_fwd(
     sbuf_resident_kv = (
         not training
         and not rolled
-        and _sbuf_acc_fits_resident_kv(max_owned, num_token_groups, head_dim, seq_padded)
+        and _sbuf_acc_fits_resident_kv(
+            max_owned,
+            num_token_groups,
+            head_dim,
+            seq_padded,
+            _LOCAL_FIRST_SBUF_BYTES if local_first_bound and kv_ring is not None else 0,
+        )
     )
     hbm_acc = not training and not sbuf_resident_kv
     if hbm_acc:
@@ -1643,6 +1927,29 @@ def ring_attention_const_max_fwd(
         and chunk_width == batch_heads
         and num_token_groups >= 2
     )
+    local_first = (
+        local_first_bound
+        and kv_ring is not None
+        and num_workers == 2
+        and (kv_pad_rows > 0 or kv_ring_dense)
+        and not training
+        and not rolled
+        and not hbm_acc
+        and not split_odd_head
+        and not has_remainder
+        and num_heads_per_shard > 0
+        and num_heads_per_shard * num_token_groups <= _P
+    )
+    kernel_assert(
+        not kv_ring_dense or (local_first and sbuf_resident_kv),
+        "kv_ring_dense needs the local-first ring (2 ranks, equal head counts per core) with resident K/V",
+    )
+    dense_carries = div_ceil(seqlen // 2, _P) + div_ceil(seqlen - seqlen // 2, _P) if kv_ring_dense else 0
+    kernel_assert(
+        3 * dense_carries <= head_dim,
+        f"kv_ring_dense keeps {dense_carries} K max carries in K's extra column, more than its {head_dim} rows hold",
+    )
+    dense_rows = seqlen if kv_ring_dense else None
     ring_runs = runs
     if split_odd_head:
         ring_runs = [_HeadRange(head_offset, num_heads_per_shard)] if num_heads_per_shard else []
@@ -1673,7 +1980,7 @@ def ring_attention_const_max_fwd(
     # elements. Only [0, seqlen) is ever read as a bound.
     local_k_maxsq = nl.ndarray((batch_heads, 1), dtype=nl.float32, buffer=nl.shared_hbm, name="cm_local_k_maxsq")
     # The global key max needs a collective; with no ring this rank's own max already is the global one.
-    reduce_k_max = num_workers > 1
+    reduce_k_max = num_workers > 1 and not local_first
     if reduce_k_max:
         global_k_maxsq = nl.ndarray((batch_heads, 1), dtype=nl.float32, buffer=nl.shared_hbm, name="cm_global_k_maxsq")
     c_row = nl.ndarray(
@@ -1688,12 +1995,14 @@ def ring_attention_const_max_fwd(
     # transpose. Freed right after c assembly (before the ring) so the ring scratch reuses it.
     num_head_iters = num_heads_per_shard + (1 if (has_remainder and shard_id == 0) else 0)
     q_sumsq_ckpt = allocator.get_current_address()
-    q_sumsq_sb = allocator.alloc_sbuf_tensor(
-        shape=(_P, num_token_groups),
-        dtype=nl.float32,
-        block_dim=[num_head_iters],
-        num_free_tiles=[num_head_iters],
-    )
+    q_sumsq_sb = None
+    if not qk_dmajor:
+        q_sumsq_sb = allocator.alloc_sbuf_tensor(
+            shape=(_P, num_token_groups),
+            dtype=nl.float32,
+            block_dim=[num_head_iters],
+            num_free_tiles=[num_head_iters],
+        )
 
     # ── Prologue: transpose Q/K once, stage local K/V into the ring's first buffer ──
     # The transpose is pipelined (depth _TP_DEPTH) so its DMA loads/stores overlap the PE/Vector
@@ -1705,21 +2014,35 @@ def ring_attention_const_max_fwd(
     # ORDER: K is transposed FIRST so its per-head max‖k‖² (local_k_maxsq) is ready as early as
     # possible, and the global-K-max all_reduce (when there is one) is triggered BEFORE the Q transpose
     # and V copy. Lets its latency overlap the Q transpose + V copy.
-    _transpose_qk_pipelined(
-        k_bufs[0],
-        k,
-        batch_heads,
-        head_dim,
-        seqlen,
-        num_heads_per_shard,
-        head_offset,
-        has_remainder,
-        shard_id,
-        allocator,
-        k_heads,
-        k_maxsq_out=local_k_maxsq,
-        dst_stride=seq_padded,
-    )
+    if qk_dmajor and not local_first:
+        _stage_dmajor_k(
+            None if kv_ring is not None else k_bufs[0],
+            k,
+            qk_sumsq,
+            local_k_maxsq,
+            q_heads,
+            head_dim,
+            seqlen,
+            seq_padded,
+            runs,
+            allocator,
+        )
+    elif not qk_dmajor:
+        _transpose_qk_pipelined(
+            k_bufs[0],
+            k,
+            batch_heads,
+            head_dim,
+            seqlen,
+            num_heads_per_shard,
+            head_offset,
+            has_remainder,
+            shard_id,
+            allocator,
+            k_heads,
+            k_maxsq_out=local_k_maxsq,
+            dst_stride=seq_padded,
+        )
 
     # Trigger the global-K-max all_reduce as early as possible (right after K's max is ready) so its
     # launch latency overlaps the Q transpose + V copy below. Q norms stay local (no reduce).
@@ -1732,38 +2055,69 @@ def ring_attention_const_max_fwd(
     else:
         k_maxsq = local_k_maxsq
 
+    early_permute = early_kv_permute and num_workers > 1
+    if early_permute:
+        kernel_assert(chunk_width == batch_heads, "early_kv_permute needs a single head chunk")
+        if kv_ring is None:
+            _copy_batch_sharded(
+                v_bufs[0][:, :seqlen, :],
+                v,
+                batch_heads,
+                num_heads_per_shard,
+                head_offset,
+                has_remainder,
+                shard_id,
+                q_heads,
+                head_dim,
+                seqlen,
+            )
+            if kv_pad_rows > 0:
+                _zero_kv_pad(k_bufs[0], v_bufs[0], seqlen, seq_padded, head_dim, runs, allocator)
+            if num_shards > 1:
+                nisa.core_barrier(k_bufs[0], (0, 1))
+                nisa.core_barrier(v_bufs[0], (0, 1))
+        for prefetch_step in range(1, prefetch_depth + 1):
+            _issue_ring_permute(
+                kv_bufs, k_bufs, v_bufs, (prefetch_step - 1) % num_kv_buf, prefetch_step % num_kv_buf,
+                0, batch_heads, replica_group,
+            )
+
     # Q transpose + V copy overlap the all_reduce's launch latency.
-    q_transposed = nl.ndarray((batch_heads, head_dim, seqlen), dtype=q.dtype, buffer=nl.shared_hbm, name="cm_q_t")
-    _transpose_qk_pipelined(
-        q_transposed,
-        q,
-        batch_heads,
-        head_dim,
-        seqlen,
-        num_heads_per_shard,
-        head_offset,
-        has_remainder,
-        shard_id,
-        allocator,
-        q_heads,
-        q_sumsq_sb=q_sumsq_sb,
-    )
-    _copy_batch_sharded(
-        v_bufs[0][:, :seqlen, :],
-        v,
-        batch_heads,
-        num_heads_per_shard,
-        head_offset,
-        has_remainder,
-        shard_id,
-        q_heads,
-        head_dim,
-        seqlen,
-    )
+    if qk_dmajor:
+        q_transposed = q
+    else:
+        q_transposed = nl.ndarray((batch_heads, head_dim, seqlen), dtype=q.dtype, buffer=nl.shared_hbm, name="cm_q_t")
+        _transpose_qk_pipelined(
+            q_transposed,
+            q,
+            batch_heads,
+            head_dim,
+            seqlen,
+            num_heads_per_shard,
+            head_offset,
+            has_remainder,
+            shard_id,
+            allocator,
+            q_heads,
+            q_sumsq_sb=q_sumsq_sb,
+        )
+    if not early_permute:
+        _copy_batch_sharded(
+            v_bufs[0][:, :seqlen, :],
+            v,
+            batch_heads,
+            num_heads_per_shard,
+            head_offset,
+            has_remainder,
+            shard_id,
+            q_heads,
+            head_dim,
+            seqlen,
+        )
     # Zero the K/V pad tokens once. They then ride the ring: each collective-permute moves the full
     # padded extent, so every later buffer inherits the zeros. HBM is uninitialized, and garbage here
     # would reach the exp as an unbounded score (Inf/NaN), which no masking downstream can repair.
-    if kv_pad_rows > 0:
+    if kv_pad_rows > 0 and not early_permute:
         _zero_kv_pad(k_bufs[0], v_bufs[0], seqlen, seq_padded, head_dim, runs, allocator)
 
     # Barrier before the ring's cross-core reads: the hoisted KV permute reads the full k_bufs[0]/
@@ -1771,20 +2125,43 @@ def ring_attention_const_max_fwd(
     # only the rows of the heads it owns and wrote itself (the reduce, which reads all of them, is
     # barriered above).
     if num_shards > 1:
-        nisa.core_barrier(q_transposed, (0, 1))
-        nisa.core_barrier(k_bufs[0], (0, 1))
-        nisa.core_barrier(v_bufs[0], (0, 1))
+        if not qk_dmajor:
+            nisa.core_barrier(q_transposed, (0, 1))
+        if not early_permute:
+            nisa.core_barrier(k_bufs[0], (0, 1))
+            nisa.core_barrier(v_bufs[0], (0, 1))
 
     # ── Assemble the bound c once (needs the global K max + local q_sumsq, both ready now). ──
-    _assemble_c_row(
-        q_sumsq_sb,
-        k_maxsq,
-        c_row,
-        softmax_scale,
-        seqlen,
-        runs,
-        allocator,
-    )
+    if local_first:
+        lf_run = runs[0]
+        lf_rows = lf_run.count * num_token_groups
+        lf_q = allocator.alloc_sbuf_tensor(shape=(_P, _P), dtype=nl.float32)
+        lf_kmax_local = allocator.alloc_sbuf_tensor(shape=(_P, 1), dtype=nl.float32)
+        lf_kmax = allocator.alloc_sbuf_tensor(shape=(_P, 1), dtype=nl.float32)
+        lf_acc_scale = allocator.alloc_sbuf_tensor(shape=(_P, _P), dtype=nl.float32)
+        lf_c_local = allocator.alloc_sbuf_tensor(shape=(_P, _P), dtype=nl.bfloat16)
+        lf_c_global = allocator.alloc_sbuf_tensor(shape=(_P, _P), dtype=nl.bfloat16)
+        q_sumsq_ckpt = allocator.get_current_address()
+        _carried_kmax_rows(
+            k_bufs[0], lf_run, num_token_groups, seqlen, seq_ring, lf_kmax_local, allocator, dense_carries
+        )
+        _load_q_sumsq_rows(qk_sumsq, q_heads, lf_run, num_token_groups, seqlen, lf_q)
+        _c_rows_from_kmax(lf_q, lf_kmax_local, lf_c_local, c_row, lf_run, num_token_groups, softmax_scale, allocator)
+        c_row_last = nl.ndarray(
+            (batch_heads, num_token_groups * _P), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="cm_c_row_global"
+        )
+    elif qk_dmajor:
+        _assemble_c_row_dmajor(qk_sumsq, q_heads, k_maxsq, c_row, softmax_scale, seqlen, runs, allocator)
+    else:
+        _assemble_c_row(
+            q_sumsq_sb,
+            k_maxsq,
+            c_row,
+            softmax_scale,
+            seqlen,
+            runs,
+            allocator,
+        )
     allocator.set_current_address(q_sumsq_ckpt)  # free the resident q_sumsq tiles before the ring
     split = None
     if split_odd_head:
@@ -1798,7 +2175,7 @@ def ring_attention_const_max_fwd(
     owned_heads = []
     if rolled:
         rolled_bufs = _RolledBuffers(
-            q_transposed, c_row, o, num_heads_per_shard, head_offset, head_dim, seqlen, seq_padded, k.dtype, v.dtype,
+            q_transposed, c_row, o, num_heads_per_shard, head_offset, head_dim, seqlen, seq_padded, kv_dtype, v_dtype,
             tp_out=tp_out,
         )
     elif hbm_acc:
@@ -1843,18 +2220,16 @@ def ring_attention_const_max_fwd(
         # ── Ring step 0: local K/V into the accumulators directly ──
         # Hoist the first prefetch_depth permutes (this chunk's [chunk_start:chunk_end] slice) to
         # overlap step 0.
-        if num_workers > 1:
+        if num_workers > 1 and not early_permute:
             for prefetch_step in range(1, prefetch_depth + 1):
-                _issue_kv_permute(
-                    k_bufs[(prefetch_step - 1) % num_kv_buf][chunk_start:chunk_end],
-                    k_bufs[prefetch_step % num_kv_buf][chunk_start:chunk_end],
-                    v_bufs[(prefetch_step - 1) % num_kv_buf][chunk_start:chunk_end],
-                    v_bufs[prefetch_step % num_kv_buf][chunk_start:chunk_end],
-                    replica_group,
+                _issue_ring_permute(
+                    kv_bufs, k_bufs, v_bufs, (prefetch_step - 1) % num_kv_buf, prefetch_step % num_kv_buf,
+                    chunk_start, chunk_end, replica_group,
                 )
 
         if rolled:
             _run_ring_rolled(
+                kv_bufs,
                 k_bufs,
                 v_bufs,
                 num_kv_buf,
@@ -1872,6 +2247,7 @@ def ring_attention_const_max_fwd(
             )
         elif hbm_acc:
             _run_ring_static(
+                kv_bufs,
                 k_bufs,
                 v_bufs,
                 num_kv_buf,
@@ -1932,7 +2308,19 @@ def ring_attention_const_max_fwd(
                 kv_pad_rows=kv_pad_rows,
                 resident_kv=sbuf_resident_kv,
                 split=split,
+                kv_rows=dense_rows,
             )
+            if local_first:
+                _carried_kmax_rows(
+                    k_bufs[1], lf_run, num_token_groups, seqlen, seq_ring, lf_kmax, allocator, dense_carries
+                )
+                nisa.tensor_tensor(
+                    dst=lf_kmax[0:lf_rows, :], data1=lf_kmax[0:lf_rows, :], data2=lf_kmax_local[0:lf_rows, :], op=nl.maximum
+                )
+                _c_rows_from_kmax(
+                    lf_q, lf_kmax, lf_c_global, c_row_last, lf_run, num_token_groups, softmax_scale, allocator
+                )
+                _local_to_global_scale(lf_c_local, lf_c_global, lf_acc_scale, lf_run, num_token_groups, allocator)
 
             # ── Ring steps 1..num_workers-1: partial attention folded into the accumulator ──
             step_idx = 0
@@ -1944,12 +2332,9 @@ def ring_attention_const_max_fwd(
                 # the attention, so it overlaps compute. Buffer math uses the Python counter.
                 produce_step = step_idx + prefetch_depth
                 if produce_step <= num_workers - 1:
-                    _issue_kv_permute(
-                        k_bufs[(produce_step - 1) % num_kv_buf][chunk_start:chunk_end],
-                        k_bufs[produce_step % num_kv_buf][chunk_start:chunk_end],
-                        v_bufs[(produce_step - 1) % num_kv_buf][chunk_start:chunk_end],
-                        v_bufs[produce_step % num_kv_buf][chunk_start:chunk_end],
-                        replica_group,
+                    _issue_ring_permute(
+                        kv_bufs, k_bufs, v_bufs, (produce_step - 1) % num_kv_buf, produce_step % num_kv_buf,
+                        chunk_start, chunk_end, replica_group,
                     )
 
                 if step_idx == num_workers - 1:
@@ -1972,12 +2357,14 @@ def ring_attention_const_max_fwd(
                         True,
                         chunk_runs,
                         allocator,
-                        c_row,
+                        c_row_last if local_first else c_row,
                         kv_pad_rows=kv_pad_rows,
                         num_pad_keys=num_pad_keys,
                         resident_kv=sbuf_resident_kv,
                         split=split,
                         tp_out=tp_out,
+                        acc_scale=lf_acc_scale if local_first else None,
+                        kv_rows=dense_rows,
                     )
                 else:
                     # Fold this step's output straight into the resident SBUF accumulator (+=).

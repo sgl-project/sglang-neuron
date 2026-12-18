@@ -35,7 +35,7 @@
   "moe/utils/allocator.py": "bf2e28d598d4ef8c0b6b32df7fd6a59136ea04b7775bf7612f4cbafe37fbea83",
   "moe/utils/common_types.py": "8bc8fe9c30530d701fdc0a4e2301d99b83743b6329add2d05d0c10869bf9d052",
   "moe/utils/kernel_assert.py": "9c051e979b823b5310093a3720888000bae9361be3f7ac3c7cce1beb8915ef41",
-  "moe/utils/kernel_helpers.py": "390d6e107f206e2cef28e45b9b58468405f8adacf98e64c00d2c69b1d02967b8",
+  "moe/utils/kernel_helpers.py": "3800c60677771052ba3fed1acc001356e33759cc6b0881e8890df6cb6a3e671c",
   "moe/utils/logging.py": "237518f4f62ba94b779bff8442476306f88f944e728355ffa52018ab7ee72b02",
   "moe/utils/stream_shuffle_broadcast.py": "e33320a189e0764495fea23b0cb87ffcb4b359e483efedc58da7a15dfd31e4c5",
   "moe/utils/tree_logger.py": "cf8475414f21a1f0781d1407cc01f34cc8e95f9a753e7cad0fd4cc41314d4d4e",
@@ -44,10 +44,10 @@
   "utils/allocator.py": "bf2e28d598d4ef8c0b6b32df7fd6a59136ea04b7775bf7612f4cbafe37fbea83",
   "utils/common_types.py": "95ccaebfa947ce3ca00ddc925f1d3d8852ca4ffd0969a8a25ab7f58ffbcdd8fe",
   "utils/kernel_assert.py": "9c051e979b823b5310093a3720888000bae9361be3f7ac3c7cce1beb8915ef41",
-  "utils/kernel_helpers.py": "1d6aa4712eec59a67a62c87a7d05b939c909b6031b68f319267815674f1368ee",
+  "utils/kernel_helpers.py": "6a7494ab6b3f5edbad8215f3cfcfa19d449aba22b671e4f900132d55269bfcb8",
   "utils/logging.py": "f888b1d71ea2701d8fca29caaf54dbb0c1ce5d0b000c7f3b9dabdc0df00bc94c",
   "utils/tree_logger.py": "cf8475414f21a1f0781d1407cc01f34cc8e95f9a753e7cad0fd4cc41314d4d4e",
-  "utils/trn_target.py": "5105bdbf471a422a7d63354fe0fbdadf03dd621f088bccd19e4be0bb97764c5e",
+  "utils/trn_target.py": "8ba990a789c8d756935d4ae678695a278cb318612efa7d48c9f62707aa729f1e",
   "utils/valid_row_window.py": "4c750c42159cef248ea32b809256775bcc4d4f6bc54c58bef6cb6ede6f7054ed"
  },
  "note": "sha256 of every file of this kernel copy; ../PROVENANCE.md lists the edits to the fork"

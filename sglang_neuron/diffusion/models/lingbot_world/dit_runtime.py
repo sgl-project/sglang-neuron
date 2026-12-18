@@ -30,8 +30,13 @@ What is fixed (no switches):
 * **Sampler in the pass graphs, one host sync per chunk.** Latent, noise and the DMD update stay
   on the device, with no sampler graph: every pass graph starts with the previous step's update
   (on the latent and flow the previous pass returned) and builds its own input from it; the
-  commit pass applies the last step's update and returns the clean latent. Launches are bounded
-  (:attr:`LingBotDiTRuntime.max_inflight`): the runtime's execution queue overflows at ~10.
+  commit pass applies the last step's update and returns the clean latent. Launches go through
+  ``backend.device_io`` as the LLM graph runner's do: ``before_launch`` keeps the thread's
+  in-flight bound (``SGLANG_NEURON_MAX_INFLIGHT_LAUNCHES``, 16 in the LINGBOT_WORLD env profile,
+  with the runtime's execution queue raised to 32 above it) and ``after_launch`` records the launch's
+  event. The host waits on those events, and the clean latent is read back on torch-neuronx's
+  side stream (:meth:`LingBotDiTRuntime.readback`), so the read waits for its own launch and not
+  for the launches queued after it.
 
 Graphs (per resolution; shared by every chunk and every session): text K/V, chunk prep, denoise
 step and commit, plus the steady-state twins of the last two (:meth:`LingBotDiTRuntime.graph_for`)
@@ -40,7 +45,6 @@ step and commit, plus the steady-state twins of the last two (:meth:`LingBotDiTR
 
 from __future__ import annotations
 
-import collections
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -48,6 +52,7 @@ from dataclasses import dataclass, replace
 import torch
 import torch.nn as nn
 
+from sglang_neuron.backend import device_io
 from sglang_neuron.diffusion.models.lingbot_world.chunk_prep import (
     camera_ray_params,
     lingbot_rope_spatial_factors,
@@ -60,11 +65,6 @@ DIT_COMPILER_ARGS = (
     "--hbm-scratchpad-page-size=2048",
     "--internal-hlo2tensorizer-options=--hierarchy-splitter=false",
 )
-#: Outstanding graph launches before the driver waits for the oldest one. The runtime holds a
-#: bounded number of unfinished executions per core ("Execution Queue Full" at 10 in flight).
-#: 8 lets a serving step queue the next chunk whole (its prep, 4 denoise steps and the commit)
-#: across the chunk boundary, so the device does not idle while the host returns the chunk.
-DEFAULT_MAX_INFLIGHT = 8
 
 
 def _await_device_tensor(tensor: torch.Tensor) -> None:
@@ -224,18 +224,35 @@ class LingBotDiTRuntime:
         frames_per_chunk: int = 3,
         compile_graphs: bool = True,
         compiler_args: Sequence[str] = DIT_COMPILER_ARGS,
-        max_inflight: int = DEFAULT_MAX_INFLIGHT,
         steady_graphs: bool = True,
     ) -> None:
-        if max_inflight < 2:
-            raise ValueError("max_inflight must be at least 2")
+        if device_io.max_inflight_launches() < 2:
+            # a chunk boundary keeps the chunk's commit in flight while the next chunk queues
+            raise ValueError(
+                f"{device_io.MAX_INFLIGHT}={device_io.max_inflight_launches()}: the LingBot-World "
+                "DiT needs an in-flight bound of at least 2"
+            )
         self.model = model
         self.device = torch.device(device)
         self.latent_height = latent_height
         self.latent_width = latent_width
         self.frames_per_chunk = frames_per_chunk
         self.compile_graphs = compile_graphs
-        self.max_inflight = max_inflight
+        if self.device.type != "cpu":
+            # Host copies on torch-neuronx's side stream (TORCH_NEURONX_ENABLE_STREAMS=1, set by
+            # the platform for the workers, platform.enable_streams): a readback or an upload does
+            # not sit between graphs. The check also refuses an in-flight bound the runtime's IO
+            # ring is not deeper than (device_io.check_io_ring); install makes each graph submit
+            # wait for the uploads queued before it (the prefetched condition).
+            device_io.check_streams()
+            device_io.install()
+        # (outputs, launch event) per launch in this thread's device_io in-flight window (device
+        # only), oldest first: which launch produced a tensor. device_io's window is the source
+        # of truth; a launch it no longer holds is dropped here (_launches).
+        self._tracked: list[tuple[tuple[torch.Tensor, ...], object]] = []
+        #: Host time in ``_launch`` since the last :meth:`take_launch_stats`: waiting for a
+        #: launch slot (the device) vs the graph call itself (host dispatch).
+        self.launch_stats = {"wait_ms": 0.0, "call_ms": 0.0, "launches": 0}
         # Steady-state twins of the pass graphs (2 more graphs; see graph_for).
         self.steady_graphs = bool(steady_graphs)
         self._kv: tuple[torch.Tensor, ...] | None = None
@@ -254,11 +271,6 @@ class LingBotDiTRuntime:
         dynamo.recompile_limit = max(dynamo.recompile_limit, 64)
         dynamo.accumulated_recompile_limit = max(dynamo.accumulated_recompile_limit, 512)
         self._graphs: dict[object, object] = {}
-        # One entry per unsynced launch (device only): that launch's output tensors.
-        self._inflight: collections.deque[tuple[torch.Tensor, ...]] = collections.deque()
-        #: Host time in ``_launch`` since the last :meth:`take_launch_stats`: waiting for a
-        #: launch slot (the device) vs the graph call itself (host dispatch).
-        self.launch_stats = {"wait_ms": 0.0, "call_ms": 0.0, "launches": 0}
         _, p_h, p_w = model.patch_size
         self.grid_h, self.grid_w = latent_height // p_h, latent_width // p_w
         self._rope_hw = tuple(
@@ -349,40 +361,79 @@ class LingBotDiTRuntime:
         self.launch_stats = {"wait_ms": 0.0, "call_ms": 0.0, "launches": 0}
         return {f"launch_{k}": v for k, v in stats.items()}
 
+    def _launches(self) -> list[tuple[tuple[torch.Tensor, ...], object]]:
+        """The tracked launches still in device_io's in-flight window, oldest first."""
+        window = {id(event) for event in device_io.pending_launches()}
+        self._tracked = [entry for entry in self._tracked if id(entry[1]) in window]
+        return self._tracked
+
     def _launch(self, graph, *args):
-        """Enqueue one graph; first waits for the oldest launch past ``max_inflight``."""
+        """Enqueue one graph; first waits for the thread's oldest launch past the in-flight
+        bound (``device_io.before_launch``)."""
+        on_device = self.device.type != "cpu"
         t0 = time.perf_counter()
-        while len(self._inflight) >= self.max_inflight:
-            _await_device_tensor(self._inflight.popleft()[0])
+        if on_device:
+            device_io.before_launch()
         t1 = time.perf_counter()
         out = graph(*args)
         self.launch_stats["wait_ms"] += (t1 - t0) * 1e3
         self.launch_stats["call_ms"] += (time.perf_counter() - t1) * 1e3
         self.launch_stats["launches"] += 1
-        if self.device.type != "cpu":
-            self._inflight.append(tuple(out) if isinstance(out, (tuple, list)) else (out,))
+        if on_device:
+            event = device_io.after_launch()
+            if event is not None:
+                outs = tuple(out) if isinstance(out, (tuple, list)) else (out,)
+                self._launches().append((outs, event))
         return out
+
+    def _producer(self, tensor: torch.Tensor) -> int | None:
+        return next(
+            (i for i, (outs, _) in enumerate(self._launches()) if any(t is tensor for t in outs)),
+            None,
+        )
 
     def synchronize(self, tensor: torch.Tensor) -> None:
         """Wait for ``tensor`` (any output of a launch, e.g. ``x0``) on the host.
 
         Every tracked launch up to and including the one that produced ``tensor`` is then done
-        and leaves the in-flight queue; later launches stay. A tensor no tracked launch
-        produced is awaited but changes nothing in the queue.
+        and leaves the in-flight window (``device_io.wait_launch``); later launches stay. A
+        tensor no launch in the window produced is awaited but changes nothing in it.
         """
-        _await_device_tensor(tensor)
-        producer = next(
-            (i for i, outs in enumerate(self._inflight) if any(t is tensor for t in outs)), None
-        )
-        if producer is not None:
-            for _ in range(producer + 1):
-                self._inflight.popleft()
+        producer = self._producer(tensor)
+        if producer is None:
+            _await_device_tensor(tensor)
+            return
+        device_io.wait_launch(self._tracked[producer][1])
+        del self._tracked[: producer + 1]
+
+    def readback(self, tensor: torch.Tensor) -> torch.Tensor:
+        """``tensor`` (an output of a launch in the in-flight window) on the host, once its
+        launch has finished: the copy runs on the side stream (``device_io.readback_many``), so
+        it waits for neither the launches queued after it nor holds them. The window is
+        unchanged.
+
+        A tensor no launch in the window produced (the CPU, or a launch already waited for) is
+        read with ``.cpu()``, which on the device waits for every queued launch."""
+        producer = self._producer(tensor)
+        if producer is None:
+            return tensor.cpu()
+        return device_io.readback_many((tensor,), self._tracked[producer][1])[0]
+
+    def reserve(self, launches: int) -> None:
+        """Wait for the thread's oldest launches until ``launches`` more fit in the in-flight
+        bound (``device_io.reserve_launches``; the window empties when ``launches`` is the
+        bound)."""
+        if self.device.type != "cpu":
+            device_io.reserve_launches(launches)
 
     def free_launch_slots(self) -> int:
-        """Launches that can be enqueued before the next one waits for the oldest:
-        ``max_inflight`` minus the tracked launches not yet synced (a finished but unsynced
-        launch still counts). The pipeline sizes its early launches of the next chunk by it."""
-        return self.max_inflight - len(self._inflight)
+        """Launches that can be enqueued before the next one waits for the oldest: the in-flight
+        bound minus the thread's launches not yet waited for (a finished but unwaited launch still
+        counts; ``device_io.free_launch_slots``). The pipeline sizes its early launches of the
+        next chunk by it."""
+        if self.device.type == "cpu":
+            return device_io.max_inflight_launches()
+        return device_io.free_launch_slots()
 
     # -- per prompt / session ----------------------------------------------------------
 
@@ -641,7 +692,6 @@ class LingBotDiTRuntime:
 
 
 __all__ = [
-    "DEFAULT_MAX_INFLIGHT",
     "DIT_COMPILER_ARGS",
     "ChunkPrep",
     "LingBotDiTRuntime",

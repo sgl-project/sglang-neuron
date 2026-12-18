@@ -43,3 +43,27 @@ def test_accepts(variant, num_gpus, tp):
 def test_rejects(variant, num_gpus, tp, dp, match):
     with pytest.raises(ValueError, match=match):
         mesh.validate(_args(variant, num_gpus, tp, dp), _upstream([]))
+
+
+def test_pro_over_two_meshes_defaults_to_the_stage_split(monkeypatch):
+    """Pro on twice a mesh it fits (64 ranks): the two-stage pipeline (stage_split) is the default, the only mesh
+    that serves it there; each half's mesh is the one checked."""
+    from sglang_neuron.diffusion.models.vidu_s3 import stage_split
+
+    import os
+
+    # validate sets the switch for the workers it precedes: on a copy of the environment here
+    monkeypatch.setattr(os, "environ", {k: v for k, v in os.environ.items() if k != stage_split.ENV})
+    seen = []
+    args = SimpleNamespace(model_variant="avatar-pro", num_gpus=64, tp_size=8, dp_size=1, sp_degree=8, ulysses_degree=8)
+    mesh.validate(args, _upstream(seen))
+    assert stage_split.enabled() and seen == [(4, 4)]
+    assert (args.num_gpus, args.sp_degree, args.ulysses_degree) == (64, 8, 8)
+
+
+def test_pro_stage_split_off_rejects_64(monkeypatch):
+    from sglang_neuron.diffusion.models.vidu_s3 import stage_split
+
+    monkeypatch.setenv(stage_split.ENV, "0")
+    with pytest.raises(ValueError, match="heads"):
+        mesh.validate(_args("avatar-pro", 64, 8), _upstream([]))

@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """The role workers of LingBot-World: its ENCODE and DECODE role instances beside the DiT.
 
-One Neuron world on its own cores (:data:`ROLE_CORES`), one process per core, hosts the DECODE role (the streaming VAE decode) and the ENCODE role
-(UMT5 and the condition encoder, on the decoder's VAE). DiT rank 0 starts it at load
+One Neuron world on its own cores, one process per core, hosts the DECODE role (the streaming VAE
+decode) and the ENCODE role (UMT5 and the condition encoder, on the decoder's VAE). Its cores are
+the launch's visible cores after the DiT's, as many as the VAE grid (``--lingbot-vae-grid``,
+:data:`DEFAULT_VAE_GRID`) has blocks (:func:`role_cores`). DiT rank 0 starts it at load
 (:class:`RoleWorkerProcesses`) and drives it through its queues (:class:`LingBotRoleWorkers`). Chunk ``n``'s decode is submitted when the DiT finishes chunk
 ``n`` and collected after chunk ``n + 1`` is launched; a session's condition sequence is
 encoded from session open, one chunk at a time between the decodes, up to the encoder's fixed
@@ -36,10 +38,19 @@ _SHUTDOWN = "__shutdown__"
 _DONE = object()
 _ENV_LOCK = threading.Lock()
 
-#: trn2.48xlarge at LNC 1 (the DiT owns cores 0-63): one role-worker world on cores 64-79, UMT5
-#: tensor-parallel over it and the VAE on a 2 x 8 grid.
-ROLE_CORES = tuple(range(64, 80))
-VAE_GRID = (2, 8)
+#: The VAE grid the role workers split the frame on by default (``--lingbot-vae-grid``): 2 x 4, so
+#: the role workers take 8 cores. UMT5 is tensor-parallel over all of them.
+DEFAULT_VAE_GRID = (2, 4)
+#: The VAE grids the role workers serve: the two with device runs (``--lingbot-vae-grid``).
+VALIDATED_VAE_GRIDS = ((2, 4), (2, 8))
+#: The DiT's cores (TP8 x CP8 at LNC 1, ``--num-gpus``); the role workers take the cores after them.
+DIT_CORES = 64
+#: UMT5's attention heads: its tensor-parallel degree (the role workers' count) must divide them.
+_UMT5_HEADS = 64
+#: The Wan VAE's spatial compression: pixels per latent cell along each side (480 x 832 pixels
+#: are 60 x 104 latents). Each grid block must be a whole number of latent cells, so the frame's
+#: height must divide by 8 * n_h and its width by 8 * n_w.
+_VAE_PIXELS_PER_LATENT = 8
 #: The world's Neuron runtime root-communicator port.
 ROOT_COMM_PORT = 63410
 
@@ -70,8 +81,127 @@ class RoleChannels:
     cancelled: object
 
 
-def role_world(*, geometry: dict) -> RoleWorld:
-    """The role-worker world: :data:`ROLE_CORES`, the VAE grid and the DiT stage's ``geometry``
+def parse_vae_grid(spec: str | None) -> tuple[int, int]:
+    """The VAE grid of a ``--lingbot-vae-grid`` value: exactly two positive integers (``"2x8"``);
+    ``None``: :data:`DEFAULT_VAE_GRID`."""
+    if spec is None:
+        return DEFAULT_VAE_GRID
+    parts = str(spec).lower().replace(",", "x").split("x")
+    try:
+        n_h, n_w = (int(v) for v in parts)
+    except ValueError:
+        raise ValueError(
+            f"--lingbot-vae-grid {spec!r}: give the grid as two positive integers N_HxN_W (2x4)"
+        ) from None
+    if n_h < 1 or n_w < 1:
+        raise ValueError(f"--lingbot-vae-grid {spec!r}: both grid sides must be positive")
+    return n_h, n_w
+
+
+def check_vae_grid(grid: tuple[int, int], geometry: dict) -> tuple[int, int]:
+    """``grid`` for the role workers' VAE paths (the condition encoder and the decoder share it, one
+    grid over the role workers); raises for a grid LingBot does not serve:
+
+    * an ``N x 1`` grid: on Neuron its encode and decode give wrong results (exact on CPU), and
+      its decoder graph does not compile at 480 x 832;
+    * a size that does not divide UMT5's heads (UMT5 is tensor-parallel over the role workers);
+    * with ``geometry``'s frame size, blocks that are not whole 8-pixel latent cells
+      (``SpatialShardedWanEncoder`` checks the same when it is built; this checks it before any
+      core loads);
+    * any other grid outside :data:`VALIDATED_VAE_GRIDS`, the two with device runs: as the
+      ``N x 1`` grids show, a grid that builds on CPU can still fail on Neuron.
+    """
+    n_h, n_w = (int(v) for v in grid)
+    if n_w == 1 and n_h > 1:
+        raise ValueError(
+            f"the {n_h} x {n_w} VAE grid splits the frame into row strips: N x 1 grids give "
+            "wrong latents on Neuron and fail to compile at 480x832; give at least 2 columns"
+        )
+    if _UMT5_HEADS % (n_h * n_w):
+        raise ValueError(
+            f"the {n_h} x {n_w} VAE grid puts UMT5 at TP {n_h * n_w}, which does not divide its "
+            f"{_UMT5_HEADS} heads"
+        )
+    height, width = geometry.get("ar_diffusion_height"), geometry.get("ar_diffusion_width")
+    cell = _VAE_PIXELS_PER_LATENT
+    if height is not None and width is not None:
+        if int(height) % (cell * n_h) or int(width) % (cell * n_w):
+            raise ValueError(
+                f"the {n_h} x {n_w} VAE grid splits {height}x{width} into blocks whose sides do "
+                f"not divide by {cell}"
+            )
+    if (n_h, n_w) not in VALIDATED_VAE_GRIDS:
+        raise ValueError(
+            f"the {n_h} x {n_w} VAE grid has no device validation for the role workers: give 2x4 "
+            "(the default) or 2x8"
+        )
+    return n_h, n_w
+
+
+def host_core_count() -> int | None:
+    """This node's NeuronCores at the launch's logical-core config (neuron-ls counts each device's
+    cores at its own config); ``None`` when neuron-ls cannot tell (no device, CPU mode)."""
+    try:
+        from sglang_neuron.device import neuron_ls
+        from sglang_neuron.utils.hardware_config import get_logical_nc_config
+
+        physical = sum(
+            int(d["nc_count"]) * int(d.get("logical_neuroncore_config", 1)) for d in neuron_ls()
+        )
+        return physical // get_logical_nc_config()
+    except Exception:  # noqa: BLE001 - no neuron-ls: the visible-core check is skipped
+        return None
+
+
+def role_cores(grid: tuple[int, int], *, dit_cores: int = DIT_CORES) -> tuple[int, ...]:
+    """The role workers' cores: the ``n_h * n_w`` visible cores after the DiT's ``dit_cores``.
+
+    The visible cores are the launch's (``runtime.launch_cores``: ``NEURON_VISIBLE_DEVICES``, else
+    ``NEURON_RT_VISIBLE_CORES``), from which the DiT ranks take theirs (``runtime.worker_core``),
+    else every core of the node in order. A launch whose visible cores cannot hold both is
+    refused, naming both counts and monolithic serving (which needs only the DiT's cores),
+    before any core loads, and so is one whose role cores are past the node's last NeuronCore
+    when neuron-ls reports the node's count (the DiT never opens the role workers' cores, so such
+    a launch would otherwise fail only when the role world starts, after the DiT loads).
+    """
+    from sglang_neuron.diffusion.runtime import launch_cores
+
+    n_h_w = int(grid[0]) * int(grid[1])
+    need = int(dit_cores) + n_h_w
+    visible = launch_cores()
+    count = host_core_count()
+    if visible is None:
+        visible = list(range(count if count is not None else need))
+    if len(visible) <= dit_cores:
+        raise ValueError(
+            f"{len(visible)} visible NeuronCores leave none for the role workers after the DiT's "
+            f"{dit_cores}; give the launch {need} cores (NEURON_RT_VISIBLE_CORES), or serve UMT5 "
+            "and the VAE on the DiT's cores with --lingbot-serving monolithic"
+        )
+    if len(visible) < need:
+        raise ValueError(
+            f"{len(visible)} visible NeuronCores cannot hold the DiT's {dit_cores} and the "
+            f"{grid[0]} x {grid[1]} VAE grid's {n_h_w} role workers ({need}); give the launch "
+            f"{need} cores (NEURON_RT_VISIBLE_CORES) or a smaller --lingbot-vae-grid, or "
+            "--lingbot-serving monolithic"
+        )
+    cores = tuple(visible[dit_cores:need])
+    if count is not None and max(cores) >= count:
+        raise ValueError(
+            f"role cores {cores[0]}-{cores[-1]} are past this node's last NeuronCore "
+            f"({count - 1}): give a NEURON_RT_VISIBLE_CORES within 0-{count - 1}"
+        )
+    return cores
+
+
+def role_world(
+    *,
+    geometry: dict,
+    grid: tuple[int, int] = DEFAULT_VAE_GRID,
+    cores: tuple[int, ...] | None = None,
+) -> RoleWorld:
+    """The role-worker world on ``grid`` (:func:`check_vae_grid`), on ``cores`` (default
+    :func:`role_cores`: the visible cores after the DiT's), with the DiT stage's ``geometry``
     (``ar_diffusion_height`` / ``ar_diffusion_width``).
 
     The rendezvous port is a free one above the kernel's ephemeral range, picked here (DiT rank 0,
@@ -84,9 +214,99 @@ def role_world(*, geometry: dict) -> RoleWorld:
     model_config = {
         k: geometry[k] for k in ("ar_diffusion_height", "ar_diffusion_width") if k in geometry
     }
-    model_config["lingbot_vae_grid"] = list(VAE_GRID)
+    grid = check_vae_grid(grid, geometry)
+    cores = role_cores(grid) if cores is None else tuple(cores)
+    if len(cores) != grid[0] * grid[1]:
+        raise ValueError(
+            f"the {grid[0]} x {grid[1]} VAE grid needs {grid[0] * grid[1]} role cores, "
+            f"got {list(cores)}"
+        )
+    model_config["lingbot_vae_grid"] = list(grid)
     port = _free_local_port(avoid=(ROOT_COMM_PORT,))
-    return RoleWorld(ROLE_CORES, port, ROOT_COMM_PORT, model_config, get_logical_nc_config())
+    return RoleWorld(tuple(cores), port, ROOT_COMM_PORT, model_config, get_logical_nc_config())
+
+
+# ------------------------------------------------------------------------------ monolithic serving
+
+#: ``--lingbot-serving``: ``role-workers`` (the default) runs UMT5 and the VAE on the role
+#: workers' own cores after the DiT's; ``monolithic`` runs them on the DiT's own ranks.
+SERVING_MODES = ("role-workers", "monolithic")
+#: The VAE grid of monolithic serving, the only one it serves at 480 x 832: one 8 x 8 grid over
+#: the DiT's 64 ranks (the frame's 60 latent rows padded to 64,
+#: ``SpatialShardContext.set_row_padding``).
+DEFAULT_MONOLITHIC_VAE_GRID = (8, 8)
+
+
+def serving_mode(value: str | None) -> str:
+    """The serving mode of ``lingbot_serving`` (the flag's, or a config file's): ``None`` is
+    ``role-workers``; a value outside :data:`SERVING_MODES` is refused."""
+    if value is None:
+        return SERVING_MODES[0]
+    if value not in SERVING_MODES:
+        raise ValueError(f"lingbot_serving {value!r}: give role-workers or monolithic")
+    return value
+
+
+def check_monolithic_vae_grid(
+    grid: tuple[int, int], geometry: dict, *, ranks: int = DIT_CORES
+) -> tuple[int, int]:
+    """``grid`` for monolithic serving, one grid over the DiT's ``ranks``; raises for a grid
+    LingBot does not serve:
+
+    * ``n_h * n_w`` is not ``ranks``: a smaller grid would run as replicas over the DiT's ranks,
+      which do not fit in device memory beside the DiT's K/V pool;
+    * an ``N x 1`` grid (see :func:`check_vae_grid`);
+    * the width does not split into whole 8-pixel latent cells per block, or the height is not
+      whole latent rows that pad at the bottom (to the next multiple of ``8 * n_h``) within the
+      last grid row.
+
+    At 480 x 832 on 64 ranks only 8 x 8 passes these checks; it is the grid with device runs.
+    """
+    n_h, n_w = (int(v) for v in grid)
+    if n_h * n_w != ranks:
+        raise ValueError(
+            f"the {n_h} x {n_w} VAE grid does not span the DiT's {ranks} ranks: monolithic "
+            "serving runs the 8x8 grid only (a smaller grid would run as replicas, which do not "
+            "fit in device memory beside the DiT's K/V pool)"
+        )
+    if n_w == 1 and n_h > 1:
+        raise ValueError(
+            f"the {n_h} x {n_w} VAE grid splits the frame into row strips: N x 1 grids give "
+            "wrong latents on Neuron and fail to compile at 480x832; give at least 2 columns"
+        )
+    height, width = geometry.get("ar_diffusion_height"), geometry.get("ar_diffusion_width")
+    if height is None or width is None:
+        return n_h, n_w
+    cell = _VAE_PIXELS_PER_LATENT
+    if int(width) % (cell * n_w):
+        raise ValueError(
+            f"the {n_h} x {n_w} VAE grid splits width {width} into blocks whose sides do not "
+            f"divide by {cell}"
+        )
+    if int(height) % cell:
+        raise ValueError(f"height {height} is not a whole number of {cell}-pixel latent rows")
+    unit = cell * n_h
+    padded = -(-int(height) // unit) * unit
+    if padded - int(height) >= padded // n_h:
+        raise ValueError(
+            f"the {n_h} x {n_w} VAE grid cannot pad height {height} to {padded}: the pad rows "
+            "would reach past the last grid row"
+        )
+    return n_h, n_w
+
+
+def check_monolithic_cores(*, dit_cores: int = DIT_CORES) -> None:
+    """Refuse a monolithic launch whose visible cores cannot hold the DiT's ``dit_cores`` (the
+    role workers take none), naming both counts, before any core loads."""
+    from sglang_neuron.diffusion.runtime import launch_cores
+
+    visible = launch_cores()
+    count = len(visible) if visible is not None else host_core_count()
+    if count is not None and count < dit_cores:
+        raise ValueError(
+            f"{count} visible NeuronCores cannot hold the DiT's {dit_cores} (monolithic serving "
+            f"runs UMT5 and the VAE on the DiT's cores); give the launch {dit_cores} cores"
+        )
 
 
 def _ephemeral_port_range() -> tuple[int, int]:
@@ -179,8 +399,11 @@ def _init_world(world: RoleWorld, rank: int):
     return device
 
 
-def build_role(stage_role: str, world: RoleWorld, model_path: str, device, shared_vae=None):
-    """A role instance (``"encode"`` / ``"decode"``) in the initialized world."""
+def build_role(
+    stage_role: str, world: RoleWorld, model_path: str, device, shared_vae=None, shared_ctx=None
+):
+    """A role instance (``"encode"`` / ``"decode"``) in the initialized world; the encode role on
+    ``shared_vae`` and ``shared_ctx`` (the decode role's VAE and shard context) when given."""
     from sglang_neuron.diffusion.models.lingbot_world.roles import (
         LingBotDecodeRole,
         LingBotEncodeRole,
@@ -197,19 +420,23 @@ def build_role(stage_role: str, world: RoleWorld, model_path: str, device, share
     )
     if stage_role == "decode":
         return LingBotDecodeRole(geometry, config, compile_graphs=True)
-    return LingBotEncodeRole(geometry, config, compile_graphs=True, vae=shared_vae)
+    return LingBotEncodeRole(geometry, config, compile_graphs=True, vae=shared_vae, ctx=shared_ctx)
 
 
 class RoleHost:
     """One rank's DECODE and ENCODE instances behind the role workers' requests.
 
-    ``build(stage_role, shared_vae=None)`` makes a role instance (tests pass stand-ins).
+    ``build(stage_role, shared_vae=None, shared_ctx=None)`` makes a role instance (tests pass
+    stand-ins). The encode role shares the decode role's VAE and its shard context, so the rank
+    creates the grid's row and column groups once.
     """
 
     def __init__(self, world: RoleWorld, rank: int, build) -> None:
         self.rank = rank
         self.decode = build("decode")
-        self.encode = build("encode", shared_vae=self.decode.vae)
+        self.encode = build(
+            "encode", shared_vae=self.decode.vae, shared_ctx=self.decode.decoder.ctx
+        )
 
     def encode_steps(self, session_id, image, emit, stop=None, chunks=None):
         return self.encode.encode_condition_steps(session_id, image, emit, stop, chunks=chunks)

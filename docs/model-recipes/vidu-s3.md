@@ -45,8 +45,20 @@ N / T` runs SGLang's Ulysses sequence parallelism across them (`32 / T` heads mu
 - **Sequence-parallel refiner blocks** (`sp_refiner.py`, `VIDU_REFINER_SP`, default on for both Minis): each block's
   TP projections run on the rank's own rows, an all-gather before the column-parallel matmuls and a reduce-scatter
   after the row-parallel ones, instead of every TP rank computing every row and all-reducing them. The collectives are
-  the compiler's (`VIDU_REFINER_SP_KERNEL=compiler`); `fgcc` runs them as fused all-gather + matmul NKI kernels
-  (`kernels/vidu/fgcc.py`), measured slower here.
+  the compiler's (`VIDU_REFINER_SP_KERNEL=compiler`) on 32 ranks; `fgcc` runs them as the fused all-gather + matmul
+  NKI kernels (`kernels/fgcc.py`, [FGCC](../design/fgcc.md)), slower there, and the default on up to 8 ranks with at
+  most `VIDU_REFINER_FGCC_MAX_ROWS` (1536) video rows a rank (Editing Mini on 2 chips: 203 → 171 ms a window).
+- **FP8 refiner projections** (Trainium2's e4m3 double-row matmul, about twice the BF16 rate; the compiler's own FP8
+  dot does not use it, so these are NKI kernels): the refiner's video MLP runs as FLUX.3's ROW FP8 MLP
+  (`fp8_mlp.py` on `kernels/flux3`'s `fp8_mlp`: e4m3 rows with a scale each, e4m3 weights with a scale a column;
+  `VIDU_REFINER_MLP_KERNEL`, default `fp8`, `bf16` the BF16 projections), and its video Q/K/V projection as an FGCC
+  all-gather + e4m3 matmul (`kernels/fgcc_f8.py`: each rank quantizes and transposes the rows it sends, so the
+  gather moves half the bytes and every row is transposed once; `VIDU_REFINER_QKV_KERNEL`, default `fp8`). The
+  weights are quantized from the dequantized checkpoint at load. A refine window: one device 337 → 259 ms, 32 cores
+  164.5 → 153.2 ms; the MP4s are 38.8-39.5 dB from the BF16 refiner's, as close as the compiler's and the FGCC BF16
+  projections are to each other (39.3 dB). On one device the backbone's video and condition MLPs run the same FP8 MLP
+  too (`VIDU_BACKBONE_MLP_KERNEL`, default on for a Mini on at most 4 ranks), which frees the HBM an Avatar request
+  needs; at TP 8 it is no faster.
 - **Compiler optimization levels**: backbone graphs `-O3` (`VIDU_CC_OPT`), refiner `-O2` (`VIDU_REFINER_CC_OPT`), VAE
   `-O1` (`VIDU_VAE_CC_OPT`); the other combinations measured were slower.
 - **The video VAE** (`vae_shard.py`): each decode (and each encode) is split into one block of the latent per rank on a
@@ -70,7 +82,10 @@ N / T` runs SGLang's Ulysses sequence parallelism across them (`32 / T` heads mu
   The Neuron runtime runs an `all_to_all` only over replica groups of consecutive ranks starting at a multiple of the
   group size, so the plugin reorders SGLang's ranks (`diffusion_mesh_rank_order.use_ulysses_blocks`): each Ulysses group
   is the 4 cores of one device and each TP group one core of 8 devices.
-- **T5Gemma** is folded over the TP group, so T divides its 8 KV heads.
+- **T5Gemma** is folded over the TP group, so T divides its 8 KV heads; its 256000-token embedding table, whole on
+  every core otherwise (1.8 GB), stays on the host (`VIDU_TEXT_EMBEDDING_HOST`, default on), and a prompt's rows are
+  looked up there. On one device Avatar Mini cannot also hold it (`VIDU_TEXT_ENCODER_HOST`, default on there): it runs
+  on the host, about 3 s a new prompt, against 0.4 s on the device.
 - **RoPE** is a torch implementation of SGLang's Triton kernels (`torch_ops.py`,
   `tests/vidu_s3/test_rope_vs_triton_interpreter.py`), its tables cached per chunk shape.
 - **Host work**: the refiner's per-frame noise is drawn on the host from the same seeded generator, and the Avatar audio
@@ -91,17 +106,36 @@ N / T` runs SGLang's Ulysses sequence parallelism across them (`32 / T` heads mu
 ## Setup
 
 Vidu S3 needs an SGLang with #55987 (`fba287ba` or later), newer than the `43881a7` the other models are pinned to, so it
-does not run in the SGLang-Neuron image (whose SGLang is `43881a7`). It runs in the plain Neuron SDK 2.34.0 torch-neuronx
-container, the one `docker/Dockerfile` builds that image on (`BASE`; torch 2.14.0, torch-neuronx 2.14.3.1.4, neuronx-cc
-2.29, Python 3.14, Ubuntu 26.04), with its own venv on a mounted disk. Pull the container by digest, since a tag can be
-moved, and mount a disk with room for the weights (both Minis, the refiners and the shared encoders ~170 GB; the two
-Pro backbones another ~480 GB) and the compile cache (~13 GB):
+does not run in the SGLang-Neuron image (whose SGLang is `43881a7`). It runs in the torch-neuronx container that
+`docker/Dockerfile` builds that image on (`BASE`; torch 2.14.0, Python 3.14, Ubuntu 26.04), with its Neuron packages
+moved to the release `sglang_neuron/release/neuron_sdk.toml` pins (Neuron SDK 2.34.1: neuronx-cc 2.29.40821, nki 0.8.1,
+torch-neuronx 2.14.3.1.63833, runtime 2.36.47; that release's own container is not published yet), and its own venv on
+a mounted disk. Pull the container by digest, since a tag can be moved, and mount a disk with room for the weights
+(both Minis, the refiners and the shared encoders ~170 GB; the two Pro backbones another ~480 GB) and the compile cache
+(~13 GB):
 
 ```bash
 docker run -d --name vidu --privileged --network host --ipc host --shm-size 64g -v /path/to/disk:/work \
   public.ecr.aws/neuron/torch-neuronx@sha256:b348b5ff5df62eba946f671e7ffd298fd0fd5ae34862529208854aeb4b5a12a8 \
   sleep infinity
 docker exec -it vidu bash
+```
+
+Inside it, the release's packages, then `tools/neuron_release.py check` (every line `ok`):
+
+```bash
+export PIP_CONSTRAINT=
+pip uninstall -y torch-neuronx
+pip install --no-deps --extra-index-url https://pip.repos.neuron.amazonaws.com \
+  "neuronx-cc==2.29.40821.0+49bd17bc" "nki==0.8.1+48175565016.gc1567cff" "torch-neuronx==2.14.3.1.63833+0992ca3"
+APT=https://apt.repos.neuron.amazonaws.com/pool/main/a
+for deb in aws-neuronx-runtime-lib/aws-neuronx-runtime-lib_2.36.47.0-16ab5d80c_amd64.deb \
+           aws-neuronx-collectives/aws-neuronx-collectives_2.36.15.0-8875d385c_amd64.deb \
+           aws-neuronx-tools/aws-neuronx-tools_2.34.58.0-e55ceef94_amd64.deb; do
+  curl -fsSLO $APT/$deb
+done
+dpkg -i aws-neuronx-*.deb
+python3 tools/neuron_release.py check   # from this repository's checkout
 ```
 
 `--privileged` exposes the Neuron devices. The Editing source is decoded once into a `/dev/shm` file that every worker
@@ -116,7 +150,7 @@ git -C /work/sglang checkout fba287ba36
 # from this repository's checkout under /work
 NEURON_RT_VISIBLE_CORES=0 scripts/setup_sglang_diffusion_env.sh /work/venv-vidu /work/sglang
 /work/venv-vidu/bin/pip install triton==3.8.0 python-dateutil==2.9.0.post0
-# the SDK 2.34 image's torchao-neuron starts the Neuron runtime when transformers imports torchao
+# the SDK 2.34 container's torchao-neuron starts the Neuron runtime when transformers imports torchao
 pip uninstall -y torchao-neuron
 export PYTHONPATH=/work/sglang/python
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0
@@ -185,10 +219,11 @@ session's reference latent and the chunk's DAC tokens are uploaded next to the b
 than behind its graphs, the frames are converted to RGB24 on the device, and the GPU worker's async output copy, CUDA-only
 upstream, runs on Neuron too.
 
-Realtime Avatar Pro can take the whole trn2.48xlarge as a two-stage pipeline (`stage_split.py`, `VIDU_RT_STAGES=1`
-with `--num-gpus 64 --tp-size 8 --sp-degree 8 --ulysses-degree 8`; off by default). Pro's backbone splits its 32 heads
-over at most 32 ranks, so on 32 cores a chunk is the backbone then the refine and decode, one after the other. Here
-each half of the world builds the 32-rank mesh (SGLang's groups as if `--dp-size 2`) and every rank gets every
+Realtime Avatar Pro can take the whole trn2.48xlarge as a two-stage pipeline (`stage_split.py`, with
+`--num-gpus 64 --tp-size 8 --sp-degree 8 --ulysses-degree 8`: the default for Pro on twice a mesh it fits, the only
+way it runs there; `VIDU_RT_STAGES=0` refuses such a launch, `1` forces the split). Pro's backbone splits its 32
+heads over at most 32 ranks, so on 32 cores a chunk is the backbone then the refine and decode, one after the other.
+Here each half of the world builds the 32-rank mesh (SGLang's groups as if `--dp-size 2`) and every rank gets every
 request: ranks 0-31 run the backbone and hand each window to ranks 32-63 (rank `r` to the same core of a directly
 linked device, a two-rank `all_reduce`), which refine, decode and send the RGB24 frames to rank 0 over gloo; chunk
 `k + 1`'s backbone runs while chunk `k` is refined. Nothing in a chunk may hold one half to the other: the requests
@@ -253,7 +288,7 @@ chunk, 2 chunks/s; 4x H200 2.65 chunks/s), the first chunk 1.3 s after a warm se
 | defaults (TP 8 x Ulysses 4 backbone) | 498.7 ms (2.01 chunks/s) | 505.9 ms | 1.09-1.19 s, flat |
 | `VIDU_BACKBONE_TP=4` (stream-only) | 464.5 ms (2.15 chunks/s) | 486.6 ms | 1.30 s falling to 0.9 s |
 | avatar-pro (experimental), defaults | 1064.0 ms (0.94 chunks/s) | 867.2 ms | 1.7 s growing to 8.6 s |
-| avatar-pro, 64 NeuronCores, `VIDU_RT_STAGES=1` | 543.6 ms (1.84 chunks/s) | 541.8 ms | 1.9 s growing to 2.5 s |
+| avatar-pro, 64 NeuronCores (two-stage pipeline) | 543.6 ms (1.84 chunks/s) | 541.8 ms | 1.9 s growing to 2.5 s |
 
 Avatar Pro streams at about half real time on 32 cores, and as fast as 4x H200 W4A8 (1.85 chunks/s, the cookbook's)
 on the whole host's 64, which is twice the hardware of four H200s (half a p5en); there the front half's backbone
@@ -268,13 +303,13 @@ Repeated sessions are bit-identical; the two meshes' videos differ by the chunk-
 
 本插件让 SGLang Diffusion 在 trn2.48xlarge 上以 BF16 运行 `GensPI/Vidu-S3` 的两个 Mini 变体（editing-mini、avatar-mini），每个请求用 32 个 NeuronCore（TP8 × Ulysses4，对应 SGLang 默认的四卡）。模型代码是 SGLang 自己的 Vidu S3 实现（sgl-project/sglang#55987），插件只注册 Neuron 配置并在 import 时替换 CUDA 专用部分。Avatar 支持 `sglang serve` WebSocket 实时流式；Pro（MoE）从 BF16 export 运行（实验性）。
 
-运行环境：Vidu S3 需要比其他模型更新的 SGLang（`fba287ba`），所以不用 SGLang-Neuron 镜像，而是直接用该镜像的底座，即 Neuron SDK 2.34.0 的官方 torch-neuronx 容器。按 digest 拉取：`public.ecr.aws/neuron/torch-neuronx@sha256:b348b5ff…`，与 `docker/Dockerfile` 的 `BASE` 相同。再在挂载盘上自建 venv。权重、venv 和编译缓存都在挂载盘上，删掉容器后重建也不用重装。
+运行环境：Vidu S3 需要比其他模型更新的 SGLang（`fba287ba`），所以不用 SGLang-Neuron 镜像，而是直接用该镜像的底座 torch-neuronx 容器（按 digest 拉取：`public.ecr.aws/neuron/torch-neuronx@sha256:b348b5ff…`，与 `docker/Dockerfile` 的 `BASE` 相同），把其中的 Neuron 包升级到 `sglang_neuron/release/neuron_sdk.toml` 钉住的 Neuron SDK 2.34.1 版本（neuronx-cc 2.29.40821、nki 0.8.1、torch-neuronx 2.14.3.1.63833、runtime 2.36.47；2.34.1 自己的容器尚未发布），用 `tools/neuron_release.py check` 核对，再在挂载盘上自建 venv。权重、venv 和编译缓存都在挂载盘上，删掉容器后重建也不用重装。
 
 主要改动：
 - backbone 和 refiner 在加载时把 INT8 投影反量化为 BF16，attention 按 head 做 TP 切分（`tp_attention.py`）；
 - refiner DiT 和 backbone 每个 block 的条件 prefill 按 chunk 形状编成 Neuron 静态图；滑窗填满后 backbone 每一步（Editing 和 Avatar）整步一张图，Avatar 每 chunk 的条件 prefill（24 个 block 的 `prepare_conditions`）也合成一张图（`whole_step.py`）；attention 用插件的 NKI flash attention；
 - refiner 在实测过的 mesh（32 rank、backbone TP8）上默认改用 TP4（同一 device 的 4 核）× Ulysses8（`VIDU_REFINER_TP`），TP all-reduce 不再跨 device；Ulysses 组 `[r, r+4, …, r+28]` 在 8 个 device 上各占 1 核，是 LNC=2 runtime 接受的形状；
-- 两个 Mini 的 refiner block 默认做序列并行（`sp_refiner.py`，`VIDU_REFINER_SP`）：每 rank 只算自己的行，列并行 matmul 前 all-gather、行并行之后 reduce-scatter，代替每个 TP rank 算全部行再 all-reduce；默认用编译器的 collective，`VIDU_REFINER_SP_KERNEL=fgcc` 改用融合 all-gather+matmul 的 NKI kernel（`kernels/vidu/fgcc.py`，这里实测更慢）；
+- 两个 Mini 的 refiner block 默认做序列并行（`sp_refiner.py`，`VIDU_REFINER_SP`）：每 rank 只算自己的行，列并行 matmul 前 all-gather、行并行之后 reduce-scatter，代替每个 TP rank 算全部行再 all-reduce；默认用编译器的 collective，`VIDU_REFINER_SP_KERNEL=fgcc` 改用融合 all-gather+matmul 的 NKI kernel（`kernels/fgcc.py`；32 rank 实测更慢，≤8 rank 且每 rank 视频行数 ≤1536 时为默认，2 芯片 Editing Mini 每 window 203→171 ms）；
 - 编译优化级别：backbone `-O3`、refiner `-O2`、VAE `-O1`（`VIDU_CC_OPT` / `VIDU_REFINER_CC_OPT` / `VIDU_VAE_CC_OPT`），其他组合实测更慢；
 - 视频 VAE 按 2-D 网格每 rank 一块，每个 3×3 卷积前图内交换 1 像素 halo（默认 `line`：只在本 rank 的网格行、列内交换），mid block 的整帧 attention 先 gather 整帧，卷积 FP32 累加，结果与不切分一致（`vae_shard.py`，`tests/vidu_s3/test_vae_shard_window.py` 验证）；卷积是 NKI kernel（`nki_conv.py`，默认开）。上游按全部 rank 切条、encode halo 只有 1 列，32 路时 Editing 会掉到 22.2 dB；
 - Ulysses 交换改为等长 all_to_all（`sequence_exchange.py`），并重排 rank，使每个 Ulysses 组是同一 device 的 4 个核；
@@ -283,7 +318,7 @@ Repeated sessions are bit-identical; the two meshes' videos differ by the chunk-
 - 实时 Avatar：每 chunk 的音频只编码一次（DAC 在第一个 rank、wav2vec2 在第二个 rank 并行，然后广播），每 rank 的 torch 线程限在本机 CPU 的份额内；输出 RGB24 由 NKI kernel 在设备上转换（`nki_rgb.py`，逐字节相同），只把 uint8 拷回 host；backbone 阶段排队图后即返回，下一 chunk 的 host 音频编码和上一 chunk 的 refine 与设备计算重叠（`VIDU_RT_OVERLAP`），参考 latent 与 DAC token 提前上传；
 - 按模式选 mesh：只做流式的服务可设 `VIDU_BACKBONE_TP=4`（backbone 与 refiner 同为 TP4×Ulysses8），实时每 chunk 快 7%；但每 rank 存两倍 backbone，离线 Avatar 在 refine 阶段显存不足、离线 Editing 也更慢（35.01 vs 32.83 s），所以离线保持默认 TP8×Ulysses4。TP2×Ulysses16（16 个 device 各 1 核）在 runtime 报错。
 
-性能（cookbook 输入，插件默认配置，`sglang serve` 三次热 HTTP 请求取中位数，独占整机；H200 为同进程第二次请求，比 HTTP 少约 1 s）：Editing 30 s 源视频 32.70 s（4×H200 BF16 为 28.74 s，1.14×）；Avatar 10 s 音频 9.04 s（4×H200 BF16 为 6.36 s，1.42×）；实验性的 Pro（H200 只能跑 W4A8）：Editing Pro 69.49 s（4×H200 W4A8 53.45 s，1.30×），Avatar Pro 10 s 19.39 s（4×H200 W4A8 12.01 s，1.61×）。实时 Avatar（实时需要每 chunk 500 ms，4×H200 为 2.65 chunk/s）：默认配置 498.7 ms（2.01 chunk/s，按语速送 505.9 ms，画面落后音频稳定在 1.09–1.19 s）；只做流式的服务加 `VIDU_BACKBONE_TP=4` 为 464.5 ms（2.15 chunk/s，按语速送 486.6 ms，落后从 1.30 s 降到 0.9 s）。实时 Avatar Pro：32 核为 1064.0 ms（按语速送 867.2 ms，落后从 1.7 s 涨到 8.6 s）；整机 64 核两段流水（`VIDU_RT_STAGES=1`，前 32 核跑 backbone、后 32 核跑 refine+decode，相邻 chunk 重叠）为 543.6 ms（按语速送 541.8 ms，落后从 1.9 s 涨到 2.5 s），与 4×H200 W4A8 的 1.85 chunk/s 持平（注意 64 核是整台 trn2，4×H200 是半台 p5en），画面与 32 核平均 PSNR 90 dB。
+性能（cookbook 输入，插件默认配置，`sglang serve` 三次热 HTTP 请求取中位数，独占整机；H200 为同进程第二次请求，比 HTTP 少约 1 s）：Editing 30 s 源视频 32.70 s（4×H200 BF16 为 28.74 s，1.14×）；Avatar 10 s 音频 9.04 s（4×H200 BF16 为 6.36 s，1.42×）；实验性的 Pro（H200 只能跑 W4A8）：Editing Pro 69.49 s（4×H200 W4A8 53.45 s，1.30×），Avatar Pro 10 s 19.39 s（4×H200 W4A8 12.01 s，1.61×）。实时 Avatar（实时需要每 chunk 500 ms，4×H200 为 2.65 chunk/s）：默认配置 498.7 ms（2.01 chunk/s，按语速送 505.9 ms，画面落后音频稳定在 1.09–1.19 s）；只做流式的服务加 `VIDU_BACKBONE_TP=4` 为 464.5 ms（2.15 chunk/s，按语速送 486.6 ms，落后从 1.30 s 降到 0.9 s）。实时 Avatar Pro：32 核为 1064.0 ms（按语速送 867.2 ms，落后从 1.7 s 涨到 8.6 s）；整机 64 核两段流水（Pro 在 `--num-gpus 64` 时默认开启，也是这个规模唯一能跑的方式，`VIDU_RT_STAGES=0` 则拒绝启动；前 32 核跑 backbone、后 32 核跑 refine+decode，相邻 chunk 重叠）为 543.6 ms（按语速送 541.8 ms，落后从 1.9 s 涨到 2.5 s），与 4×H200 W4A8 的 1.85 chunk/s 持平（注意 64 核是整台 trn2，4×H200 是半台 p5en），画面与 32 核平均 PSNR 90 dB。
 
 实时 Avatar Pro（实验性）1064.0 ms（0.94 chunk/s，按语速送 867.2 ms，画面落后从 1.7 s 增长到 8.6 s），约为实时的一半（4×H200 为 1.85 chunk/s）。
 

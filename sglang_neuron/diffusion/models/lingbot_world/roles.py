@@ -109,10 +109,17 @@ class RoleGeometry:
 
 
 class LingBotEncodeRole:
-    """ENCODE: UMT5 and the streaming condition encoder (on ``vae``: the decoder's, if given)."""
+    """ENCODE: UMT5 and the streaming condition encoder (on ``vae`` and its shard context
+    ``ctx``: the decoder's, if given; without ``ctx`` the encoder builds its own)."""
 
     def __init__(
-        self, geometry: RoleGeometry, model_config: dict, *, compile_graphs: bool, vae=None
+        self,
+        geometry: RoleGeometry,
+        model_config: dict,
+        *,
+        compile_graphs: bool,
+        vae=None,
+        ctx=None,
     ) -> None:
         self.geometry = geometry
         self.device = geometry.device
@@ -122,7 +129,12 @@ class LingBotEncodeRole:
         self.sharded_encoder = None
         self._build_text_encoder(group, world, compile_graphs=compile_graphs)
         self._build_condition_encoder(
-            group, world, _grid(model_config, world), vae=vae, compile_graphs=compile_graphs
+            group,
+            world,
+            _grid(model_config, world),
+            vae=vae,
+            ctx=ctx,
+            compile_graphs=compile_graphs,
         )
         self._zeros: dict[tuple, Any] = {}
         if compile_graphs:
@@ -156,8 +168,9 @@ class LingBotEncodeRole:
             )
         self.text_encoder = encoder.to(self.device)
 
-    def _build_condition_encoder(self, group, world, grid, *, vae, compile_graphs) -> None:
-        # The decoder's VAE when given: only the encoder graphs are added.
+    def _build_condition_encoder(self, group, world, grid, *, vae, ctx, compile_graphs) -> None:
+        # The decoder's VAE when given: only the encoder graphs are added. The decoder's shard
+        # context when given: its row and column groups serve the encoder's exchanges too.
         self.condition_vae = vae if vae is not None else load_wan_vae(self._model_path, self.device)
         compile_kwargs = {
             "backend": _compile_backend() if compile_graphs else None,
@@ -169,7 +182,7 @@ class LingBotEncodeRole:
             SpatialShardedWanEncoder,
         )
 
-        self.sharded_encoder = SpatialShardedWanEncoder(self.condition_vae, group, *grid)
+        self.sharded_encoder = SpatialShardedWanEncoder(self.condition_vae, group, *grid, ctx=ctx)
         if compile_graphs:
             self.sharded_encoder.compile(**compile_kwargs)
 
@@ -223,35 +236,37 @@ class LingBotEncodeRole:
         than the session. ``stop()`` (rank 0's answer) ends it before the next chunk.
         """
         state = self.sharded_encoder.new_encode_state(request_id)
-        previous = previous_latent = None
-        for chunk in range(chunks) if chunks is not None else itertools.count():
-            if chunk > 0 and stop is not None and _agreed(stop(), rank0=True):
-                break
-            t0 = time.perf_counter()
-            moments = self._encode(chunk, image, state)
-            latent = moments.chunk(2, dim=1)[0].cpu().float()
-            seconds = time.perf_counter() - t0
-            # The fixed point is a returned history bit-identical to the one given. Copying the
-            # history to the host is costly, so it is only compared once two consecutive
-            # chunks' conditions agree (a necessary condition).
-            fixed = False
-            if previous_latent is not None and torch.equal(latent, previous_latent):
-                history = [f.cpu() for f in state.feat_map]
-                same = previous is not None and all(
-                    torch.equal(a, b) for a, b in zip(previous, history, strict=True)
-                )
-                fixed = _agreed(same, rank0=False)
-                previous = history
-            else:
-                previous = None
-            if lingbot_dist.is_output_rank():
-                meta = P.chunk_metadata(request_id, chunk, last=fixed, fixed=fixed, seconds=seconds)
-                emit({P.IMAGE_CONDITION: latent, P.CONDITIONING_METADATA: meta})
-            if fixed:
-                break
-            previous_latent = latent
-            yield chunk
-        state.release()
+        try:
+            previous = previous_latent = None
+            for chunk in range(chunks) if chunks is not None else itertools.count():
+                if chunk > 0 and stop is not None and _agreed(stop(), rank0=True):
+                    break
+                t0 = time.perf_counter()
+                moments = self._encode(chunk, image, state)
+                latent = moments.chunk(2, dim=1)[0].cpu().float()
+                seconds = time.perf_counter() - t0
+                # The fixed point is a returned history bit-identical to the one given. Copying the
+                # history to the host is costly, so it is only compared once two consecutive
+                # chunks' conditions agree (a necessary condition).
+                fixed = False
+                if previous_latent is not None and torch.equal(latent, previous_latent):
+                    history = [f.cpu() for f in state.feat_map]
+                    same = previous is not None and all(
+                        torch.equal(a, b) for a, b in zip(previous, history, strict=True)
+                    )
+                    fixed = _agreed(same, rank0=False)
+                    previous = history
+                else:
+                    previous = None
+                if lingbot_dist.is_output_rank():
+                    meta = P.chunk_metadata(request_id, chunk, last=fixed, fixed=fixed, seconds=seconds)
+                    emit({P.IMAGE_CONDITION: latent, P.CONDITIONING_METADATA: meta})
+                if fixed:
+                    break
+                previous_latent = latent
+                yield chunk
+        finally:
+            state.release()  # also when the generator is closed early
 
 
 class LingBotDecodeRole:

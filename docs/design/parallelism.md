@@ -35,7 +35,7 @@ the launch starts, naming the flag (`refuse_unserved` in `sglang_neuron/platform
   PD decode of a model that declares it or the PD prefill of a model that declares prefill DCP (Kimi-K3)
   ([Decode context parallelism](decode-context-parallelism.md));
 - a server over several nodes (`--nnodes`; an xPyD deployment runs several single-node servers), except a decode in a
-  multi-node layout that its model declares (`ModelSpec.decode_layouts`: Kimi-K3's two-node decode);
+  multi-node layout that its model declares (`ModelSpec.decode_layouts`: the two-node decodes of Kimi-K3 and GPT-OSS);
 - elastic EP (`--elastic-ep-backend`, `--elastic-ep-join-mode`), since torch-neuronx fixes the world when its runtime
   starts;
 - SGLang's GPU-id placement (`--base-gpu-id`, `--gpu-id-step`), since `NEURON_RT_VISIBLE_CORES` places the ranks.
@@ -773,7 +773,7 @@ own rows, and the ranks share no row lengths, so they could not agree on one pro
 
 | Layout | Status |
 | --- | --- |
-| GPT-OSS decode with EP | tested on hardware: eight DP groups of attention TP 8, EP64 |
+| GPT-OSS decode with EP | tested on hardware: eight DP groups of attention TP 8, EP64; on Trn3 Gen2, two (TP16 EP16), and four over two nodes (TP32 EP32) |
 | GPT-OSS prefill with EP | served; not run on hardware |
 | Qwen3 and GLM-4, decode and prefill | served; not run on hardware, and nothing in their graphs crosses the groups |
 | Qwen3-MoE, decode and prefill | refused when the model is built ("Qwen3-MoE's experts are served on attention TP without DP attention ..."); an aggregated server is refused at launch (below) |
@@ -1031,7 +1031,7 @@ The rest of a DP-attention decode's host path:
 
 | Model | Tested on hardware | Served by the code, not run on hardware | Refused |
 | --- | --- | --- | --- |
-| GPT-OSS-120B (64 query heads, 8 KV heads, 128 experts, top-4) | aggregated TP8 EP8: 8 query heads and 1 KV head a rank, 16 whole experts a rank. Prefill of five TP4 EP2 replicas: 16 query and 2 KV heads a rank (the fused sliding-window kernel), EP rows `[0, 1]` and `[2, 3]` of 64 experts each, 1536 of each expert's intermediate a rank. Decode TP64 with eight DP groups and EP64: attention TP 8, two whole experts a rank, B = 16, the RS+AG path. The giga-kernel decode: TP128 with sixteen DP groups and EP128 at one logical core per physical core, attention TP 8, one whole expert a rank, B = 8. A PD prefill and a PD decode of two pipeline stages of 18 layers, each TP8 EP8 | other attention TPs that divide the heads, 4 and above on a prefill and 8 and above on a decode; experts split over attention TP without EP and without DP attention; a DP-attention prefill with EP; an aggregated server of two pipeline stages of 19 and 17 layers, each TP8 EP8 | prefill attention TP 1 or 2; decode attention TP below 8; DP attention without EP; DP attention on an aggregated server; 128 ranks in any layout other than the giga-kernel decode's; a target other than trn3; `--pp-size` above 1 with `--dp-size` replicas or DP attention, or on the giga-kernel decode |
+| GPT-OSS-120B (64 query heads, 8 KV heads, 128 experts, top-4) | aggregated TP8 EP8: 8 query heads and 1 KV head a rank, 16 whole experts a rank. Prefill of five TP4 EP2 replicas: 16 query and 2 KV heads a rank (the fused sliding-window kernel), EP rows `[0, 1]` and `[2, 3]` of 64 experts each, 1536 of each expert's intermediate a rank. Decode TP64 with eight DP groups and EP64: attention TP 8, two whole experts a rank, B = 16, the RS+AG path. The giga-kernel decode: TP128 with sixteen DP groups and EP128 at one logical core per physical core, attention TP 8, one whole expert a rank, B = 8. A PD prefill and a PD decode of two pipeline stages of 18 layers, each TP8 EP8. On Trn3 Gen2: aggregated TP16 EP16, and decodes of TP16 EP16 with two DP groups or none, and of TP32 EP32 with four DP groups over two nodes | other attention TPs that divide the heads, 4 and above on a prefill and 8 and above on a decode; experts split over attention TP without EP and without DP attention; a DP-attention prefill with EP; an aggregated server of two pipeline stages of 19 and 17 layers, each TP8 EP8 | prefill attention TP 1 or 2; decode attention TP below 8; DP attention without EP; DP attention on an aggregated server; 128 ranks in any layout other than the giga-kernel decode's; a target other than trn3; `--pp-size` above 1 with `--dp-size` replicas or DP attention, or on the giga-kernel decode |
 | Qwen3-0.6B | aggregated TP4; one TP4 prefill and five TP4 decode servers side by side | DP attention on a decode or a prefill; `--dp-size` replicas | |
 | Qwen3-8B | aggregated TP4 and TP8 (one of its eight KV heads a rank); one TP4 prefill and two TP4 decode servers | DP attention on a decode or a prefill; `--dp-size` replicas | |
 | Qwen3-30B-A3B | aggregated TP4 EP4 (a quarter of the experts a rank, each whole); one TP4 EP4 prefill and one TP4 EP4 decode server | EP 1 and 2 at TP4; `--dp-size` replicas | DP attention on any role |
@@ -1095,7 +1095,7 @@ pick their groups and refuse what their kernels cannot serve; it adds no shared 
 | `--cuda-graph-bs-decode`, the decode `bs` of `--cuda-graph-config` | the platform's | no size below the per-rank batch under the DP identity |
 | `--sleep-on-idle`, `--enable-two-batch-overlap`, `--disable-overlap-schedule` | off | refused under the DP identity |
 | `--pp-size` | 1 | above 1 on a GPT-OSS PD prefill or decode, or on an aggregated GPT-OSS server, served slower, and on the PD prefills of GLM-5.2 and Kimi-K3 ([Pipeline parallelism](pipeline-parallelism.md#configuration)) |
-| `--attn-cp-size`, `--nnodes`, elastic EP, `--base-gpu-id`, `--gpu-id-step` | SGLang's single-node defaults | any other value refused, except `--nnodes 2` on Kimi-K3's declared two-node decode |
+| `--attn-cp-size`, `--nnodes`, elastic EP, `--base-gpu-id`, `--gpu-id-step` | SGLang's single-node defaults | any other value refused, except `--nnodes 2` on a declared two-node decode (Kimi-K3's, GPT-OSS's) |
 | `--dcp-size` | 1 | above 1 on a PD decode of one TP group (no DP) of a model that declares it ([Decode context parallelism](decode-context-parallelism.md)), on Kimi-K3's PD prefill (equal to the stage's TP size), and in each DP-attention group of Kimi-K3's declared decode layout (32); refused elsewhere |
 | `--moe-a2a-backend` | `none` | a backend that spans the TP group sets `--ep-size` to `--tp-size` |
 | `--dwdp-size` | 1 | above 1 refused: SGLang resolves it, before the platform's hook, into `--tp-size` DP groups of one rank each with `--ep-size` equal to `--tp-size`, and also turns `--disable-cuda-graph` on, which the platform refuses by that name |

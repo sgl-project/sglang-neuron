@@ -4,7 +4,8 @@
 The DiT calls only this protocol, on DiT rank 0; it broadcasts what the other DiT ranks need
 itself. Where the roles run is the backend's business: :class:`.role_workers.LingBotRoleWorkers`
 hosts them in a Neuron world beside the DiT (started by DiT rank 0); the device smoke test
-substitutes a stand-in.
+substitutes a stand-in. Monolithic serving (``--lingbot-serving monolithic``, the DiT's own
+cores) does not use this protocol: UMT5 and the VAE run on the DiT's ranks (``device_roles.py``).
 
 Standard library only.
 """

@@ -2,14 +2,13 @@
 """Write the image's dependency locks, exact and hashed, so a build installs the same files every time and pip
 resolves nothing. Run by docker/lock_requirements.sh inside the Dockerfile's base image, with network access.
 
-- requirements-lock.txt: what SGLang's runtime set (tools/sglang_runtime_requirements.py) and SGLang Diffusion's
-  packages (docker/diffusion-requirements.txt) add to the base;
+- requirements-lock.txt: what SGLang's runtime set (tools/sglang_runtime_requirements.py), SGLang Diffusion's
+  packages (docker/diffusion-requirements.txt) and the packages SGLang imports without naming
+  (docker/import-requirements.txt) add to the base;
 - qa-requirements-lock.txt: what docker/qa-requirements.txt (the QA image's own requirements) adds on top of those;
 - torchvision-lock.txt: torchvision's CPU build;
 - wheel-build-lock.txt: the tools the two wheels are built with (docker/wheel-build-requirements.txt), resolved in an
   empty venv, as the Dockerfile's sglang-wheel stage installs them.
-
-requirements-lock.txt also takes the image's own packages (docker/extra-requirements.txt: triton, Mooncake).
 
 A lock is regenerated, not edited: every package keeps the version its current lock names, so a rerun resolves only
 what changed (a requirement added, or SGLang's own exact pin moved with its commit). --upgrade-package <name> lets that
@@ -39,8 +38,6 @@ PIP = [sys.executable, "-m", "pip"]
 BASE_CHANGES = {
     "tokenizers": "SGLang pins its own tokenizers",
     "huggingface-hub": "the tokenizers SGLang pins needs a newer huggingface-hub than the container's",
-    "python-dateutil": "botocore (SGLang's boto3) requires python-dateutil<3; the Neuron SDK 2.34.0 container ships 4.0.0, "
-                       "which only its pandas uses (pandas takes >=2.8.2)",
 }
 
 
@@ -161,12 +158,32 @@ def resolve(requirement_lines: list, lock: Path, upgrade: bool, upgrade_packages
         return adds(*args)
 
 
+def drop_later_tags(repo: Path) -> list:
+    """Delete the tags of ``repo`` made after its checked-out commit, and return their names.
+
+    SGLang's git_describe_command (scripts/release/get_version_tag.py) describes a commit against the highest version
+    tag on any branch, so a release tagged after the commit (v1.0.0 was, for 43881a71) would change the version
+    computed for it. Without those tags the computation gives what SGLang's versioning gave the commit when it was
+    made, every time."""
+    made = int(subprocess.run(["git", "-C", str(repo), "log", "-1", "--format=%ct", "HEAD"], check=True,
+                              capture_output=True, text=True).stdout)
+    refs = subprocess.run(["git", "-C", str(repo), "for-each-ref", "refs/tags",
+                           "--format=%(refname:short) %(creatordate:unix)"],
+                          check=True, capture_output=True, text=True).stdout.split("\n")
+    later = [name for name, _, when in (ref.partition(" ") for ref in refs if ref) if int(when) > made]
+    if later:
+        run("git", "-C", str(repo), "tag", "--delete", *later)
+    return later
+
+
 def sglang_version(sglang: Path, scratch: Path) -> str:
-    """The version SGLang's own build gives the checked-out commit: setuptools-scm (the Dockerfile's sglang-wheel
-    version) with SGLang's git_describe_command, over the commit's whole history and every tag (fetched without file
-    contents). The image's wheel is built from a depth-1 fetch, which cannot compute it, so the Dockerfile states it."""
+    """The version SGLang's own build gave the checked-out commit: setuptools-scm (the Dockerfile's sglang-wheel
+    version) with SGLang's git_describe_command, over the commit's whole history and the tags made up to it (fetched
+    without file contents; drop_later_tags says why later tags are left out). The image's wheel is built from a depth-1
+    fetch, which cannot compute it, so the Dockerfile states it."""
     run("git", "-C", str(sglang), "fetch", "--quiet", "--filter=blob:none", "--unshallow", "--tags",
         "https://github.com/sgl-project/sglang")
+    drop_later_tags(sglang)
     venv = scratch / "scm"
     run(sys.executable, "-m", "venv", str(venv))
     run(str(venv / "bin" / "pip"), "install", "--quiet", "setuptools-scm==10.3.4")
@@ -215,8 +232,8 @@ def main() -> None:
         runtime = subprocess.run(
             [sys.executable, str(args.repo / "tools/sglang_runtime_requirements.py"), str(sglang / "python")],
             check=True, capture_output=True, text=True).stdout.splitlines()
-        runtime += requirement_lines(docker / "extra-requirements.txt")
         runtime += requirement_lines(docker / "diffusion-requirements.txt")
+        runtime += requirement_lines(docker / "import-requirements.txt")
         added = resolve(runtime, docker / "requirements-lock.txt", args.upgrade, upgrade_packages)
         problems = base_changes(added, base)
         if problems:

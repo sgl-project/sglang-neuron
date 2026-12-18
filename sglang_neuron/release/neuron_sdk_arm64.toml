@@ -1,0 +1,106 @@
+# The Neuron SDK release this plugin is validated on: each part of it, where it is published, and the hashes that
+# identify it. A launch of a model with its own launch rules refuses a compiler, nki or Neuron runtime other than the
+# ones named here (sglang_neuron/release/neuron_sdk.py), and `tools/neuron_release.py check` compares an environment's
+# installed files with the hashes. A value the release has not published yet is the empty string. Moving to another
+# release means changing this file, then rerunning the hardware gates on the new release.
+
+# The architecture the files below are for (wheel and package URLs, file hashes, the builds the release makes per
+# architecture). The package ships one such file an architecture, neuron_sdk.toml for amd64 and neuron_sdk_arm64.toml
+# for arm64, and a launch and the check read this machine's (neuron_sdk.pin_file); docker/build.sh builds on amd64's.
+# The two name the same release and differ only where it builds per architecture.
+arch = "arm64"
+
+[release]
+name = "Neuron SDK 2.34.1"
+date = 2026-12-17
+notes = "https://awsdocs-neuron.readthedocs-hosted.com/en/latest/release-notes/2.34.1.html"
+
+# The release's own torch-neuronx container (aws-neuron/deep-learning-containers, its 2.14.3.1 Dockerfile at the commit
+# below). Its layers carry the same neuronx-cc, nki, runtime, collectives and tools as below; pull it by digest, as a tag
+# can be moved.
+[image]
+reference = "public.ecr.aws/neuron/torch-neuronx:2.14.3.1-neuronx-py314-sdk2.34.1-ubuntu26.04"
+digest = ""
+dockerfile = ""
+
+# The Python packages, from https://pip.repos.neuron.amazonaws.com. sha256 is the wheel file's. content is the sha256
+# of the wheel's RECORD entries that install into site-packages, one "path,hash" line each in sorted order
+# (neuron_sdk.content_digest). pip copies those files unchanged, so an installed package has the same content digest
+# as its wheel, and tools/neuron_release.py check can identify an install without the wheel.
+[wheels.neuronx-cc]
+module = "neuronxcc"
+version = "2.29.40821.0+49bd17bc"
+url = "https://pip.repos.neuron.amazonaws.com/neuronx-cc/neuronx_cc-2.29.40821.0%2B49bd17bc-cp314-cp314-linux_aarch64.whl"
+sha256 = ""
+content = "a1ff24a1bbe32f337cbf263de03814e4ef3b073ca97375181c5bcf2bb53ebfbd"
+
+[wheels.nki]
+module = "nki"
+version = "0.8.1+48175565016.gc1567cff"
+url = "https://pip.repos.neuron.amazonaws.com/nki/nki-0.8.1%2B48175565016.gc1567cff-cp314-cp314-linux_aarch64.whl"
+sha256 = ""
+content = "71b75c792b5dd9127daf1718651ef3b50ee5b4362b36fc89c46e3e5cbbf1619c"
+
+# The system packages, from https://apt.repos.neuron.amazonaws.com (the same files in its jammy and noble indexes).
+# sha256 is the .deb's, as the index's Packages file lists it. library is the soname a process loads the package's
+# runtime by, program the command a launch runs from it; files are the package's libraries and programs, by their path
+# in the package, with their sha256.
+[debs.aws-neuronx-runtime-lib]
+version = "2.36.47.0-16ab5d80c"
+url = "https://apt.repos.neuron.amazonaws.com/pool/main/a/aws-neuronx-runtime-lib/aws-neuronx-runtime-lib_2.36.47.0-16ab5d80c_arm64.deb"
+sha256 = ""
+library = "libnrt.so.1"
+
+[debs.aws-neuronx-runtime-lib.files]
+"opt/aws/neuron/lib/libnrt.so.2.36.47.0" = "a3e110ffa44868b35daeece5f60e56d40d0787292d40beb1e1a31a4a878623ca"
+"opt/aws/neuron/lib/libnrtucode_extisa.so" = "ec685e1e5d2eba0aea301408d2f7aba03ffdf1ed6d3be52dc4b6cf0c75121411"
+"opt/aws/neuron/lib/libncfw.so" = "068098e2e7c9a2654b3c16f3c305c57def5ff1c569a2cac81e583d653801e84b"
+
+[debs.aws-neuronx-collectives]
+version = "2.36.15.0-8875d385c"
+url = "https://apt.repos.neuron.amazonaws.com/pool/main/a/aws-neuronx-collectives/aws-neuronx-collectives_2.36.15.0-8875d385c_arm64.deb"
+sha256 = ""
+library = "libnccom.so.2"
+
+[debs.aws-neuronx-collectives.files]
+"opt/aws/neuron/lib/libnccom.so.2.36.15.0" = "d15847024c86fe45bbf24b062d4c53101caa3dd77eca90a0a8a33454ce2e049d"
+"opt/aws/neuron/lib/libnccom-net.so" = "e733c5ce430dc4388ade3550d6d34e969bb72f31909119ee09f14723eacca4bf"
+
+# neuron-ls, which a launch runs to read the node's devices.
+[debs.aws-neuronx-tools]
+version = "2.34.58.0-e55ceef94"
+url = "https://apt.repos.neuron.amazonaws.com/pool/main/a/aws-neuronx-tools/aws-neuronx-tools_2.34.58.0-e55ceef94_arm64.deb"
+sha256 = ""
+program = "neuron-ls"
+
+[debs.aws-neuronx-tools.files]
+"opt/aws/neuron/bin/neuron-ls" = "eed00a8c6403f561aa7afa38b690ee1e1daae0e06df7c24d0deffe83b96e4cee"
+
+# The Neuron driver, a kernel module of the host rather than a part of any container.
+[driver]
+package = "aws-neuronx-dkms"
+version = "2.32.6.0"
+url = "https://apt.repos.neuron.amazonaws.com/pool/main/a/aws-neuronx-dkms/aws-neuronx-dkms_2.32.6.0_all.deb"
+sha256 = "ca73590a25641ce70cca1afe1efd1ee76477492627d7e5632f14f1684b53e0b5"
+
+# torch, the release container's build: the plugin's in-process wraps (backend/torch_pins.py) and the direct submit's
+# skip of dynamo's frame (backend/direct_submit.py) are written against it, by its git revision.
+[torch]
+version = "2.14.0+cpu"
+git_version = "08187d9e0fba026dc8217405802ab5381dc88d90"
+
+# torch-neuronx, the PyTorch device plugin the graphs compile and run through. The release publishes one build an
+# architecture from one source (0992ca3): 2.14.3.1.63833 for amd64, 2.14.3.1.16495 for arm64. A launch takes any build
+# of the release's line. build is the one the plugin's torch-neuronx source pins are read from
+# (backend/executor_cache.py, backend/direct_submit.py): this architecture's, which the gates ran.
+[torch-neuronx]
+line = "2.14.3.1"
+build = "2.14.3.1.16495+0992ca3"
+
+# What the hardware gates ran beside the release, each with the reason the release's own build is not used. These are
+# reported, not enforced: the release's own builds are what a user installs.
+
+[deviations.nixl]
+version = "1.5.0"
+reason = """The release ships no NIXL. The PD transfer runs NIXL 1.5.0 (nixl-cu13) as tools/build_nixl.sh builds it: \
+upstream release/1.5.0 at the commit the PyPI 1.5.0 wheels were built at, with patches/nixl applied."""

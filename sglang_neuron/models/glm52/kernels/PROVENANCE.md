@@ -17,13 +17,13 @@ Both were forked on 2026-11-07 from GLM-5.2 kernels written in the Neuron kernel
 folder names and model-family names dropped. The edits below name each file by its path in the fork, as it was when the
 edit was made; one commit moved the files to these paths (`git log --follow` gives a file's history across it). They are
 maintained here, not refreshed from elsewhere: each kernel's `MANIFEST.json` records every file's sha256,
-`tests/unit/test_kernel_manifests.py` holds the kernel to it, and every change since the fork is listed below. After an
+`python tools/glm52/kernel_manifests.py --check` holds the kernel to it, and every change since the fork is listed below. After an
 edit, list it here and rewrite the manifest (`python tools/glm52/kernel_manifests.py --write
 <decode|prefill>`).
 
-The kernels run on the pinned Neuron SDK 2.33.0 (`sglang_neuron/release/neuron_sdk.toml`, read by
-`models/glm52/toolchains.RELEASED_TOOLCHAINS`) with the stock compiler's own options. Neither kernel ships a prebuilt
-device library or depends on a private one: `tools/neuron_release.py guard` (run by `tests/unit/release/test_guard.py`)
+The kernels run on the pinned Neuron SDK release (the machine's pin, `sglang_neuron/release/neuron_sdk.toml` or
+`neuron_sdk_arm64.toml`, read by `models/glm52/toolchains.RELEASED_TOOLCHAINS`) with the stock compiler's own options. Neither kernel ships a prebuilt
+device library or depends on a private one: `tools/neuron_release.py guard`
 checks the package and the served NEFFs.
 
 ## Edits to the decode kernel (fork paths)
@@ -178,8 +178,8 @@ The per-token KV row (one dequantization factor per token, `set_kv_row(0)`) is g
 factor step of the attention: nothing selected it, so every served program writes and reads the decode kernel's static
 row. Two buffers that only it read stay allocated, so the served programs keep their SBUF layout. The input checks and
 the comments no longer describe it.
-The plugin's GLM-5.2 unit tests moved into folders that mirror the package: `prefill/attention/common.py` names the
-static KV scale's test at its new path, `tests/unit/models/glm52/layout/test_static_kv_scale.py`; no other line moved.
+A docstring of `prefill/attention/common.py` named the path of a check that holds its static KV scale equal to the
+plugin's; it no longer names a path. No other line moved.
 The comments and docstrings of both kernels (`decode/`, its `mtp/` copy, and `prefill/`) no longer state measured
 performance numbers (times, bandwidths, utilization, speedups and run results); each keeps its reason without the
 number.
@@ -189,3 +189,8 @@ history of experiments, fixes and design changes; they state the current behavio
 tense, name the current files, functions and knobs, or describe them in generic terms, and some typos are fixed.
 `prefill/utils/kernel_helpers.py` loses two commented-out functions. No code changed: only comment and docstring
 lines changed, and some of them moved.
+
+For the 0.2.0 public release, the comments and docstrings of `prefill/utils/kernel_helpers.py` and
+`prefill/norm/rmsnorm_mx.py` name only released targets, and those of `decode/lm_head_tail.py`,
+`decode/attention/indexer/indexer_constants.py` (and its `mtp/` copy) and `prefill/attention/common.py` name no test
+files. No code changed.

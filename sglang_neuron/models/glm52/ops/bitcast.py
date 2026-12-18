@@ -4,9 +4,9 @@
 The GLM-5.2 prefill stage writes the fp8 indexer keys and the MTP prompt rows in the decode node's byte formats, which
 takes reinterprets that change the element size (fp8 keys as uint8 bytes, the bytes as bf16 words of the key cache, a
 latent row's bf16 and fp8 halves as one bf16 row). The FX -> HLO lowering has no size-changing bitcast, so it runs as a
-one-DMA NKI kernel (_bitcast_nki, at grid [1]: the stage graph is an LNC1 program). It is the same device work the measured stage
-step pays per full layer and per MTP row store, so it stays as it is for a like-for-like stage step (a torch view
-lowering is not tried). On the host (the CPU tests and a CPU-mode process) it is Tensor.view.
+one-DMA NKI kernel (_bitcast_nki, at grid [1]: the stage graph is an LNC1 program). It is the same device work the
+measured stage step pays per full layer and per MTP row store, so it stays as it is for a like-for-like stage step (a
+torch view lowering is not tried). On the host (the CPU tests and a CPU-mode process) it is Tensor.view.
 """
 
 from __future__ import annotations

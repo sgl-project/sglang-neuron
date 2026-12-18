@@ -30,6 +30,7 @@ from ..projection_mx_constants import (
 )
 from ...utils.kernel_assert import kernel_assert
 from ...utils.kernel_helpers import div_ceil
+from ...utils.nki_compat import PARTITION_STEP_ACCESS, quadrant_pairs
 from ...utils.trace_hazards import REPEATED_TWO_BUFFER_EXPERT_CALLS, record_hazard
 
 _PMAX = 128
@@ -5144,11 +5145,31 @@ def _load_scale_rows_of(
 ):
     """Load the 16 MX scale rows of a projection of expert ``expert_id`` into partitions 32 q + 4 slot + r, r < 4.
 
-    The layout of ``_load_scale_rows``, one DMA for each r (four partitions, one in each quadrant).
+    The layout of ``_load_scale_rows``, one DMA for each r (four partitions, one in each quadrant); where nki takes no
+    partition step (``PARTITION_STEP_ACCESS``), one DMA for each pair of rows r, r + 1 (two neighboring partitions in
+    each quadrant, ``nki_compat.quadrant_pairs``).
     """
     row_size = dst.shape[1]
     n_quadrants = _PMAX // _SBUF_QUADRANT_PARTITIONS
     first_partition = _SCALE_ROWS_PER_QUADRANT * slot
+    if not PARTITION_STEP_ACCESS:
+        for pair_row in range(0, _SCALE_ROWS_PER_QUADRANT, 2):
+            nisa.dma_copy(
+                dst=quadrant_pairs(dst, first_partition + pair_row, n_quadrants),
+                src=src.ap(
+                    pattern=[
+                        [_SCALE_ROWS_PER_QUADRANT * projections_per_row * row_size, n_quadrants],
+                        [projections_per_row * row_size, 2],
+                        [1, row_size],
+                    ],
+                    offset=(projections_per_row * pair_row + slot) * row_size,
+                    scalar_offset=expert_id,
+                    indirect_dim=0,
+                ),
+                dge_mode=nisa.dge_mode.hwdge,
+                engine=nisa.engine.sync,
+            )
+        return
     for row_idx in range(_SCALE_ROWS_PER_QUADRANT):
         nisa.dma_copy(
             dst=dst[first_partition + row_idx : _PMAX : _SBUF_QUADRANT_PARTITIONS, :],
@@ -6052,7 +6073,7 @@ class _SlotExpertStream:
                 )
                 pattern = [[scale_stride, _SCALE_ROWS_PER_QUADRANT], [piece, n_pieces], [1, piece]]
                 offset = row_idx * _SCALE_ROWS_PER_QUADRANT * scale_stride + scale_offset
-            elif _SLOT_SCALE_FORM == "quad" or self.slot_ids_sb is None:
+            elif _SLOT_SCALE_FORM == "quad" or self.slot_ids_sb is None or not PARTITION_STEP_ACCESS:
                 # Quadrant row_idx: 4 contiguous partitions, rows 4 q .. 4 q + 3.
                 dst = self._scale_buffer(slot_idx)[
                     nl.ds(row_idx * _SBUF_QUADRANT_PARTITIONS + partition_offset, _SCALE_ROWS_PER_QUADRANT), :
@@ -6422,11 +6443,32 @@ class _ExpertPipeline:
         same group of 8 partitions share its bandwidth: one DMA per quadrant
         (4 neighboring partitions) ran slower per byte than the
         weight loads. ``dst_slot`` (None: ``slot``) puts the rows in another
-        slot of ``dst`` than the projection they come from.
+        slot of ``dst`` than the projection they come from. Where nki takes no
+        partition step (``PARTITION_STEP_ACCESS``), one DMA for each pair of
+        rows r, r + 1 (``nki_compat.quadrant_pairs``).
         """
         row_size = dst.shape[1]
         n_quadrants = _PMAX // _SBUF_QUADRANT_PARTITIONS
         first_partition = _SCALE_ROWS_PER_QUADRANT * (slot if dst_slot is None else dst_slot)
+        if not PARTITION_STEP_ACCESS:
+            for pair_row in range(0, _SCALE_ROWS_PER_QUADRANT, 2):
+                nisa.dma_copy(
+                    dst=quadrant_pairs(dst, first_partition + pair_row, n_quadrants),
+                    src=src.ap(
+                        pattern=[
+                            [_SCALE_ROWS_PER_QUADRANT * projections_per_row * row_size, n_quadrants],
+                            [projections_per_row * row_size, 2],
+                            [1, row_size],
+                        ],
+                        offset=(projections_per_row * pair_row + slot) * row_size,
+                        scalar_offset=self._load_id(id_slot),
+                        indirect_dim=0,
+                    ),
+                    oob_mode=nisa.oob_mode.skip,
+                    dge_mode=nisa.dge_mode.hwdge,
+                    engine=nisa.engine.sync,
+                )
+            return
         for row_idx in range(_SCALE_ROWS_PER_QUADRANT):
             nisa.dma_copy(
                 dst=dst[first_partition + row_idx : _PMAX : _SBUF_QUADRANT_PARTITIONS, :],
@@ -6918,7 +6960,9 @@ def scale_rows_across_quadrants(on: bool):
     False (the default form) issues one DMA for each quadrant, expert and projection (4 neighboring partitions, one DMA
     engine). True issues one DMA for each row r of a quadrant, expert and projection, over partition r of the 4
     quadrants (4 DMA engines), as ``_load_scale_rows_of`` does. The same bytes go to the same partitions, so the values
-    do not change.
+    do not change. Where nki takes no partition step (``nki_compat.PARTITION_STEP_ACCESS``), True issues one DMA for
+    each pair of rows r, r + 1 over the 4 quadrants on a hardware-DGE queue (``nki_compat.quadrant_pairs``), and the
+    static queue keeps the per-quadrant form.
     """
     global _SCALE_ROWS_ACROSS_QUADRANTS
     previous = _SCALE_ROWS_ACROSS_QUADRANTS
@@ -6965,14 +7009,34 @@ def _load_scale_rows(
     row_size = dst.shape[1]
     scale_rows = scale.shape[1]
     expert_stride = scale_rows * projections_per_expert * row_size
-    if _SCALE_ROWS_ACROSS_QUADRANTS:
+    options = _scale_rows_dma_options()
+    pairs = not PARTITION_STEP_ACCESS and options["dge_mode"] == nisa.dge_mode.hwdge
+    if _SCALE_ROWS_ACROSS_QUADRANTS and (PARTITION_STEP_ACCESS or pairs):
         # Row r of the 4 quadrants in one DMA: rows r, 4 + r, 8 + r, 12 + r of the projection go to partition
-        # 4 * slot + r of quadrants 0..3, the bytes and the partitions of the per-quadrant DMAs below.
+        # 4 * slot + r of quadrants 0..3, the bytes and the partitions of the per-quadrant DMAs below. Without a
+        # partition step, rows r and r + 1 of the 4 quadrants in one DMA (``nki_compat.quadrant_pairs``).
         n_quadrants = _PMAX // _SBUF_QUADRANT_PARTITIONS
         for group_expert in range(n_experts):
             for projection_idx in range(projections_per_expert) if projections is None else projections:
                 slot_idx = first_slot + group_expert * projections_per_expert + projection_idx
                 first_partition = slot_idx * _SCALE_ROWS_PER_QUADRANT
+                if pairs:
+                    for pair_row in range(0, _SCALE_ROWS_PER_QUADRANT, 2):
+                        nisa.dma_copy(
+                            dst=quadrant_pairs(dst, first_partition + pair_row, n_quadrants),
+                            src=scale.ap(
+                                pattern=[
+                                    [_SCALE_ROWS_PER_QUADRANT * projections_per_expert * row_size, n_quadrants],
+                                    [projections_per_expert * row_size, 2],
+                                    [1, row_size],
+                                ],
+                                offset=(first_expert + group_expert) * expert_stride
+                                + (projections_per_expert * pair_row + projection_idx) * row_size,
+                            ),
+                            **options,
+                            **({"priority": priority} if priority is not None else {}),
+                        )
+                    continue
                 for row_idx in range(_SCALE_ROWS_PER_QUADRANT):
                     nisa.dma_copy(
                         dst=dst[first_partition + row_idx : _PMAX : _SBUF_QUADRANT_PARTITIONS, :],

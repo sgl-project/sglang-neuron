@@ -53,7 +53,7 @@ _COLLECTIVE_HBM = nl.private_hbm
 # trn3 at LNC=1, one launch of a draft chain whose tail read 38,720-wide chunks (P = 4) made every later
 # program on the core return zero or NaN from its collectives; 9,680-wide chunks (P = 16) did not. A
 # lone select of that width, and the 40,960-wide one the 1M MTP merge runs, leave the collectives exact
-# on the released toolchain (``tests/e2e/kernels/test_wide_topk_collectives.py``), so the trigger was
+# on the released toolchain, so the trigger was
 # not the select's width alone; the cap keeps the tail's chunking as served.
 _TOPK_CHUNK_MAX_N = 16384
 

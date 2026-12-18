@@ -4,13 +4,15 @@
 These kernel gates return through :func:`record_kernel_choice`:
 
 - Shared DiT kernels: adaln, attention, o_proj, qkv.
-- Wan2.2 DiT: ring_attention (cp_attention), wan_bf16_qkv, wan_mlp (feed_forward).
+- Wan2.2 DiT: ring_attention (cp_attention), wan_bf16_qkv, wan_mlp (feed_forward); with FP8,
+  wan_row_mx_qkv, wan_row_mx_cross_attention and wan_row_mx_mlp (no torch path: they raise).
 - FLUX DiT: flux_gather_attention, flux_gather_kv_attention, flux_ring_attention.
 - LingBot-World DiT: lingbot_cache_attention and fa2_paged_cache_attention (paged_attention),
   lingbot_residual_norm.
 - MiniMax-H3 DiT: minimax_h3_ring_attention.
 - FLUX and Wan VAE: flux_group_norm (FLUX), vae_attention (Wan), vae_conv2d and vae_conv3d (Wan;
   static gates, checked when the filters are packed).
+- FLUX.3-Action VAE: flux3_vae_neighborhood_attention, flux3_vae_block_chain.
 
 Dynamo folds the call to a constant (``assume_constant_result``), so it runs at trace time, off
 the graph. This also works under ``fullgraph=True``, where a bare ``logger.info`` is a hard

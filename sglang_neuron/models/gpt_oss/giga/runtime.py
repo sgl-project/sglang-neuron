@@ -150,8 +150,11 @@ class GigaDecodeRuntime(NeuronModelRuntime):
         if n < bucket:
             positions[n:] = 0
             slots[n:] = 0
-            # padded rows: position 0 over SGLang's reserved page 0, so every row has exactly one valid key
-            table[n:, 0] = 0
+            # padded rows: position 0, so every row has exactly one valid key (its own token). A padded row writes
+            # slot 0 but names the first real row's first block, as the platform builder's do (build_model_inputs);
+            # the kernel gathers spread pool pages for the -1 columns and relies on every page staying finite
+            first = int(source[0, 0]) if n else -1
+            table[n:, 0] = first if first >= 0 and getattr(self, "dcp", None) is None else 0
             ctx[n:] = 0
         page = self.block_size
         for window in shape.windows:

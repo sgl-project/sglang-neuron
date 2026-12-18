@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The FLUX.3 video VAE encoder on Neuron: SGLang's module, its neighborhood attention as tiled dense blocks, compiled
-as one graph."""
+"""The FLUX.3 video VAE encoder on Neuron: SGLang's module, compiled as one graph, with its neighborhood attention in an
+NKI kernel (``kernels/flux3_action``) where the kernel takes the grid, else as tiled dense blocks."""
 
 from __future__ import annotations
 
@@ -10,12 +10,19 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang_neuron.diffusion.kernels.flux3_action import na_tiling
+from sglang_neuron.diffusion.kernels.kernel_choice import record_kernel_choice
+
 KERNEL = 5
 TILES = {(136, 184): (2, 46), (68, 92): (4, 23), (34, 46): (2, 46), (17, 23): (17, 23), (88, 184): (2, 46),
          (44, 92): (4, 23)}
 PATCH = 4
 SPLIT_STAGES = 2  # VAE stages whose canvas rows split over the two chips of a CP pair
 DROID_CAMERA_HW = (360, 640)
+KERNEL_TILE = (4, 23)  # query rows and columns of one tile of the neighborhood-attention kernel
+CHAIN_MIN_DIM = 512  # narrowest Swin block that runs as the kernel chain
+NA_GATE = "flux3_vae_neighborhood_attention"
+CHAIN_GATE = "flux3_vae_block_chain"
 COMPILER_ARGS = (
     "--model-type=unet-inference",
     "--auto-cast=none",
@@ -26,6 +33,7 @@ COMPILER_ARGS = (
 )
 
 _BIAS: dict[tuple[int, int, int], torch.Tensor] = {}
+_NA_MASKS: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, tuple]] = {}
 
 
 def _block_starts(n: int, tile: int, kernel: int) -> tuple[list[int], int]:
@@ -50,10 +58,19 @@ def neighborhood_bias(height: int, width: int, tile: tuple[int, int], kernel: in
     return torch.zeros(allowed.shape, dtype=torch.float32).masked_fill(~allowed, torch.finfo(torch.float32).min)
 
 
-def prepare(device: torch.device, kernel: int = KERNEL) -> None:
-    """Put the masks of the DROID canvas grids on ``device``, so a compiled graph reads them as constants."""
+def prepare(device: torch.device, kernel: int = KERNEL, *, vae: nn.Module | None = None,
+            canvas_hw: tuple[int, int] | None = None) -> None:
+    """Put the masks of the DROID canvas grids on ``device``, so a compiled graph reads them as constants: the tiled
+    attention's additive masks, and the NKI kernel's bf16 window masks of each grid that the kernel tiles. Given the
+    loaded ``vae`` (after ``tensor_parallel``, ``row_split`` and its move to ``device``) and its ``canvas_hw``, also put
+    every attention's RoPE tables of its grids on ``device`` (:func:`_prepare_rope`)."""
     for (height, width), tile in TILES.items():
         _BIAS[(height, width, kernel)] = neighborhood_bias(height, width, tile, kernel).to(device)
+        if kernel == na_tiling.KERNEL and na_tiling.na_supported(height, width, KERNEL_TILE[1]):
+            mask_a, mask_b, tile_class = na_tiling.na_masks(height, width, *KERNEL_TILE)
+            _NA_MASKS[(height, width)] = (mask_a.to(device), mask_b.to(device), tile_class)
+    if vae is not None and canvas_hw is not None:
+        _prepare_rope(vae, canvas_hw, device)
 
 
 def _key_blocks(x: torch.Tensor, tile: tuple[int, int], kernel: int) -> torch.Tensor:
@@ -96,6 +113,40 @@ def neighborhood_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *,
     return out.permute(0, 1, 4, 2, 5, 3, 6).reshape(b, h, w, n, d)
 
 
+def _na_fallback(x: torch.Tensor, window: list[int]) -> tuple[str, bool] | None:
+    """``(reason, by_design)`` when the NKI kernel cannot run the neighborhood attention of ``x`` ``[B, 1, H, W, C]``
+    with a ``window``, else None. The kernel takes one bf16 image on a grid that :func:`prepare` gave kernel masks, with
+    a ``na_tiling.KERNEL``-square window; the other cases are shape limits of the kernel, so they are by design."""
+    from sglang_neuron.diffusion.kernels.kernel_choice import device_reason
+    from sglang_neuron.diffusion.vn.utils import neuron_utils
+
+    if not neuron_utils.can_run_kernel(x):
+        return device_reason(x), False
+    b, _, h, w, _ = x.shape
+    if b != 1:
+        return "batch > 1", True
+    if x.dtype != torch.bfloat16:
+        return f"{x.dtype} activations; the kernel takes bf16", True
+    if list(window) != [na_tiling.KERNEL] * 2:
+        return f"window {list(window)}; the kernel takes {na_tiling.KERNEL}x{na_tiling.KERNEL}", True
+    if (h, w) not in _NA_MASKS:
+        return f"no kernel masks for the {h}x{w} grid (not tiled by {KERNEL_TILE[1]} columns)", True
+    return None
+
+
+def _na_kernel(qkv: torch.Tensor, height: int, width: int, heads: int) -> torch.Tensor:
+    """:func:`neighborhood_attention` of ``[H*W, 3*heads*64]`` q | k | v rows (q and k RMS-normalized and rotated) ->
+    ``[H*W, heads*64]``, in the NKI kernel with fp32 scores, exp, PV and sums."""
+    from sglang_neuron.backend.stack import wrap_nki
+    from sglang_neuron.diffusion.kernels.flux3_action.neighborhood_attention import na2d_kernel
+    from sglang_neuron.nki import logical_cores
+
+    mask_a, mask_b, tile_class = _NA_MASKS[(height, width)]
+    return wrap_nki(na2d_kernel)[logical_cores()](qkv.contiguous(), mask_a, mask_b, height=height, width=width,
+                                                  heads=heads, tile_rows=KERNEL_TILE[0], tile_cols=KERNEL_TILE[1],
+                                                  tile_class=tile_class)
+
+
 class RowParallelLinear(nn.Module):
     """``linear`` over this rank's input ``columns``, summed over the TP group (one all-reduce), then its bias."""
 
@@ -113,31 +164,153 @@ class RowParallelLinear(nn.Module):
         return out if self.bias is None else out + self.bias
 
 
-def _rope_tables(rope, t: int, h: int, w: int, row_offset: int, dtype: torch.dtype, device: torch.device):
-    """``RotaryPositionEmbedding3D.cos_sin`` of a grid whose rows start at ``row_offset``, without its memo (in a
-    compiled graph the tables fold to constants)."""
+def _rope_compute(inv_freq: torch.Tensor, t: int, h: int, w: int, row_offset: int, dtype: torch.dtype,
+                  device: torch.device):
+    """``RotaryPositionEmbedding3D.cos_sin`` of ``inv_freq`` on a grid whose rows start at ``row_offset``, without its
+    memo."""
     grids = torch.meshgrid(torch.arange(t, device=device, dtype=torch.float32),
                            torch.arange(h, device=device, dtype=torch.float32) + row_offset,
                            torch.arange(w, device=device, dtype=torch.float32), indexing="ij")
     pos = torch.stack(grids + (torch.zeros_like(grids[0]),), dim=-1)
-    freqs = torch.einsum("...a,af->...af", pos, rope.inv_freq.float()).reshape(1, t, h, w, 1, -1)
+    freqs = torch.einsum("...a,af->...af", pos, inv_freq.float()).reshape(1, t, h, w, 1, -1)
     freqs = torch.cat([freqs, freqs], dim=-1)
     return freqs.cos().to(dtype), freqs.sin().to(dtype)
 
 
+def _rope_tables(rope, t: int, h: int, w: int, row_offset: int, dtype: torch.dtype, device: torch.device):
+    """The ``(cos, sin)`` tables of ``rope`` on the grid: the ones :func:`_prepare_rope` put on the device, else
+    :func:`_rope_compute` in the graph, which computes the cos and sin on every call (``inv_freq`` is a graph
+    input)."""
+    tables = getattr(rope, "neuron_tables", {}).get((t, h, w, row_offset, dtype))
+    if tables is not None:
+        return tables
+    return _rope_compute(rope.inv_freq, t, h, w, row_offset, dtype, device)
+
+
 def _local_attention_forward(self, x: torch.Tensor) -> torch.Tensor:
     """``Natten3D.forward`` of one frame on this rank's heads and on rows starting at the module's ``row_offset``:
-    SGLang's QK norm and RoPE, then ``neighborhood_attention``; the output keeps the local channel count."""
+    SGLang's qkv, QK norm and RoPE, then the NKI kernel where :func:`_na_fallback` passes, else
+    ``neighborhood_attention``; the output keeps the local channel count."""
     b, t, h, w, _ = x.shape
     if t != 1:
         raise NotImplementedError(f"the Neuron VAE encodes one frame at a time, got {t}")
     q, k, v = self.qkv(x).reshape(b, t, h, w, 3, self.num_heads, self.head_dim).unbind(4)
-    if self.qk_norm:
-        q, k = self.q_norm(q), self.k_norm(k)
+    q, k = self.q_norm(q), self.k_norm(k)
     cos, sin = _rope_tables(self.rope, t, h, w, getattr(self, "row_offset", 0), q.dtype, q.device)
     q, k = (z * cos + self.rope._rotate_half(z) * sin for z in (q, k))
-    out = neighborhood_attention(q[:, 0], k[:, 0], v[:, 0], kernel_size=self.window_size[1:])
+    fallback = _na_fallback(x, self.window_size[1:])
+    if fallback is None:
+        record_kernel_choice(NA_GATE, True, "eligible")
+        out = _na_kernel(torch.stack([q, k, v], dim=4).reshape(h * w, -1), h, w, self.num_heads)
+    else:
+        record_kernel_choice(NA_GATE, False, fallback[0], by_design=fallback[1])
+        out = neighborhood_attention(q[:, 0], k[:, 0], v[:, 0], kernel_size=self.window_size[1:])
     return self.proj(out.reshape(b, t, h, w, -1))
+
+
+def _pad_rows(rows: torch.Tensor) -> torch.Tensor:
+    """``rows`` ``[T, C]`` zero-padded to a multiple of the LNC cores, over which the fused MLP kernel shards them."""
+    from sglang_neuron.nki import logical_cores
+
+    pad = -rows.shape[0] % logical_cores()
+    return F.pad(rows, (0, 0, 0, pad)) if pad else rows
+
+
+def _chain_refusal(block, x: torch.Tensor) -> tuple[str, bool] | None:
+    """``(reason, by_design)`` when the Swin ``block`` on ``x`` ``[B, 1, H, W, C]`` cannot run as the kernel chain, else
+    None. The chain needs the attention kernel (:func:`_na_fallback`), at least ``CHAIN_MIN_DIM`` channels, and shapes
+    that nkilib's ``qkv_proj``, ``o_proj`` and fused MLP take; each other case is a shape limit, so it is by design."""
+    fallback = _na_fallback(x, block.attn.window_size[1:])
+    if fallback is not None:
+        return fallback
+    c = x.shape[-1]
+    if c < CHAIN_MIN_DIM:
+        return f"{c} channels, below the chain's {CHAIN_MIN_DIM}", True
+    from nkilib.core.utils.common_types import NormType, QKVOutputLayout
+
+    from sglang_neuron.diffusion.vn.functional import mlp as vn_mlp
+    from sglang_neuron.diffusion.vn.functional.attention import o_proj, qkv
+
+    attn = block.attn
+    refusal = qkv._qkv_kernel_refusal(hidden=x.reshape(1, -1, c), qkv_weights=attn.qkv_t, mlp_prev=None,
+                                      attn_prev=None, d_head=attn.head_dim, output_layout=QKVOutputLayout.BSD,
+                                      norm_type=NormType.LAYER_NORM, norm_b=block.norm1.bias, fused_rope=True)
+    if refusal is not None:
+        return f"qkv_proj: {refusal}", True
+    if attn.num_heads > o_proj.MAX_VALIDATED_N_SIZE:
+        return f"o_proj: {attn.num_heads} heads per rank, above its {o_proj.MAX_VALIDATED_N_SIZE}", True
+    rows = _pad_rows(x.reshape(-1, c))
+    if not vn_mlp._can_use_kernel(rows, block.mlp.gate_t, fused=True):
+        return f"MLP: {rows.shape[0]} rows of a {block.mlp.gate_t.shape[1]}-wide GLU", True
+    return None
+
+
+def _chain(block, x: torch.Tensor) -> torch.Tensor:
+    """The Swin ``block`` on ``x`` ``[1, 1, H, W, C]`` as one kernel chain: ``norm1``, the qkv projection, the QK
+    RMSNorm and the rotate-half RoPE in nkilib's ``qkv_proj``, the NKI attention kernel on its rows, nkilib's ``o_proj``
+    on the kernel's token-major output and the TP all-reduce, then the residual add, ``norm2`` and the GLU in one MLP
+    kernel and its all-reduce. Only the last residual add runs in XLA."""
+    from nkilib.core.utils.common_types import NormType, OProjAttentionLayout
+    from sglang.multimodal_gen.runtime.distributed import get_tp_group
+
+    import sglang_neuron.diffusion.vn.functional as NF
+    from sglang_neuron.diffusion.vn.functional import mlp as vn_mlp
+    from sglang_neuron.diffusion.vn.functional.attention.o_proj import o_proj
+    from sglang_neuron.parallel import collectives
+
+    attn, mlp = block.attn, block.mlp
+    _, t, h, w, c = x.shape
+    rows = h * w
+    cos, sin = _rope_tables(attn.rope, t, h, w, getattr(attn, "row_offset", 0), x.dtype, x.device)
+    qkv = NF.qkv_proj(x.reshape(1, rows, c), attn.qkv_t, norm_weights=block.norm1.weight[None],
+                      norm_b=block.norm1.bias[None], eps=block.norm1.eps, norm_type=NormType.LAYER_NORM,
+                      bias=attn.qkv_b, d_head=attn.head_dim, cos_cache=cos.reshape(1, rows, -1),
+                      sin_cache=sin.reshape(1, rows, -1), num_q_heads=attn.num_heads, num_kv_heads=attn.num_heads,
+                      qk_norm_pre_rope_q_norm=NormType.RMS_NORM, qk_norm_pre_rope_k_norm=NormType.RMS_NORM,
+                      qk_norm_pre_rope_eps=attn.q_norm.eps, qk_norm_pre_rope_q_gamma=attn.unit_gamma,
+                      qk_norm_pre_rope_k_gamma=attn.unit_gamma)
+    record_kernel_choice(NA_GATE, True, "eligible")
+    out = _na_kernel(qkv[0], h, w, attn.num_heads)
+    out = o_proj(out.reshape(1, rows, attn.num_heads, attn.head_dim), attn.proj_t, attn.proj_b,
+                 attention_layout=OProjAttentionLayout.BSNd)
+    out = collectives.all_reduce(get_tp_group(), out)
+    out, summed = vn_mlp.mlp(_pad_rows(out[0]), mlp.gate_t, mlp.up_t, mlp.down_t, norm_type=NormType.LAYER_NORM,
+                             norm_w=block.norm2.weight[None], norm_b=block.norm2.bias[None], eps=block.norm2.eps,
+                             fused_add=_pad_rows(x.reshape(rows, c)), store_fused_add=True)
+    out = collectives.all_reduce(get_tp_group(), out[:rows])
+    return (summed[:rows] + out).reshape(x.shape)
+
+
+def _block_forward(self, x: torch.Tensor) -> torch.Tensor:
+    """``SwinTransformerBlock.forward`` of one frame: :func:`_chain` where :func:`_chain_refusal` passes, else SGLang's
+    block."""
+    if x.shape[1] != 1:
+        raise NotImplementedError(f"the Neuron VAE encodes one frame at a time, got {x.shape[1]}")
+    refusal = _chain_refusal(self, x)
+    if refusal is not None:
+        record_kernel_choice(CHAIN_GATE, False, refusal[0], by_design=refusal[1])
+        x = x + self.attn(self.norm1(x))
+        return x + self.mlp(self.norm2(x))
+    record_kernel_choice(CHAIN_GATE, True, "eligible")
+    return _chain(self, x)
+
+
+def _prepare_chain(block, rank: int) -> None:
+    """The kernel chain's weights of this rank's heads and MLP channels, as non-persistent buffers: for ``qkv_proj``
+    the ``[C, 3*heads*64]`` qkv weight, ``[1, 3*heads*64]`` bias and a unit ``[1, 64]`` QK-norm gamma; for ``o_proj``
+    the ``[heads*64, C]`` proj weight and its ``[1, C]`` bias, on TP rank 0 only so the all-reduce adds it once; and
+    the MLP kernel's ``[C, I]`` gate and up and ``[I, C]`` down weights."""
+    attn, mlp = block.attn, block.mlp
+    attn.register_buffer("qkv_t", attn.qkv.weight.data.t().contiguous(), persistent=False)
+    attn.register_buffer("qkv_b", attn.qkv.bias.data[None].clone(), persistent=False)
+    attn.register_buffer("unit_gamma", torch.ones(1, attn.head_dim, dtype=attn.qkv.weight.dtype), persistent=False)
+    attn.register_buffer("proj_t", attn.proj.weight.data.t().contiguous(), persistent=False)
+    bias = attn.proj.bias.data[None].clone()
+    attn.register_buffer("proj_b", bias if rank == 0 else torch.zeros_like(bias), persistent=False)
+    gate, up = mlp.gate_up_proj.weight.data.chunk(2)
+    mlp.register_buffer("gate_t", gate.t().contiguous(), persistent=False)
+    mlp.register_buffer("up_t", up.t().contiguous(), persistent=False)
+    mlp.register_buffer("down_t", mlp.down_proj.weight.data.t().contiguous(), persistent=False)
 
 
 def _split_attention(module, rank: int, size: int) -> None:
@@ -166,10 +339,20 @@ def _split_mlp(module, rank: int, size: int) -> None:
 def tensor_parallel(vae: nn.Module, rank: int, size: int) -> None:
     """Split every Swin block of SGLang's VAE over the TP group: this rank's attention heads and MLP channels, the
     output projections summed with one all-reduce each. The TP group is one chip's cores, so the collectives stay on
-    the chip. Raises ``ValueError`` when ``size`` does not divide every block's head count and MLP width."""
-    from sglang.multimodal_gen.runtime.models.vaes.flux3_video_vae import GLUMLP, Natten3D
+    the chip. Each block's forward becomes :func:`_block_forward`, and a block of at least ``CHAIN_MIN_DIM`` channels
+    gets the kernel chain's weights (:func:`_prepare_chain`).
 
-    heads = {m.num_heads for m in vae.modules() if isinstance(m, Natten3D)}
+    Raises:
+        ValueError: ``size`` does not divide every block's head count and MLP width.
+        NotImplementedError: a block has no QK RMSNorm; both attention paths skip the softmax row max, which the
+            norm's bound on the logits makes exact.
+    """
+    from sglang.multimodal_gen.runtime.models.vaes.flux3_video_vae import GLUMLP, Natten3D, SwinTransformerBlock
+
+    attentions = [m for m in vae.modules() if isinstance(m, Natten3D)]
+    if not all(m.qk_norm for m in attentions):
+        raise NotImplementedError("the Neuron VAE's neighborhood attention needs the QK RMSNorm (qk_norm=True)")
+    heads = {m.num_heads for m in attentions}
     widths = {m.down_proj.in_features for m in vae.modules() if isinstance(m, GLUMLP)}
     if any(n % size for n in heads | widths):
         raise ValueError(f"the VAE's tensor-parallel size {size} must divide its attention head counts {sorted(heads)} "
@@ -181,6 +364,11 @@ def tensor_parallel(vae: nn.Module, rank: int, size: int) -> None:
             module.forward = types.MethodType(_local_attention_forward, module)
         elif isinstance(module, GLUMLP) and size > 1:
             _split_mlp(module, rank, size)
+    for module in vae.modules():
+        if isinstance(module, SwinTransformerBlock):
+            module.forward = types.MethodType(_block_forward, module)
+            if module.attn.qkv.in_features >= CHAIN_MIN_DIM:
+                _prepare_chain(module, rank)
 
 
 def split_rows(height: int, depths: tuple[int, ...]) -> int:
@@ -188,6 +376,33 @@ def split_rows(height: int, depths: tuple[int, ...]) -> int:
     window halo, rounded up to 32; ``height`` when that saves nothing."""
     halo = sum(depths[s] * (KERNEL // 2) * (PATCH << s) for s in range(SPLIT_STAGES))
     return min(-(-(height // 2 + halo) // 32) * 32, height)
+
+
+def _prepare_rope(vae: nn.Module, canvas_hw: tuple[int, int], device: torch.device) -> None:
+    """Each attention's ``(cos, sin)`` tables, computed once on the host from its own ``inv_freq`` and put on
+    ``device`` as the module's ``rope.neuron_tables``, keyed as :func:`_rope_tables` reads them: its stage's whole
+    grid at row offset 0, and in the first ``SPLIT_STAGES`` stages after :func:`row_split` also its CP row band at
+    the module's ``row_offset``."""
+    from sglang.multimodal_gen.runtime.models.vaes.flux3_video_vae import Natten3D
+
+    features = vae.model.encoder.features
+    merges = _merges(vae)
+    band = split_rows(canvas_hw[0], tuple(len(features[i - 1]) for i in merges)) // PATCH
+    height, width = canvas_hw[0] // PATCH, canvas_hw[1] // PATCH
+    stage = 0
+    for i, module in enumerate(features):
+        for natten in (m for m in module.modules() if isinstance(m, Natten3D)):
+            grids = {(height >> stage, 0)}
+            if hasattr(natten, "row_offset"):
+                grids.add((band >> stage, natten.row_offset))
+            dtype, inv_freq = natten.qkv.weight.dtype, natten.rope.inv_freq.detach().cpu()
+            natten.rope.neuron_tables = {
+                (1, h, width >> stage, offset, dtype): tuple(
+                    table.to(device) for table in _rope_compute(inv_freq, 1, h, width >> stage, offset, dtype,
+                                                                torch.device("cpu")))
+                for h, offset in grids}
+        if i in merges:
+            stage += 1
 
 
 def _merges(vae: nn.Module) -> list[int]:

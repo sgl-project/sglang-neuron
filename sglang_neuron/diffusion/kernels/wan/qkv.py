@@ -137,6 +137,10 @@ def qkv(
     q_squared_sum_out: Optional[nl.NkiTensor] = None,
     k_squared_sum_out: Optional[nl.NkiTensor] = None,
     v_squared_sum_out: Optional[nl.NkiTensor] = None,
+    qk_dmajor_out: bool = False,
+    kv_ring_out: bool = False,
+    kv_ring_kmax: bool = False,
+    kv_ring_dense: bool = False,
 ) -> nl.NkiTensor:
     """
     QKV (Query, Key, Value) projection kernel with multiple (optional) fused operations.
@@ -264,12 +268,22 @@ def qkv(
         - ``DtypeMode.NON_OCP`` (default): ``nl.float8_e4m3`` (max=240).
         - ``DtypeMode.OCP``: ``nl.float8_e4m3fn`` (max=448). TRN3 only.
         - ``DtypeMode.AUTO``: ``nl.float8_e4m3fn`` on TRN3, else ``nl.float8_e4m3``.
+    qk_dmajor_out : bool, default=False
+        Return ``(v, q_dmajor, k_dmajor, qk_sumsq)`` instead of the fused output; see qkv_cte.
+    kv_ring_out : bool, default=False
+        With qk_dmajor_out, return ``(kv_ring, q_dmajor, qk_sumsq)``: K and V as the ring attention kernel's first
+        K|V buffer; see qkv_cte.
+    kv_ring_kmax : bool, default=False
+        With kv_ring_out, also carry each tile's max ||k||^2 in the buffer's K pad columns; see qkv_cte.
+    kv_ring_dense : bool, default=False
+        With kv_ring_kmax, the buffer without pad keys, the carries in K's one extra column; see qkv_cte.
     Returns:
     --------
     nl.NkiTensor
         QKV projection output tensor:
         - If output_layout=QKVOutputLayout.BSD: shape [B, S, I]
         - If output_layout=QKVOutputLayout.NBSd: shape [num_heads, B, S, d_head]
+        - If qk_dmajor_out: the tuple described in qkv_cte
 
     Constraints:
     ------------
@@ -393,6 +407,10 @@ def qkv(
             q_squared_sum_out=q_squared_sum_out,
             k_squared_sum_out=k_squared_sum_out,
             v_squared_sum_out=v_squared_sum_out,
+            qk_dmajor_out=qk_dmajor_out,
+            kv_ring_out=kv_ring_out,
+            kv_ring_kmax=kv_ring_kmax,
+            kv_ring_dense=kv_ring_dense,
         )
 
     else:
