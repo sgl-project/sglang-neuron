@@ -194,6 +194,85 @@ def no_sprior_split():
         mod.is_s_prior_sharded = orig
 
 
+def one_exchange_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_ONEXCHG=<n>: for decode batches of at most n with the prior sharded over the two physical
+    cores, the cores combine their halves of the softmax with one sendrecv instead of two. Each core sends its
+    unnormalized output [d, q] with its max and sum broadcast down the d partitions; each then computes
+    (O0 e0 + O1 e1) / (s0 e0 + s1 e1), e_c = exp(m_c - max(m0, m1)), itself. nkilib trades the max/sum, rescales,
+    normalizes, then trades and adds the outputs: ~6.8 us a layer from the PV matmul to the stored output in the
+    1-stream decode profile, two exchange latencies and a dozen partition broadcasts. Same math up to rounding."""
+    return _one_exchange_max_batch() > 0
+
+
+def _one_exchange_max_batch() -> int:
+    try:
+        return int(os.environ.get("QWEN3_VL_MOE_ATTN_ONEXCHG", "0"))
+    except ValueError:
+        return 0
+
+
+@contextlib.contextmanager
+def one_exchange_finalize():
+    import importlib
+
+    import nki.isa as nisa
+    import nki.language as nl
+
+    mod = importlib.import_module("nkilib.core.attention.attention_tkg")
+    orig = mod._finalize_and_store
+
+    def finalize(sink, out, atp, cfg, TC, sbm, bufs, btc, cp_softmax_stats_out=None, DBG_TENSORS=None):
+        S = atp.s_active_bqh
+        if not (atp.sprior_n_prgs > 1 and sink is None and cp_softmax_stats_out is None and DBG_TENSORS is None
+                and cfg.out_in_sb and atp.n_d_tiles == 1 and atp.n_bsq_tiles == 1 and atp.bs_n_prgs == 1
+                and atp.bs_full * atp.s_active_qh == S and atp.bs_full <= _one_exchange_max_batch()
+                and not atp.max_negated):
+            return orig(sink, out, atp, cfg, TC, sbm, bufs, btc, cp_softmax_stats_out=cp_softmax_stats_out,
+                        DBG_TENSORS=DBG_TENSORS)
+        print(f"KMM attention one-exchange finalize at bs={atp.bs_full} (s_active_bqh={S})", file=sys.stderr,
+              flush=True)
+        d, f32 = atp.d_tile_size, atp.inter_type
+        sbm.open_scope()
+        # this core's [O | max | sum]; max and sum ([S, 1] each, S on partitions) as rows, broadcast down d
+        pack = sbm.alloc_stack((d, 3 * S), dtype=f32, buffer=nl.sbuf)
+        for i in range(2):
+            nisa.nc_transpose(pack[:1, (1 + i) * S:(2 + i) * S], bufs.max_sum_pack[0:S, i:i + 1],
+                              engine=nisa.vector_engine)
+        mod.stream_shuffle_broadcast(src=pack[:1, S:3 * S], dst=pack[:d, S:3 * S])
+        nisa.tensor_copy(pack[:, 0:S], bufs.running_output[:, 0:S])
+        recv = sbm.alloc_stack((d, 3 * S), dtype=f32, buffer=nl.sbuf)
+        use_gpsimd = cfg.use_gpsimd_sb2sb and 3 * S * 4 <= 1024
+        nisa.sendrecv(src=pack, dst=recv, send_to_rank=(1 - atp.sprior_prg_id), recv_from_rank=(1 - atp.sprior_prg_id),
+                      pipe_id=0, dma_engine=nisa.dma_engine.gpsimd_dma if use_gpsimd else nisa.dma_engine.dma)
+        gmax = sbm.alloc_stack((d, S), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=gmax, data1=pack[:, S:2 * S], data2=recv[:, S:2 * S], op=nl.maximum)
+        e = sbm.alloc_stack((d, 2 * S), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=e[:, 0:S], data1=pack[:, S:2 * S], data2=gmax, op=nl.subtract)
+        nisa.tensor_tensor(dst=e[:, S:2 * S], data1=recv[:, S:2 * S], data2=gmax, op=nl.subtract)
+        nisa.activation(dst=e, op=nl.exp, data=e)
+        num = sbm.alloc_stack((d, S), dtype=f32, buffer=nl.sbuf)
+        den = sbm.alloc_stack((d, S), dtype=f32, buffer=nl.sbuf)
+        t = sbm.alloc_stack((d, S), dtype=f32, buffer=nl.sbuf)
+        u = sbm.alloc_stack((d, S), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=num, data1=pack[:, 0:S], data2=e[:, 0:S], op=nl.multiply)
+        nisa.tensor_tensor(dst=t, data1=recv[:, 0:S], data2=e[:, S:2 * S], op=nl.multiply)
+        nisa.tensor_tensor(dst=den, data1=pack[:, 2 * S:3 * S], data2=e[:, 0:S], op=nl.multiply)
+        nisa.tensor_tensor(dst=u, data1=recv[:, 2 * S:3 * S], data2=e[:, S:2 * S], op=nl.multiply)
+        nisa.tensor_tensor(dst=num, data1=num, data2=t, op=nl.add)
+        nisa.tensor_tensor(dst=den, data1=den, data2=u, op=nl.add)
+        nisa.reciprocal(den, den)
+        nisa.tensor_tensor(dst=bufs.running_output[:, 0:S], data1=num, data2=den, op=nl.multiply)
+        sbm.close_scope()
+        off = btc.global_batch_offset * atp.s_active_qh
+        nisa.tensor_copy(out[:, off:off + S], src=bufs.running_output[:, 0:S])
+
+    mod._finalize_and_store = finalize
+    try:
+        yield
+    finally:
+        mod._finalize_and_store = orig
+
+
 def rsqrt_pool_enabled() -> bool:
     """QWEN3_VL_MOE_ATTN_RSQRT_POOL=1: the rsqrt of the attention block's input norm (rmsnorm_tkg) and of its q/k norm
     runs as data * scale + bias on Vector, then rsqrt on GpSimd, not as a Scalar activation. With the MoE's rsqrt on
@@ -252,6 +331,8 @@ def maybe():
         stack.enter_context(pe_k_transpose())
     if nosplit_enabled():
         stack.enter_context(no_sprior_split())
+    if one_exchange_enabled():
+        stack.enter_context(one_exchange_finalize())
     if norm_dma_enabled():
         stack.enter_context(norm_dma_load())
     if icol_enabled():
