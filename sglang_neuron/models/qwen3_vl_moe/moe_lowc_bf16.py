@@ -38,6 +38,8 @@ import nki.language as nl
 
 # QWEN3_VL_MOE_LOWC_SILU_EXP=1: silu from exp (read at trace time)
 SILU_EXP = os.environ.get("QWEN3_VL_MOE_LOWC_SILU_EXP", "0") == "1"
+# QWEN3_VL_MOE_LOWC_RSQRT_POOL=1: the norm's rsqrt as a GpSimd tensor_scalar, off the Scalar activation tables
+RSQRT_POOL = os.environ.get("QWEN3_VL_MOE_LOWC_RSQRT_POOL", "0") == "1"
 
 from nkilib.core.utils.kernel_assert import kernel_assert
 from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
@@ -150,7 +152,11 @@ def rstd_rows(x_sb, T, H, eps):
     nisa.tensor_reduce(dst=ssq, op=nl.add, data=ss, axis=1)
     rstd = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=rstd, data=ssq, op0=nl.multiply, operand0=1.0 / H, op1=nl.add, operand1=float(eps))
-    nisa.activation(dst=rstd, op=nl.rsqrt, data=rstd)
+    if RSQRT_POOL:
+        # on GpSimd: no Scalar activation-table switch from the attention's exp to rsqrt and back to the router's exp
+        nisa.tensor_scalar(dst=rstd, data=rstd, op0=nl.rsqrt, operand0=0.0, engine=nisa.engine.gpsimd)
+    else:
+        nisa.activation(dst=rstd, op=nl.rsqrt, data=rstd)
     rb = nl.ndarray((T, P), dtype=nl.float32, buffer=nl.sbuf)
     nisa.memset(rb, 1.0, engine=nisa.engine.vector)
     nisa.tensor_scalar(dst=rb, data=rb, op0=nl.multiply, operand0=rstd)

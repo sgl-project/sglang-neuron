@@ -158,6 +158,58 @@ def pe_k_transpose():
         mod._compute_tile_params = orig
 
 
+def rsqrt_pool_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_RSQRT_POOL=1: the rsqrt of the attention block's input norm (rmsnorm_tkg) and of its q/k norm
+    runs as data * scale + bias on Vector, then rsqrt on GpSimd, not as a Scalar activation. With the MoE's rsqrt on
+    GpSimd (QWEN3_VL_MOE_LOWC_RSQRT_POOL) and its silu from exp (QWEN3_VL_MOE_LOWC_SILU_EXP), a decode layer's Scalar
+    activations are all on the exp table: the 1-stream profile loads a table 4 times a layer (~0.26 ms a step)."""
+    return os.environ.get("QWEN3_VL_MOE_ATTN_RSQRT_POOL", "0") == "1"
+
+
+class _NisaRsqrtPool:
+    def __init__(self, nisa):
+        self._nisa, self.calls = nisa, 0
+
+    def __getattr__(self, name):
+        return getattr(self._nisa, name)
+
+    def activation(self, *args, **kwargs):
+        import nki.language as nl
+
+        names = ("dst", "op", "data", "bias", "scale")
+        a = dict(zip(names, args))
+        a.update(kwargs)
+        if a.get("op") is not nl.rsqrt or len(args) > 5 or set(a) - set(names):
+            return self._nisa.activation(*args, **kwargs)
+        nisa, dst, data = self._nisa, a["dst"], a["data"]
+        scale, bias = a.get("scale", 1.0), a.get("bias")
+        t = nl.ndarray(tuple(data.shape), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=t, data=data, op0=nl.multiply, operand0=scale, op1=nl.add,
+                           operand1=0.0 if bias is None else bias, engine=nisa.engine.vector)
+        nisa.tensor_scalar(dst=t, data=t, op0=nl.rsqrt, operand0=0.0, engine=nisa.engine.gpsimd)
+        nisa.tensor_copy(dst=dst, src=t, engine=nisa.engine.vector)
+        self.calls += 1
+
+
+@contextlib.contextmanager
+def rsqrt_pool():
+    import importlib
+
+    import nki.isa as nisa
+
+    mods = [importlib.import_module(m) for m in ("nkilib.core.subkernels.rmsnorm_tkg",
+                                                 "nkilib.experimental.transformer.attention_block_tkg")]
+    proxy = _NisaRsqrtPool(nisa)
+    for m in mods:
+        m.nisa = proxy
+    try:
+        yield
+    finally:
+        for m in mods:
+            m.nisa = nisa
+        print(f"KMM attention rsqrt on GpSimd: {proxy.calls} activation(rsqrt) swapped", file=sys.stderr, flush=True)
+
+
 def maybe():
     stack = contextlib.ExitStack()
     if pe_k_transpose_enabled():
@@ -168,4 +220,6 @@ def maybe():
         stack.enter_context(qkv_i_column_tiling())
     if enabled():
         stack.enter_context(hwdge_weight_loads())
+    if rsqrt_pool_enabled():
+        stack.enter_context(rsqrt_pool())
     return stack
