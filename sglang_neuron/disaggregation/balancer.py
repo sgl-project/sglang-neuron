@@ -17,10 +17,10 @@ error. Once the decode streams an event, the KV has landed or the decode reports
 ends well, the prefill's connection stays open until the prefill answers (at most the request's timeout), because a
 closed connection aborts the prefill's request, and the prefill then keeps nothing of it in its prefix cache.
 
-A client that leaves. A client that leaves a stream ends it as ``client_left``: Starlette cancels the stream, and the
-balancer closes both halves' connections, so each server aborts its request. A client that leaves a non-streamed
-request ends it in the same way. uvicorn does not cancel such an endpoint; it only gives ``http.disconnect`` to the
-next ``receive()``. So the balancer watches for that message while the request runs (_unless_client_leaves).
+A client that leaves. While waiting for an answer, including a streamed request's upstream response headers, the
+balancer watches for ``http.disconnect`` (_unless_client_leaves): uvicorn does not cancel an endpoint when its client
+leaves. Once a streamed response starts, Starlette watches for disconnects and cancels the stream. In either case
+the attempt ends as ``client_left`` and closes both halves' connections, so each server aborts its request.
 
 Retries. A request that fails before the client got a byte runs again once, as a new pair with a new bootstrap room:
 a 5xx of either half, a broken connection, a streamed prefill's failure before the decode's first chunk, or a decode
@@ -534,8 +534,6 @@ async def _forward(client: Request, endpoint: str):
             refused = _Failure("balancer", error.status_code, str(error.detail), False)
             trace.put(_trace_item(origin, "rejected", refused))
         raise
-    if request.streamed:
-        return await _answer(request, attempt)
     return await _unless_client_leaves(client, _answer(request, attempt))
 
 
@@ -565,13 +563,14 @@ async def _answer(request: _Request, attempt: _Attempt):
         raise
 
 
-# The status of the answer to a non-streamed request whose client left (the "client closed request" status of
+# The status of an answer whose client left before the response started (the "client closed request" status of
 # nginx). No client reads it: uvicorn does not send a response on a closed connection.
 CLIENT_LEFT_STATUS = 499
 
 
 async def _unless_client_leaves(client: Request, answer) -> Response:
-    """Run ``answer``, the _answer of a non-streamed request, until it returns or its client leaves. When the client
+    """Run ``answer`` until it returns a response or its client leaves. For a streamed request this covers waiting
+    for upstream response headers; StreamingResponse watches disconnects while its body is iterated. When the client
     leaves, cancel ``answer``: its attempt then ends as ``client_left`` and closes both halves' connections, so each
     server aborts its request. A cancellation of this endpoint cancels ``answer`` in the same way."""
     answering = asyncio.ensure_future(answer)
