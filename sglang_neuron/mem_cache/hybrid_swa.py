@@ -73,6 +73,35 @@ _SOURCES_MD5 = {
 }
 
 
+# opt-in HiCache over the two pools: SGLang's hybrid pool assembler builds a host pool for the full pool and one for the
+# window pool (build_hybrid_swa_group), each the Neuron MHA host pool (host_pool.host_pool_cls), and its controller
+# moves a request's full pages and its window's pages between them
+HICACHE_MODE = "SGLANG_NEURON_HYBRID_SWA_HICACHE"
+
+
+# opt-in hybrid SWA memory on a PD role: between a prefill and a decode of one attention-TP size SGLang moves a request's
+# window pages whole (NixlKVManager._state_component_is_whole_slot: attn_tp_size == decode_tp_size), whatever their
+# layout, so only the token-major per-token slice of unequal sizes needs refusing; launch both roles with it and with one
+# attention-TP size
+PD_MODE = "SGLANG_NEURON_PD_HYBRID_SWA"
+
+
+def pd_mode(environ=os.environ) -> bool:
+    """Whether hybrid SWA memory serves a PD role (PD_MODE), ``0`` or ``1``."""
+    value = environ.get(PD_MODE, "0").strip()
+    if value not in ("0", "1"):
+        raise ValueError(f"{PD_MODE}=1 (hybrid SWA on a PD pair of equal attention-TP sizes) or 0, not {value!r}")
+    return value == "1"
+
+
+def hicache_mode(environ=os.environ) -> bool:
+    """Whether hybrid SWA memory serves HiCache (HICACHE_MODE), ``0`` or ``1``."""
+    value = environ.get(HICACHE_MODE, "0").strip()
+    if value not in ("0", "1"):
+        raise ValueError(f"{HICACHE_MODE}={value!r}: set 1 (HiCache over the full and the window pools) or 0")
+    return value == "1"
+
+
 def radix_mode(environ=os.environ) -> bool:
     """Whether hybrid SWA memory runs under the radix tree (RADIX_MODE). Only ``0`` and ``1`` are accepted, so ``true``
     or ``yes`` cannot silently leave it off."""
@@ -100,12 +129,18 @@ def unserved(server_args, architecture: str, spec, policy) -> list:
     if spec.hybrid_swa_memory and policy.pp_size > 1 and policy.role == "aggregated" and not radix:
         # only where PP is served (chunk cache); a model without hybrid SWA memory need not declare layer kinds
         reasons += stage_layout_reasons(server_args, architecture, policy.pp_size)
-    if policy.role != "aggregated":
+    if policy.role != "aggregated" and not pd_mode():
         # (DCP, served on a PD decode only, is refused with the PD roles)
         reasons.append(f"a {policy.role} server: a PD pair would send each request's window pages through SGLang's "
                        "window-state transfer, which slices a page between attention TPs per token, as if it were "
                        "token-major, while the Neuron pool's pages are head-major (sglang_patches.nixl_head_major "
-                       "adapts the KV pages only)")
+                       f"adapts the KV pages only); {PD_MODE}=1 serves a pair of equal attention-TP sizes, whose "
+                       "window pages SGLang moves whole")
+    dcp = int(getattr(server_args, "dcp_size", 1) or 1)
+    if dcp > 1 and not (getattr(spec, "dcp_window_pool", False) and policy.role == "decode"):
+        # (the full pool DCP-sharded, the window pool whole on every rank: decode_context_parallel.full_layers_only)
+        reasons.append(f"--dcp-size {dcp}: only a PD decode of a model whose sliding layers attend without DCP "
+                       "(catalog.ModelSpec.dcp_window_pool) keeps the window pool under DCP")
     # None: SGLang sets a positive chunk after the platform's defaults (handle_gpu_memory_settings)
     chunk = getattr(server_args, "chunked_prefill_size", None)
     if chunk is not None and chunk <= 0:
@@ -118,8 +153,10 @@ def unserved(server_args, architecture: str, spec, policy) -> list:
     if radix and policy.pp_size > 1:
         reasons.append(f"--pp-size {policy.pp_size} with the radix cache: no run covers hybrid SWA memory under a "
                        "pipelined server's tree")
-    if getattr(server_args, "enable_hierarchical_cache", False):
-        reasons.append("--enable-hierarchical-cache: the Neuron host pool (mem_cache.host_pool) mirrors one KV pool")
+    if getattr(server_args, "enable_hierarchical_cache", False) and not hicache_mode():
+        reasons.append(f"--enable-hierarchical-cache: the Neuron host pool (mem_cache.host_pool) mirrors one KV pool "
+                       f"({HICACHE_MODE}=1 builds one for each of the two: SGLang's hybrid SWA HiCache group over "
+                       "the full and the window pools)")
     if chunk_keyed_tree.selected(server_args):
         reasons.append(f"--radix-cache-backend {chunk_keyed_tree.BACKEND}, whose tree keys a plain KV pool only "
                        "(mem_cache.chunk_keyed_tree)")
@@ -246,24 +283,35 @@ def check_window_pool(model_runner, window: int) -> None:
         return
     tree = not bool(resolution_result(sa, "disable_radix_cache", False))
     chunk = int(resolution_result(sa, "chunked_prefill_size", 0) or 0)
+    # the allocator's page: a virtual page of D blocks under DCP on the full layers alone, which the window pool pages
+    # at too (decode_context_parallel.full_layers_only)
+    allocator = getattr(model_runner, "token_to_kv_pool_allocator", None)
+    page = int(getattr(allocator, "page_size", 0) or model_runner.page_size)
+    # what the window sub-allocator hands out: under DCP on the full layers alone, whole virtual pages inside the pool
+    # (sglang_patches.dcp_window_pool.allocator_init), fewer than the pool's tokens
+    handed = getattr(getattr(allocator, "swa_attn_allocator", None), "size", None)
+    if handed is not None:
+        pool = min(pool, int(handed))
     if chunk <= 0:
         raise ValueError("hybrid SWA memory needs chunked prefill, which SGLang resolved off: an unchunked prompt keeps "
                          "all of its window KV until its prefill ends; launch with --chunked-prefill-size, or with "
                          "--disable-hybrid-swa-memory")
     demand = window_demand(
-        window=window, page=int(model_runner.page_size), requests=int(model_runner.max_running_requests),
+        window=window, page=page, requests=int(model_runner.max_running_requests),
         interval=max(1, int(envs.SGLANG_SWA_EVICTION_INTERVAL.get())), chunk=chunk,
-        chunks_in_flight=prefill_chunks_in_flight(int(getattr(sa, "pp_size", 1) or 1),
-                                                  bool(resolution_result(sa, "disable_overlap_schedule", False))),
+        # a PD decode runs no prefill chunk: its requests' window pages arrive by transfer, into pages it allocates
+        # (and waits for) before each transfer, so they never retract a running request
+        chunks_in_flight=0 if str(getattr(sa, "disaggregation_mode", "null")) == "decode" else prefill_chunks_in_flight(
+            int(getattr(sa, "pp_size", 1) or 1), bool(resolution_result(sa, "disable_overlap_schedule", False))),
         tree=tree)
     cache = "radix cache" if tree else "chunk cache"
     if pool < demand:
         share = window_cell_share(model_runner.token_to_kv_pool)
         raise ValueError(
             f"hybrid SWA memory: the window pool holds {pool} tokens and {model_runner.max_running_requests} running "
-            f"requests on the {cache} can hold {demand} of it (window {window}, page {model_runner.page_size}), so "
+            f"requests on the {cache} can hold {demand} of it (window {window}, page {page}), so "
             f"SGLang would retract running requests; launch with --swa-full-tokens-ratio "
-            f"{fitting_ratio(full, pool, demand + int(model_runner.page_size), share):.4f}, lower "
+            f"{fitting_ratio(full, pool, demand + page, share):.4f}, lower "
             "--max-running-requests, or launch with --disable-hybrid-swa-memory")
     logger.info("[neuron] hybrid SWA memory: window pool %d tokens, at least the %d that %d running requests can hold "
                 "on the %s", pool, demand, model_runner.max_running_requests, cache)

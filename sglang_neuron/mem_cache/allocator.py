@@ -79,7 +79,13 @@ def _check_dcp_widening(allocator) -> None:
     if pool is None or not hasattr(pool, "dcp"):
         return
     size = 1 if pool.dcp is None else pool.dcp.size
-    want = (pool.size * size, pool.page_size * size)
+    # a window pool under DCP on the full layers alone: unwidened, in the full pool's virtual pages, only the whole
+    # pages inside the pool (sglang_patches.dcp_window_pool): pages 1..n of `blocks` blocks each, n + 1 of them in the
+    # pool's blocks, its reserved block 0 included
+    blocks = int(getattr(pool, "allocator_page_blocks", size))
+    page = pool.page_size * blocks
+    window = ((pool.size // pool.page_size + 1) // blocks - 1) * page
+    want = (window if pool.dcp is None and blocks > 1 else pool.size * size, page)
     if (allocator.size, allocator.page_size) != want:
         raise RuntimeError(f"SGLang built the KV allocator over {allocator.size} tokens in pages of "
                            f"{allocator.page_size}, not over {want[0]} in pages of {want[1]}: the pool's {pool.size} "
