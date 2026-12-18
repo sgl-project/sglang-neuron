@@ -59,6 +59,8 @@ OOB = os.environ.get("QWEN3_VL_LOWC_T1_OOB", "1") == "1"
 XMODE = os.environ.get("QWEN3_VL_LOWC_T1_X", "q4")
 # QWEN3_VL_LOWC_T1_R4=1: the router's 16 matmuls in the 4 PE column tiles (h1 % 4), the 4 partial rows summed on the PE
 R4 = os.environ.get("QWEN3_VL_LOWC_T1_R4", "0") == "1"
+# QWEN3_VL_LOWC_T1_R4Z=1 (default on, with R4): zero the partial-logit PSUM rows before the router matmuls
+R4Z = os.environ.get("QWEN3_VL_LOWC_T1_R4Z", "1") == "1"
 # QWEN3_VL_LOWC_T1_N16=0: the norm's sum of squares from the transposed x (else from the loaded [16, 128] x, beside the
 # transpose)
 N16 = os.environ.get("QWEN3_VL_LOWC_T1_N16", "1") == "1"
@@ -226,6 +228,10 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None):
         # h1 % 4 picks the column tile: partial logits on rows 0, 32, 64, 96; one fp32 matmul with a 0/1 column
         # sums them; the nudge is added after
         ps_l4 = nl.ndarray((P, E), dtype=nl.float32, buffer=nl.psum)
+        # the copy below reads rows 0..96; only 0, 32, 64, 96 get matmul output, and stale PSUM there (NaN or
+        # Inf times sel4's 0) would poison the logits, the top-8 ids and so the expert DMA addresses
+        if R4Z:
+            nisa.memset(ps_l4[0 : 3 * CW + 1], 0.0, engine=nisa.engine.vector)
         for h1 in range(H1):
             c = h1 % 4
             nisa.nc_matmul(ps_l4[CW * c : CW * c + 1], xn[:, h1, 0:1], rw[:, h1, :], tile_position=(0, CW * c),
