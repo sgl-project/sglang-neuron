@@ -221,15 +221,22 @@ def greedy_sharded_logits(logits, group, rank, vocabulary_size, top_logprobs=MAX
     """
     if vocabulary_size >= 2**24:
         raise ValueError("Packed float32 token IDs require a vocabulary smaller than 2**24")
-    if not 0 <= top_logprobs <= logits.shape[-1]:
-        raise ValueError("top_logprobs must fit in a local vocabulary shard")
-    width = logits.shape[-1]
-    ids = torch.arange(width, dtype=torch.int64, device=logits.device) + rank.to(torch.int64) * width
-    logits = logits.float().masked_fill(ids.unsqueeze(0) >= vocabulary_size, float("-inf"))
-    value, local_id = _first_max(logits)
-    token = local_id + rank.to(torch.int64) * width
-    lse = torch.logsumexp(logits, dim=-1, keepdim=True)
-    payload = [value, token.float(), lse]
+    if logits.shape[-1] == 3 and top_logprobs == 0 and os.environ.get("QWEN3_VL_LM_HEAD_GREEDY", "0") == "1":
+        # the decode LM-head kernel's [B, 3]: (max, its index in the shard, logsumexp) of this rank's shard
+        width = -(-vocabulary_size // group.world_size)
+        token = logits[:, 1:2] + (rank.to(torch.int64) * width).float()
+        payload = [logits[:, 0:1], token, logits[:, 2:3]]
+        logits = logits[:, 0:1]
+    else:
+        if not 0 <= top_logprobs <= logits.shape[-1]:
+            raise ValueError("top_logprobs must fit in a local vocabulary shard")
+        width = logits.shape[-1]
+        ids = torch.arange(width, dtype=torch.int64, device=logits.device) + rank.to(torch.int64) * width
+        logits = logits.float().masked_fill(ids.unsqueeze(0) >= vocabulary_size, float("-inf"))
+        value, local_id = _first_max(logits)
+        token = local_id + rank.to(torch.int64) * width
+        lse = torch.logsumexp(logits, dim=-1, keepdim=True)
+        payload = [value, token.float(), lse]
     if top_logprobs:
         top_vals, top_ids = _exact_topk(logits, top_logprobs, dim=-1)
         payload.extend([top_vals, (top_ids + rank.to(torch.int64) * width).float()])

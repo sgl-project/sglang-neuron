@@ -227,6 +227,15 @@ class DecoderLayer(nn.Module):
         return (x, h) if defer else x + h
 
 
+def _lm_head_greedy_wanted(config) -> bool:
+    """QWEN3_VL_LM_HEAD_GREEDY=1 with the greedy device sampler and no top logprobs, an untied LM head."""
+    if os.environ.get("QWEN3_VL_LM_HEAD_GREEDY", "0") != "1" or config.tie_word_embeddings:
+        return False
+    from sglang_neuron import sampling
+
+    return sampling.sampler_mode() == "greedy" and sampling.MAX_TOP_LOGPROBS == 0
+
+
 class TransformerForCausalLM(nn.Module):
     """One role graph (``phase`` "prefill" or "decode"). A model on this core passes its config, its MLP, the
     checkpoint's name for each parameter (``hf_weight_mappings``) and whether its gate and up projections are fused."""
@@ -248,8 +257,11 @@ class TransformerForCausalLM(nn.Module):
                                      for i in range(config.num_hidden_layers)])
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.rotary_emb = RotaryEmbedding(config)
+        # QWEN3_VL_LM_HEAD_GREEDY: the decode LM head is an NKI kernel that streams the weight as [in, out]
+        self.lm_head_greedy = _lm_head_greedy_wanted(config)
         self.lm_head = ColumnParallelLinear(config.hidden_size, config.vocab_size, dtype=DTYPE, gather_output=True,
-                                            tp_group=group.device_group)
+                                            tp_group=group.device_group,
+                                            weight_layout="in_out" if self.lm_head_greedy else "out_in")
         set_weight_loader(self.embed_tokens.weight,
                           weights.vocab_rows_loader(self.embed_tokens.vocab_size_per_rank, config.hidden_size))
         if config.tie_word_embeddings:
@@ -257,8 +269,12 @@ class TransformerForCausalLM(nn.Module):
             # which the LM head refuses otherwise)
             self.lm_head.weight = self.embed_tokens.weight
         else:
-            set_weight_loader(self.lm_head.weight,
-                              weights.vocab_rows_loader(self.lm_head.out_features_per_rank, config.hidden_size))
+            loader = weights.vocab_rows_loader(self.lm_head.out_features_per_rank, config.hidden_size)
+            if self.lm_head_greedy:
+                rows = loader
+                loader = weights.SafetensorsWeightLoader(
+                    transform=lambda slices, rank: rows.transform(slices, rank).t().contiguous())
+            set_weight_loader(self.lm_head.weight, loader)
 
     def build_mlp(self, config: TransformerConfig, layer_idx: int) -> nn.Module:
         return MLP(config, self.fused_gate_up)
@@ -297,6 +313,15 @@ class TransformerForCausalLM(nn.Module):
                 md = attn_metadata[layer.self_attn.name]
                 hidden = layer(hidden, lambda x, a=layer.self_attn, md=md: a.prefill(x, cos, sin, md))
         hidden = self.norm(hidden.index_select(0, sampling_positions))
+        if self.phase == "decode" and self.lm_head_greedy:
+            from sglang_neuron.models.qwen3_vl_moe import lm_head_greedy as lhg
+
+            if lhg.supports(hidden.shape[0], hidden.shape[1]):
+                # [B, 3]: the rank's max logit, its index and logsumexp (sampling.greedy_sharded_logits takes it)
+                from sglang_neuron.backend.stack import wrap_nki
+                from sglang_neuron.utils.hardware_config import get_logical_nc_config
+
+                return wrap_nki(lhg.lm_head_greedy)[get_logical_nc_config()](hidden, self.lm_head.weight)
         return self.lm_head(hidden)
 
     def get_kv_spec(self) -> KVSpec:
