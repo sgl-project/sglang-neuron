@@ -166,7 +166,11 @@ def _caller_refusal(frame) -> str:
     module = frame.f_globals.get("__name__", "")
     if module.startswith("torch._functorch."):
         return ""  # a graph AOTAutograd loaded from its cache: its wrapper calls the OutputCode itself
-    return f"the NEFF's OutputCode is called from {module}.{frame.f_code.co_name}"
+    if not module and "/torch/_functorch/_aot_autograd/codegen.py:codegen(" in frame.f_code.co_filename:
+        # the same wrapper, codegen'd by AOTAutograd (codegen.py execs its source in a globals dict of its own, with
+        # no __name__): what a graph restored from a dynamo precompile package calls
+        return ""
+    return f"the NEFF's OutputCode is called from {module}.{frame.f_code.co_name} ({frame.f_code.co_filename})"
 
 
 class _Observation:
