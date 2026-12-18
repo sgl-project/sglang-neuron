@@ -24,7 +24,8 @@ logger = logging.getLogger(__name__)
 
 
 def _int(server_args, name: str, default: int = 1) -> int:
-    return int(getattr(server_args, name, default) or default)
+    value = getattr(server_args, name, None)
+    return default if value is None else int(value)
 
 
 def _decode_hicache_opted_in(spec) -> bool:
@@ -64,7 +65,7 @@ def _storage_extra_config(server_args) -> dict:
         return {}
     try:
         config = json.loads(raw) if isinstance(raw, str) else dict(raw)
-    except ValueError:
+    except (ValueError, TypeError):
         return {}
     return config if isinstance(config, dict) else {}
 

@@ -123,7 +123,7 @@ class Qwen35DecodeRuntime(NeuronModelRuntime):
                     for p in layout.row_problems(self.model_graph.dims, int(b), state_slots=pool.physical_slots,
                                                  kv_slots=kv_slots)]
         if problems:
-            raise ValueError("the Qwen3.5 giga decode's seqs buckets (SGLANG_NEURON_NUM_SEQS_BUCKETS and "
+            raise ValueError("the Qwen3.5 giga decode's seqs buckets (--cuda-graph-bs-decode and "
                              f"--max-running-requests) {list(self.buckets.num_seqs_buckets)}: " + "; ".join(problems))
         self._q35_layout = layout
         self._q35_ladder()
@@ -388,8 +388,8 @@ class Qwen35PrefillRuntime(NeuronModelRuntime):
             self._init_paged(layout, max(buckets))
             return
         if len(buckets) != 1:
-            raise ValueError(f"the Qwen3.5 giga prefill serves one prompt length (SGLANG_NEURON_NUM_BATCHED_TOKENS_"
-                             f"BUCKETS with one value); the buckets are {buckets}")
+            raise ValueError(f"the Qwen3.5 giga prefill serves one prompt length (--chunked-prefill-size / "
+                             f"--cuda-graph-bs-prefill with one value); the buckets are {buckets}")
         self.seq_len = int(buckets[0])
         from .graph import CHUNK
 
