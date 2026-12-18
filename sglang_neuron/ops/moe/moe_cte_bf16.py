@@ -10,6 +10,7 @@ over only the blocks the routing filled (the mapping puts them first and counts 
 HYBRID_BLOCK-token blocks, each expert's intermediate split over the two cores of the logical NeuronCore. It suits a
 rank of few whole experts (expert parallelism), where most of the static kernel's blocks are empty."""
 
+import contextlib
 from typing import Optional
 
 import nki
@@ -93,8 +94,76 @@ def moe_experts_blockwise(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affi
 HYBRID_BLOCK = 256
 
 
+# SGLANG_NEURON_MOE_HYBRID_HWDGE=1: the hybrid kernel's expert weight loads (gate/up and down, one runtime expert
+# index each) on the hardware DMA queues instead of software DGE. The one-device profile at 2048 tokens / 8 local experts
+# shows 98% of its DMA packets on software DGE (GpSimd-driven) and the tensor engine 17% busy. The token gathers
+# (per-row indices) stay on software DGE, which they need. Exact: the same bytes land in the same tiles.
+HYBRID_HWDGE_ENV = "SGLANG_NEURON_MOE_HYBRID_HWDGE"
+_WEIGHT_LOADS = ("load_gate_up_proj_weights_shard_intermediate", "load_down_proj_weight_shard_intermediate_H_tile")
+
+
+class _HwdgeNisa:
+    """``nisa`` with dma_copy defaulting to hardware DGE while ``active`` (an explicit dge_mode is kept)."""
+
+    def __init__(self, nisa):
+        self._nisa, self.active, self.calls = nisa, 0, 0
+
+    def __getattr__(self, name):
+        return getattr(self._nisa, name)
+
+    def dma_copy(self, *args, **kwargs):
+        if self.active and kwargs.get("dge_mode") is None:
+            kwargs["dge_mode"] = self._nisa.dge_mode.hwdge
+            self.calls += 1
+        return self._nisa.dma_copy(*args, **kwargs)
+
+
+@contextlib.contextmanager
+def hybrid_weight_hwdge():
+    """While the hybrid kernel traces: its two weight-load functions issue their dma_copy on hardware DGE."""
+    import importlib
+    import os
+    import sys
+
+    if os.environ.get(HYBRID_HWDGE_ENV, "0") != "1":
+        yield
+        return
+    import nki.isa as nisa
+
+    mod = importlib.import_module("nkilib.core.moe.moe_cte.bwmm_shard_on_I")
+    proxy = _HwdgeNisa(nisa)
+    originals = {name: getattr(mod, name) for name in _WEIGHT_LOADS}
+
+    def scoped(fn):
+        def call(*args, **kwargs):
+            proxy.active += 1
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                proxy.active -= 1
+        return call
+
+    mod.nisa = proxy
+    for name, fn in originals.items():
+        setattr(mod, name, scoped(fn))
+    try:
+        yield
+    finally:
+        mod.nisa = nisa
+        for name, fn in originals.items():
+            setattr(mod, name, fn)
+        print(f"MoE hybrid hwdge traced: {proxy.calls} weight dma_copy -> hwdge", file=sys.stderr, flush=True)
+
+
 @nki.jit(mode="trace")
 def _moe_hybrid_bf16(conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
+                     token_position_to_id, block_to_expert):
+    with hybrid_weight_hwdge():
+        return _moe_hybrid_call(conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight,
+                                down_proj_weight, token_position_to_id, block_to_expert)
+
+
+def _moe_hybrid_call(conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
                      token_position_to_id, block_to_expert):
     return _nki_hybrid(
         conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
