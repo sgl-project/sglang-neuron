@@ -434,10 +434,14 @@ def _ar_tail(out, x16, ysb, accs, recv, my_rows, s, ar_mesh):
         cells.append(c)
     red = nl.ndarray((1, NR * P), dtype=out.dtype, buffer=nl.private_hbm, name="t1ar_dst")
     ncc.all_reduce(srcs=[src], dsts=[red], op=nl.add, replica_group=ncc.ReplicaGroup(cells))
-    rsb = nl.ndarray((NR, P), dtype=out.dtype, buffer=nl.sbuf)
-    nisa.dma_copy(dst=rsb, src=red.reshape((NR, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
-    ysum = nl.ndarray((NR, P), dtype=out.dtype, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=ysum, data1=x16[s * NR : (s + 1) * NR, :], data2=rsb, op=nl.add)
-    nisa.dma_copy(dst=out.reshape((H1, P))[s * NR : (s + 1) * NR, :], src=ysum, dge_mode=nisa.dge_mode.hwdge,
+    # the add runs on all 16 partitions (an 8-partition access must start 32-aligned; core 1's rows start at 8): the
+    # sum lands in this half's rows, the other rows (zeros + x) are never stored
+    rsb = nl.ndarray((H1, P), dtype=out.dtype, buffer=nl.sbuf)
+    nisa.memset(rsb, 0.0, engine=nisa.engine.gpsimd)
+    nisa.dma_copy(dst=rsb[s * NR : (s + 1) * NR, :], src=red.reshape((NR, P)), dge_mode=nisa.dge_mode.hwdge,
                   engine=nisa.engine.sync)
+    ysum = nl.ndarray((H1, P), dtype=out.dtype, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=ysum, data1=x16, data2=rsb, op=nl.add)
+    nisa.dma_copy(dst=out.reshape((H1, P))[s * NR : (s + 1) * NR, :], src=ysum[s * NR : (s + 1) * NR, :],
+                  dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
     return out
