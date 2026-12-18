@@ -61,6 +61,9 @@ XMODE = os.environ.get("QWEN3_VL_LOWC_T1_X", "q4")
 R4 = os.environ.get("QWEN3_VL_LOWC_T1_R4", "0") == "1"
 # QWEN3_VL_LOWC_T1_R4Z=1 (default on, with R4): zero the partial-logit PSUM rows before the router matmuls
 R4Z = os.environ.get("QWEN3_VL_LOWC_T1_R4Z", "1") == "1"
+# QWEN3_VL_LOWC_T1_R4V=1 (default on, with R4): the R4 constants (the nudge's fp32 copy, the 0/1 column's single-row
+# memsets at partitions 32, 64, 96) on Vector instead of GpSimd
+R4V = os.environ.get("QWEN3_VL_LOWC_T1_R4V", "1") == "1"
 # QWEN3_VL_LOWC_T1_N16=0: the norm's sum of squares from the transposed x (else from the loaded [16, 128] x, beside the
 # transpose)
 N16 = os.environ.get("QWEN3_VL_LOWC_T1_N16", "1") == "1"
@@ -165,11 +168,12 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None):
     nisa.tensor_scalar(dst=nud, data=i_e, op0=nl.multiply, operand0=-(2.0**-22), engine=nisa.engine.gpsimd)
     if R4:
         nudf = nl.ndarray((1, E), dtype=nl.float32, buffer=nl.sbuf)  # the nudge as the PE path rounds it (bf16)
-        nisa.tensor_copy(dst=nudf, src=nud, engine=nisa.engine.gpsimd)
+        r4e = nisa.engine.vector if R4V else nisa.engine.gpsimd
+        nisa.tensor_copy(dst=nudf, src=nud, engine=r4e)
         sel4 = nl.ndarray((3 * CW + 1, 1), dtype=nl.float32, buffer=nl.sbuf)  # 1 on rows 0, 32, 64, 96
-        nisa.memset(sel4, 0.0, engine=nisa.engine.gpsimd)
+        nisa.memset(sel4, 0.0, engine=r4e)
         for c in range(4):
-            nisa.memset(sel4[CW * c : CW * c + 1], 1.0, engine=nisa.engine.gpsimd)
+            nisa.memset(sel4[CW * c : CW * c + 1], 1.0, engine=r4e)
     one1 = nl.ndarray((1, 1), dtype=nl.bfloat16, buffer=nl.sbuf)
     nisa.memset(one1, 1.0, engine=nisa.engine.gpsimd)
     onef = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
