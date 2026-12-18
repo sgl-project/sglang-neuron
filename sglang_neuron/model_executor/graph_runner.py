@@ -182,6 +182,10 @@ class BucketConfig:
         tile = _lnc_degree() * P_MAX
         max_model_len = _round_up(max_model_len, tile)
         contexts = sorted({_round_up(max_model_len // q, tile) for q in ((4, 2, 1) if decode_context_ladder else (1,))})
+        # opt-in: more decode contexts (comma list of token counts, each rounded up to whole tiles), so a row runs a graph
+        # nearer its length; the decode attention reads the whole context of its graph
+        extra = [int(c) for c in os.environ.get(DECODE_CONTEXTS_ENV, "").split(",") if c.strip()]
+        contexts = sorted(set(contexts) | {_round_up(c, tile) for c in extra if 0 < c < max_model_len})
         if kv_shards > 1:
             from sglang_neuron.distributed.decode_context_parallel import decode_context
 
@@ -257,6 +261,7 @@ def decode_batch_buckets(listed, max_running_requests: int) -> List[int]:
 
 
 PREFILL_KV_TILE_ENV = "SGLANG_NEURON_PREFILL_KV_TILE"
+DECODE_CONTEXTS_ENV = "SGLANG_NEURON_DECODE_CONTEXTS"
 
 
 def prefill_kv_tile(bucket: int) -> int:

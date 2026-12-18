@@ -109,6 +109,7 @@ KNOBS: dict = {
     "SGLANG_NEURON_MOE_HYBRID_HWDGE": DEBUG,
     # the prior-KV segment tile of a prefill bucket that is not a supported tile (graph_runner.prefill_kv_tile)
     "SGLANG_NEURON_PREFILL_KV_TILE": DEBUG,
+    "SGLANG_NEURON_DECODE_CONTEXTS": DEBUG,
     "SGLANG_NEURON_CC_EXTRA_DECODE": DEBUG,
     "SGLANG_NEURON_PROFILE_DIR": DEBUG,
     "SGLANG_NEURON_PROFILE_RANKS": DEBUG,
