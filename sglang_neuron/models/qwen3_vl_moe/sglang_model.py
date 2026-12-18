@@ -132,8 +132,8 @@ class FusedExpertsMoE(SparseMoE):
 
         set_weight_loader(self.gate_up_weight, SafetensorsWeightLoader(transform=gate_up))
         set_weight_loader(self.down_weight, SafetensorsWeightLoader(transform=down))
-        self.lowc = (not self.prefill and os.environ.get(FUSED_ENV, "0") == "1"
-                     and os.environ.get(LOWC_ENV, "0") == "1")
+        # both graphs declare the packed copy (they share one device copy of the weights); only the decode reads it
+        self.lowc = os.environ.get(FUSED_ENV, "0") == "1" and os.environ.get(LOWC_ENV, "0") == "1"
         if self.lowc:
             from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import pack_expert_weights
 
