@@ -32,6 +32,12 @@ PROFILE_ENV = "QWEN3_VL_VISION_PROFILE"
 # (one collective a layer instead of two all-reduces), the attention runs in torch (fp32 softmax), and the merged rows
 # are all-gathered once at the end. The host uploads only the rank's rows.
 SP_ENV = "QWEN3_VL_VISION_SP"
+# QWEN3_VL_VISION_EARLY=1: each rank runs a new request's image through the tower as the scheduler takes the request in
+# (right after process_input_requests), not when its prefill launches: the tower runs on the device while the host
+# schedules and builds the prefill. Every rank takes the same requests at the same point of its loop, so the ranks
+# still run the same programs in the same order. The rows stay cached for the prefill (EARLY_CACHE_ENTRIES images).
+EARLY_ENV = "QWEN3_VL_VISION_EARLY"
+EARLY_CACHE_ENTRIES = 32
 # the image processor's normalization (Qwen3-VL's preprocessor_config: image_mean = image_std = 0.5 per channel), for
 # uint8 features (sglang_patches/qwen3_vl_image_size.py, QWEN3_VL_PIXELS_U8)
 U8_NORM = (0.5, 0.5)
@@ -257,6 +263,37 @@ class VisionEncoder:
             out[-1, :1].cpu()
             logger.info("[neuron] Qwen3-VL vision tower: %.2f ms (upload + graph)", (time.perf_counter() - t0) * 1e3)
         return out
+
+    def run_waiting(self, scheduler) -> None:
+        """Run the tower for the images of the scheduler's waiting requests not run yet (QWEN3_VL_VISION_EARLY)."""
+        for req in getattr(scheduler, "waiting_queue", None) or ():
+            mm = getattr(req, "multimodal_inputs", None)
+            if mm is None or getattr(req, "_neuron_vision_early", False):
+                continue
+            req._neuron_vision_early = True
+            for item in image_items(mm):
+                if getattr(item, "feature", None) is not None and getattr(item, "hash", None) is not None:
+                    self.rows_for(item)
+
+    def install_early(self) -> None:
+        """Hook the scheduler's request intake (QWEN3_VL_VISION_EARLY=1) so this encoder runs new images there."""
+        from sglang.srt.managers.scheduler import Scheduler
+
+        global CACHE_ENTRIES
+        CACHE_ENTRIES = max(CACHE_ENTRIES, EARLY_CACHE_ENTRIES)
+        original = Scheduler.process_input_requests
+        if getattr(original, "_neuron_vision_early", False):
+            return
+        encoder = self
+
+        def process_input_requests(scheduler, *args, **kwargs):
+            out = original(scheduler, *args, **kwargs)
+            encoder.run_waiting(scheduler)
+            return out
+
+        process_input_requests._neuron_vision_early = True
+        Scheduler.process_input_requests = process_input_requests
+        logger.info("Qwen3-VL vision tower: new images run at request intake (%s=1)", EARLY_ENV)
 
     def zeros(self) -> torch.Tensor:
         """A text-only prefill's rows: every index points at a zero row."""

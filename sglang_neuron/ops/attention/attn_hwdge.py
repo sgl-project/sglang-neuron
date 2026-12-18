@@ -158,6 +158,42 @@ def pe_k_transpose():
         mod._compute_tile_params = orig
 
 
+def nosplit_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_NOSPLIT=<n>: for decode batches of at most n, attention_tkg does not shard the prior over the
+    two physical cores of an LNC2 core; each core attends over the whole prior itself. Sharded, the cores trade their
+    softmax max/sum and then their partial outputs (two sendrecvs and the online-softmax rescale): in the 1-stream
+    decode profile that is ~6 us a layer from the PV matmul to the stored output, against ~1-2 us for doing the other
+    half of the QK / exp / PV work on each core. Exact up to the order of the softmax sum."""
+    return _nosplit_max_batch() > 0
+
+
+def _nosplit_max_batch() -> int:
+    try:
+        return int(os.environ.get("QWEN3_VL_MOE_ATTN_NOSPLIT", "0"))
+    except ValueError:
+        return 0
+
+
+@contextlib.contextmanager
+def no_sprior_split():
+    import importlib
+
+    mod = importlib.import_module("nkilib.core.attention.attention_tkg")
+    orig = mod.is_s_prior_sharded
+
+    def patched(bs, *args, **kwargs):
+        if bs <= _nosplit_max_batch():
+            print(f"KMM attention prior unsharded over the LNC at bs={bs}", file=sys.stderr, flush=True)
+            return False
+        return orig(bs, *args, **kwargs)
+
+    mod.is_s_prior_sharded = patched
+    try:
+        yield
+    finally:
+        mod.is_s_prior_sharded = orig
+
+
 def rsqrt_pool_enabled() -> bool:
     """QWEN3_VL_MOE_ATTN_RSQRT_POOL=1: the rsqrt of the attention block's input norm (rmsnorm_tkg) and of its q/k norm
     runs as data * scale + bias on Vector, then rsqrt on GpSimd, not as a Scalar activation. With the MoE's rsqrt on
@@ -214,6 +250,8 @@ def maybe():
     stack = contextlib.ExitStack()
     if pe_k_transpose_enabled():
         stack.enter_context(pe_k_transpose())
+    if nosplit_enabled():
+        stack.enter_context(no_sprior_split())
     if norm_dma_enabled():
         stack.enter_context(norm_dma_load())
     if icol_enabled():

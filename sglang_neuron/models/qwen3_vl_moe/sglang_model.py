@@ -496,6 +496,10 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         super().warmup_all()
         if self.graphs == "prefill":
             self.sgl_model.vision.compile(self.compiler_args)
+            from sglang_neuron.models.qwen3_vl_moe import vision
+
+            if os.environ.get(vision.EARLY_ENV, "0") == "1":
+                self.sgl_model.vision.install_early()
 
 
 class Qwen3VLMoeForConditionalGeneration(Qwen3MoeForCausalLM):
