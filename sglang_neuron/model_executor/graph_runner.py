@@ -1107,7 +1107,13 @@ class NeuronModelRuntime:
             if md.is_prefill:
                 window_hosts.append(hybrid_swa.window_blocks(self.window_pool, block_table, self.block_size))
         dcp_keys = [] if bounds is None else [key for key in bounds if key[0] != "start_blocks"]
-        uploaded = upload_many(hosts + window_hosts + [bounds[key] for key in dcp_keys], dev)
+        # a subclass's own per-step host inputs of a decode (decode_extra_hosts), in the same upload
+        extra = self.decode_extra_hosts(md, bucket, n) if not md.is_prefill else {}
+        extra_d = None
+        uploaded = upload_many(hosts + window_hosts + [bounds[key] for key in dcp_keys] + list(extra.values()), dev)
+        if extra:
+            extra_d = dict(zip(extra, uploaded[len(uploaded) - len(extra):]))
+            uploaded = uploaded[:len(uploaded) - len(extra)]
         dcp_d = dict(zip(dcp_keys, uploaded[len(hosts) + len(window_hosts):]))
         window_d = uploaded[len(hosts):len(hosts) + len(window_hosts)]
         uploaded = uploaded[:len(hosts)]
@@ -1187,7 +1193,14 @@ class NeuronModelRuntime:
 
         if self.sampler_mode in DRAWING_MODES:
             out.update(self._sampling_inputs(md, n, padded_reqs, temperatures, seeds, dev, filters))
+        if extra_d:  # last, where a subclass adding its own upload puts them: the same argument order
+            out.update(extra_d)
         return out
+
+    def decode_extra_hosts(self, md, bucket: int, n: int) -> dict:
+        """A subclass's per-step decode inputs as host tensors (graph argument name -> tensor), uploaded with the
+        step's own inputs in one upload_many; none here."""
+        return {}
 
     def _sampling_inputs(self, md, n: int, rows: int, temperatures, seeds, dev, filters=None) -> dict:
         """Per-row inputs of the sampled device modes, padded to the graph's rows.

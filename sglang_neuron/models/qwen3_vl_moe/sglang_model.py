@@ -485,12 +485,23 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             mrope_d, index_d = upload_many([mrope_t, index], neuron_device())
             out.update(mrope_positions=mrope_d, vision_rows=encoder.zeros() if rows is None else rows,
                        vision_index=index_d)
-        else:
-            rope = torch.zeros(bucket, dtype=torch.long)
-            shifted = getattr(md, "vl_rope", None)
-            rope[:n] = positions if shifted is None else shifted
-            (out["rope_positions"],) = upload_many([rope], neuron_device())
+        elif "rope_positions" not in out:
+            (out["rope_positions"],) = upload_many([self._decode_rope(md, bucket, n)], neuron_device())
         return out
+
+    def _decode_rope(self, md, bucket, n):
+        """A decode's RoPE positions padded to the bucket: SGLang's M-RoPE-shifted position, else the text position."""
+        rope = torch.zeros(bucket, dtype=torch.long)
+        shifted = getattr(md, "vl_rope", None)
+        rope[:n] = md.positions[:n].to("cpu", torch.long) if shifted is None else shifted
+        return rope
+
+    def decode_extra_hosts(self, md, bucket, n):
+        # QWEN3_VL_ROPE_ONE_UPLOAD=1: the decode's RoPE positions go up with the step's other inputs (one upload_many
+        # a step, not two)
+        if os.environ.get("QWEN3_VL_ROPE_ONE_UPLOAD", "0") != "1":
+            return {}
+        return {"rope_positions": self._decode_rope(md, bucket, n)}
 
     def warmup_all(self):
         super().warmup_all()
