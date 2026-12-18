@@ -222,10 +222,15 @@ class NeuronMHATokenToKVPool(KVCache):
 
     def zero_pages(self, page_ids) -> None:
         """Zero pages ``page_ids`` (blocks of this rank) of every layer's K and V: the allocator's zero-page contract on
-        free (the module docstring). Pages outside the pool are refused."""
+        free (the module docstring). Pages outside the pool are refused. The ids are the allocator's pages: for the
+        hybrid SWA pool's window pool under DCP on the full layers alone, each holds ``allocator_page_blocks`` blocks
+        (page p is blocks [p x D, p x D + D), sglang_patches.dcp_window_pool), all of which are zeroed."""
         ids = sorted({int(p) for p in (page_ids.tolist() if hasattr(page_ids, "tolist") else page_ids)})
         if not ids:
             return
+        blocks = int(getattr(self, "allocator_page_blocks", 1))
+        if self.dcp is None and blocks > 1:
+            ids = [p * blocks + k for p in ids for k in range(blocks)]
         if ids[0] < 0 or ids[-1] >= self.num_blocks:
             raise ValueError(f"pages {ids} are outside this KV pool's {self.num_blocks} pages")
         self._fill_pages(ids)
