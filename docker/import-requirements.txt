@@ -5,3 +5,8 @@
 # containers carry torch's CPU build, and xgrammar requires it on x86_64 only, so on arm64 nothing else installs it.
 # The version is the one the CUDA torch of the SDK 2.33 container brought.
 triton==3.8.0
+# Mooncake's transfer engine, for a PD KV transfer over EFA with SGLang's Mooncake backend (SGLang imports
+# mooncake.engine for --disaggregation-transfer-backend mooncake), the non-CUDA build: 0.3.14, a release whose EFA
+# transport registers Neuron device memory in large pages and selects the device's local NICs
+# (MC_EFA_NIC_SELECTION=local).
+mooncake-transfer-engine-non-cuda==0.3.14
