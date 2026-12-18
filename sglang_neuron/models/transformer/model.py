@@ -180,8 +180,8 @@ class Attention(nn.Module):
                 norm_eps=self.norm_eps, cos=cos.t().unsqueeze(-1).contiguous(),
                 sin=sin.t().unsqueeze(-1).contiguous(), k_cache=self.k_cache, v_cache=self.v_cache, inputs=one,
                 softmax_scale=self.scaling)
-            red = neuron_collectives.all_reduce(self.attn_tp_group, part)
-            return red[0:1] + red[1:2]
+            # [2, H]: the caller adds the two rows (DecoderLayer, or the MoE kernel with its residual add)
+            return neuron_collectives.all_reduce(self.attn_tp_group, part)
         out = attention_decode_paged(
             x.unsqueeze(1),
             rms_gamma=None if norm is None else norm.weight.reshape(1, -1),
@@ -253,7 +253,10 @@ class DecoderLayer(nn.Module):
         if self.post_self_attn_layernorm is not None:
             h = self.post_self_attn_layernorm(h)
         fuses = getattr(self.mlp, "fuses_residual", None)
-        if fuses is not None and self.post_mlp_layernorm is None and fuses(x):
+        fused = fuses is not None and self.post_mlp_layernorm is None and fuses(x)
+        if h.shape[0] == 2 * x.shape[0] and not fused:
+            h = h[: x.shape[0]] + h[x.shape[0]:]  # QWEN3_VL_MOE_ATTN_HEADSPLIT's two rows
+        if fused:
             # the MLP kernel adds the residual and normalizes itself (QWEN3_VL_MOE_T1_RESID)
             h, x = self.mlp.residual_forward(x, h)
             if h is None:  # the kernel also did the all-reduce and the layer's last add (QWEN3_VL_MOE_T1_AR)

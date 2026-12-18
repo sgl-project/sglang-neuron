@@ -144,7 +144,17 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None):
         xr16 = nl.ndarray((H1, P), dtype=x.dtype, buffer=nl.sbuf)
         h16 = nl.ndarray((H1, P), dtype=h.dtype, buffer=nl.sbuf)
         nisa.dma_copy(dst=xr16, src=x.reshape((H1, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
-        nisa.dma_copy(dst=h16, src=h.reshape((H1, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
+        if h.shape[0] == 2:
+            # h [2, H]: the two per-core rows of an all-reduced attention output (QWEN3_VL_MOE_ATTN_HEADSPLIT), added
+            # here (bf16 round of their sum, as the graph's add) instead of in the graph
+            h16b = nl.ndarray((H1, P), dtype=h.dtype, buffer=nl.sbuf)
+            nisa.dma_copy(dst=h16b, src=h.reshape((2 * H1, P))[0:H1, :], dge_mode=nisa.dge_mode.hwdge,
+                          engine=nisa.engine.scalar)
+            nisa.dma_copy(dst=h16, src=h.reshape((2 * H1, P))[H1 : 2 * H1, :], dge_mode=nisa.dge_mode.hwdge,
+                          engine=nisa.engine.sync)
+            nisa.tensor_tensor(dst=h16, data1=h16b, data2=h16, op=nl.add)
+        else:
+            nisa.dma_copy(dst=h16, src=h.reshape((H1, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
         nisa.tensor_tensor(dst=x16, data1=xr16, data2=h16, op=nl.add)
         xo = nl.ndarray((T, H), dtype=x.dtype, buffer=nl.shared_hbm)
     g16 = nl.ndarray((H1, P), dtype=gamma.dtype, buffer=nl.sbuf)
