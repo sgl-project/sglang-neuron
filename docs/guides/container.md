@@ -13,6 +13,8 @@ public.ecr.aws/neuron/pytorch-inference-sglang-neuron:<tag>
 - SGLang, with its runtime dependencies and SGLang Diffusion's packages;
 - the SGLang-Neuron plugin, installed in the image's Python;
 - the Neuron SDK release the plugin is pinned to: the compiler, the runtime, torch and torch-neuronx;
+- Mooncake's transfer engine (`mooncake-transfer-engine-non-cuda` 0.3.14), for SGLang's Mooncake transfer backend over
+  EFA;
 - NIXL, built with the patches prefill/decode serving needs (this repository's `patches/nixl/` has the patches and
   `docker/nixl-notice.md` their notice).
 
