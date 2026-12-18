@@ -494,6 +494,9 @@ header reaches both halves too, and every server that `/server_info`, `/flush_ca
 without it gets their 401). The balancer checks no key itself. `--trace-file` appends one JSON line per run of a
 request, its milestones and picks (the `Trace` docstring in the module lists the fields).
 
+The [hardware-independent balancer tests](../../tests/README.md) exercise retries, client disconnects and request
+cleanup using local HTTP stand-ins for both servers, without SGLang or Neuron devices.
+
 ### Other front ends
 
 This repository validates this balancer only, not SGLang's own router. Another front end must put
