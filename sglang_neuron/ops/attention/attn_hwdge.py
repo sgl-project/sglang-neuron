@@ -39,6 +39,23 @@ class _NisaHwdge:
             self.calls += 1
         return self._nisa.dma_copy(*args, **kwargs)
 
+    def sendrecv(self, *args, **kwargs):
+        # QWEN3_VL_MOE_ATTN_QKV_SB2SB=1: qkv_tkg's cross-core partial-sum exchange ([B, 512] bf16, 1 KB a partition at
+        # one token) over the GpSimd SBUF-to-SBUF path instead of a DMA queue; ~2 us in the 1-stream profile, against
+        # ~0.5 us for the attention kernel's GpSimd exchanges
+        if (self._tag == "qkv_tkg" and os.environ.get("QWEN3_VL_MOE_ATTN_QKV_SB2SB", "0") == "1"
+                and kwargs.get("dma_engine") is None):
+            src = kwargs.get("src", args[0] if args else None)
+            nbytes = 1
+            for s in src.shape[1:]:
+                nbytes *= s
+            nbytes *= 2 if "16" in str(src.dtype) else 4
+            if nbytes <= 1024:
+                kwargs["dma_engine"] = self._nisa.dma_engine.gpsimd_dma
+                print(f"KMM attention qkv sendrecv on GpSimd SB2SB ({tuple(src.shape)} {src.dtype})", file=sys.stderr,
+                      flush=True)
+        return self._nisa.sendrecv(*args, **kwargs)
+
 
 @contextlib.contextmanager
 def hwdge_weight_loads():
