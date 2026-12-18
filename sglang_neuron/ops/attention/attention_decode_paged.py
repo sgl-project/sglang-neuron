@@ -93,11 +93,104 @@ def _attention_block_tkg(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin,
         X, xs = _residual_in_sbuf(X, resid)
     wout = _wout_early(W_out, q_norm.shape[-1] if q_norm is not None else V_cache.shape[-1]) \
         if wout_early_enabled() else contextlib.nullcontext()
-    with attn_hwdge.maybe(), qk_row, blk, wout:
+    qkvw = _qkvw_early(W_qkv) if qkvw_early_enabled() else contextlib.nullcontext()
+    with attn_hwdge.maybe(), qk_row, blk, wout, qkvw:
         res = _attention_block_tkg_call(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table,
                                          K_cache, V_cache, attention_mask, kv_cache_update_idx, pos_ids,
                                          max_context_len, softmax_scale, W_out, rms_gamma, rms_eps, qk_norm)
     return res if xs is None else (*res, xs)
+
+
+def qkvw_early_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_QKVW_EARLY=1: this core's QKV weight shard loads into its own SBUF at the kernel's start.
+
+    Why: in the 1-stream profiles (plugins e77fda0, 4f339bb) qkv_tkg's weight load (1 MB a core, [128, 8, 512]) waits
+    on the input RMSNorm's matmul (its SBUF reuses the norm's), so it starts ~4 us into the kernel and the QKV matmuls
+    and the cores' exchange of the QKV partials wait for it (~3.5-4 us a layer); nothing in it depends on x."""
+    import os
+
+    return os.environ.get("QWEN3_VL_MOE_ATTN_QKVW_EARLY", "0") == "1"
+
+
+@contextlib.contextmanager
+def _qkvw_early(W_qkv):
+    """While attention_block_tkg traces: W_qkv's shard of this core [128, H / 128 / nc, I] is loaded here, first in
+    program order (two halves on the Sync and Scalar queues), and qkv_tkg's weight tile is that tensor (its own load
+    of it is skipped). Only for one I block and one H block a core; anything else keeps qkv_tkg's own load."""
+    import importlib
+
+    import nki.isa as nisa
+    import nki.language as nl
+    from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
+
+    qm = importlib.import_module("nkilib.core.qkv.qkv_tkg")
+    _, nc, s = get_verified_program_sharding_info("attn_qkvw", (0, 1))
+    H, I = W_qkv.shape
+    P = nl.tile_size.pmax
+    h1s = H // P // nc
+    nt = qm.NUM_TILES_PER_H_BLOCK
+    if h1s > nt:
+        yield
+        return
+    pre = nl.ndarray((P, 1, nt, I), dtype=W_qkv.dtype, buffer=nl.sbuf)
+    src = W_qkv.reshape((nc, P, h1s, I)).select(dim=0, index=s)
+    half = max(1, h1s // 2)
+    for j0, eng in ((0, nisa.engine.sync), (half, nisa.engine.scalar)):
+        j1 = h1s if j0 else half
+        if j1 > j0:
+            nisa.dma_copy(dst=pre.select(dim=1, index=0).slice(dim=1, start=j0, end=j1),
+                          src=src.slice(dim=1, start=j0, end=j1), dge_mode=nisa.dge_mode.hwdge, engine=eng)
+    state = {"pending": False, "used": 0}
+
+    class _Sbm:
+        def __init__(self, sbm):
+            self._sbm = sbm
+
+        def __getattr__(self, name):
+            return getattr(self._sbm, name)
+
+        def alloc_stack(self, shape, *args, name=None, **kwargs):
+            if (str(name or "").startswith("qkv_w_sb_block_") and tuple(shape) == (P, 1, nt, I)
+                    and kwargs.get("dtype", args[0] if args else None) == W_qkv.dtype):
+                state["pending"] = True
+                state["used"] += 1
+                return pre
+            return self._sbm.alloc_stack(shape, *args, name=name, **kwargs)
+
+    class _Nisa:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def dma_copy(self, *args, **kwargs):
+            dst = kwargs.get("dst", args[0] if args else None)
+            if state["pending"] and dst is not None and tuple(dst.shape) == (P, h1s, I):
+                state["pending"] = False
+                return None
+            return self._inner.dma_copy(*args, **kwargs)
+
+    fns = {n: getattr(qm, n) for n in ("_qkv_projection_I_column_tiled", "_qkv_projection_H_column_tiled")
+           if hasattr(qm, n)}
+
+    def wrap(fn):
+        def f(hidden_sb, qkv_w_hbm, qkv_out_sb, cfg, i_block_idx, sbm, *a, **k):
+            return fn(hidden_sb, qkv_w_hbm, qkv_out_sb, cfg, i_block_idx, _Sbm(sbm), *a, **k)
+        return f
+
+    nisa0 = qm.nisa
+    qm.nisa = _Nisa(nisa0)
+    for n, fn in fns.items():
+        setattr(qm, n, wrap(fn))
+    try:
+        yield
+    finally:
+        qm.nisa = nisa0
+        for n, fn in fns.items():
+            setattr(qm, n, fn)
+    print(f"KMM attention QKV weights early: {state['used']} weight tile(s) from the preload", file=sys.stderr,
+          flush=True)
 
 
 def wout_early_enabled() -> bool:
