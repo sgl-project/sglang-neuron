@@ -227,6 +227,11 @@ def one_exchange_finalize():
                 and cfg.out_in_sb and atp.n_d_tiles == 1 and atp.n_bsq_tiles == 1 and atp.bs_n_prgs == 1
                 and atp.bs_full * atp.s_active_qh == S and atp.bs_full <= _one_exchange_max_batch()
                 and not atp.max_negated):
+            print("KMM attention one-exchange skipped: " + str(dict(
+                sharded=atp.sprior_n_prgs, sink=sink is not None, cp=cp_softmax_stats_out is not None,
+                dbg=DBG_TENSORS is not None, out_in_sb=cfg.out_in_sb, d_tiles=atp.n_d_tiles, bsq=atp.n_bsq_tiles,
+                bs_prgs=atp.bs_n_prgs, bs_full=atp.bs_full, s_active_qh=atp.s_active_qh, S=S,
+                max_negated=atp.max_negated)), file=sys.stderr, flush=True)
             return orig(sink, out, atp, cfg, TC, sbm, bufs, btc, cp_softmax_stats_out=cp_softmax_stats_out,
                         DBG_TENSORS=DBG_TENSORS)
         print(f"KMM attention one-exchange finalize at bs={atp.bs_full} (s_active_bqh={S})", file=sys.stderr,
