@@ -18,6 +18,9 @@ ARCHITECTURE = "Qwen3VLMoeForConditionalGeneration"
 PATCH = 16
 # QWEN3_VL_MM_PROFILE=1: log each image request's tokenizer-side processing time, with cProfile for calls 4 to 6
 MM_PROFILE_ENV = "QWEN3_VL_MM_PROFILE"
+# QWEN3_VL_PIXELS_BF16=1: the tokenizer process casts pixel_values to bf16 (the tower's dtype), so the scheduler's
+# vision call uploads them without a host cast and the IPC carries half the bytes (the same cast, so exact)
+PIXELS_BF16_ENV = "QWEN3_VL_PIXELS_BF16"
 _SUBCLASSES = {}
 
 
@@ -81,6 +84,22 @@ def _resizing_subclass(base):
                             logger.info("[neuron] MMPROF %s", line[:220])
 
         FixedSizeImageProcessor.process_mm_data_async = process_mm_data_async
+
+    if os.environ.get(PIXELS_BF16_ENV, "0") == "1":
+        import torch
+
+        inner_process = FixedSizeImageProcessor.process_mm_data_async
+
+        async def process_bf16(self, *args, **kwargs):
+            out = await inner_process(self, *args, **kwargs)
+            items = out.get("mm_items") if isinstance(out, dict) else getattr(out, "mm_items", None)
+            for item in items or ():
+                feature = getattr(item, "feature", None)
+                if isinstance(feature, torch.Tensor) and feature.dtype == torch.float32:
+                    item.feature = feature.to(torch.bfloat16)
+            return out
+
+        FixedSizeImageProcessor.process_mm_data_async = process_bf16
 
     FixedSizeImageProcessor.__name__ = base.__name__
     FixedSizeImageProcessor.__qualname__ = base.__qualname__
