@@ -40,21 +40,22 @@ class _NisaHwdge:
         return self._nisa.dma_copy(*args, **kwargs)
 
     def sendrecv(self, *args, **kwargs):
-        # QWEN3_VL_MOE_ATTN_QKV_SB2SB=1: qkv_tkg's cross-core partial-sum exchange ([B, 512] bf16, 1 KB a partition at
-        # one token) over the GpSimd SBUF-to-SBUF path instead of a DMA queue; ~2 us in the 1-stream profile, against
-        # ~0.5 us for the attention kernel's GpSimd exchanges
-        if (self._tag == "qkv_tkg" and os.environ.get("QWEN3_VL_MOE_ATTN_QKV_SB2SB", "0") == "1"
-                and kwargs.get("dma_engine") is None):
-            src = kwargs.get("src", args[0] if args else None)
-            nbytes = 1
-            for s in src.shape[1:]:
-                nbytes *= s
-            nbytes *= 2 if "16" in str(src.dtype) else 4
-            if nbytes <= 1024:
-                kwargs["dma_engine"] = self._nisa.dma_engine.gpsimd_dma
-                print(f"KMM attention qkv sendrecv on GpSimd SB2SB ({tuple(src.shape)} {src.dtype})", file=sys.stderr,
-                      flush=True)
-        return self._nisa.sendrecv(*args, **kwargs)
+        # QWEN3_VL_MOE_ATTN_QKV_SB2SB=1: qkv_tkg's cross-core partial-sum exchange ([B, 512] bf16 at one token) over
+        # the GpSimd SBUF-to-SBUF path instead of a DMA queue, in pieces of at most 512 bytes a partition (its limit
+        # for 16-bit data); ~2 us in the 1-stream profile, against ~0.5 us for the attention kernel's GpSimd exchanges
+        if not (self._tag == "qkv_tkg" and os.environ.get("QWEN3_VL_MOE_ATTN_QKV_SB2SB", "0") == "1"
+                and kwargs.get("dma_engine") is None and not args):
+            return self._nisa.sendrecv(*args, **kwargs)
+        src, dst = kwargs.pop("src"), kwargs.pop("dst")
+        esize = 2 if "16" in str(src.dtype) else 4
+        cols = src.shape[1]
+        piece = max(1, (512 if esize == 2 else 1024) // esize)
+        print(f"KMM attention qkv sendrecv on GpSimd SB2SB ({tuple(src.shape)} {src.dtype}) in "
+              f"{(cols + piece - 1) // piece} piece(s)", file=sys.stderr, flush=True)
+        for a in range(0, cols, piece):
+            b = min(cols, a + piece)
+            self._nisa.sendrecv(src=src[:, a:b], dst=dst[:, a:b], dma_engine=self._nisa.dma_engine.gpsimd_dma,
+                                **kwargs)
 
 
 @contextlib.contextmanager
