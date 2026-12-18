@@ -6,6 +6,7 @@ One Dockerfile builds two images from the same commit:
   Neuron SDK 2.34.1 container (by digest)
   + SGLang at the pinned commit, its runtime dependencies, torchvision (CPU)
   + SGLang Diffusion's packages (docker/diffusion-requirements.txt)
+  + Mooncake's transfer engine 0.3.14, non-CUDA build (docker/import-requirements.txt)
   + sglang_neuron
   + NIXL 1.5.0 with patches/nixl
   + the repository's public part in /opt/sglang-neuron           -> public  (the image that serves)
@@ -121,7 +122,7 @@ sha256 (`docker/requirements-lock.txt`, `docker/torchvision-lock.txt`, `docker/q
 dependency list is its GPU stack (a CUDA torch, FlashInfer, its CUDA kernels), so the image installs SGLang without
 dependencies and locks the list SGLang gives for platforms with their own torch
 (`tools/sglang_runtime_requirements.py`), the packages SGLang imports without naming them
-(`docker/import-requirements.txt`: triton) and SGLang Diffusion's packages (`docker/diffusion-requirements.txt`), so the
+(`docker/import-requirements.txt`: triton, and Mooncake's transfer engine for SGLang's Mooncake PD backend) and SGLang Diffusion's packages (`docker/diffusion-requirements.txt`), so the
 public image serves SGLang Diffusion's models too; the QA lock adds the QA image's requirements
 (`docker/qa-requirements.txt`). The locks are generated, never edited:
 
