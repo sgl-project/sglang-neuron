@@ -255,14 +255,24 @@ class FusedBlockMoE(FusedExpertsMoE):
                 and int(os.environ.get(LOWC_MIN_ENV, "8")) <= 1 and self.top_k == 8 and self.norm_topk_prob)
 
     def residual_forward(self, x, h):
-        """(all-reduced block output, x + h): the kernel adds the residual h itself (fuses_residual)."""
+        """(all-reduced block output, x + h): the kernel adds the residual h itself (fuses_residual). With
+        QWEN3_VL_MOE_T1_AR=1 at LNC2: (None, the layer's output), the kernel doing the all-reduce and the add too."""
         from sglang_neuron.backend.stack import wrap_nki
         from sglang_neuron.models.qwen3_vl_moe.moe_lowc_t1 import moe_lowc_t1
         from sglang_neuron.parallel import collectives as neuron_collectives
         from sglang_neuron.utils.hardware_config import get_logical_nc_config
 
-        out, xs = wrap_nki(moe_lowc_t1)[get_logical_nc_config()](
-            x, self.norm.weight.reshape(1, -1), self.router_weight, self.lowc_weight, eps=self.norm.eps, h=h)
+        from sglang_neuron.models.qwen3_vl_moe.moe_lowc_t1 import ar_enabled
+
+        kernel = wrap_nki(moe_lowc_t1)[get_logical_nc_config()]
+        args = (x, self.norm.weight.reshape(1, -1), self.router_weight, self.lowc_weight)
+        if ar_enabled() and get_logical_nc_config() == 2 and self.attn_tp_group.world_size > 1:
+            from sglang_neuron.backend import stack
+
+            # the kernel also all-reduces over the TP group and adds the residual: (None, the layer's output)
+            mesh = tuple(tuple(r for r in cell) for cell in stack.resolve_full_mesh(self.attn_tp_group))
+            return None, kernel(*args, eps=self.norm.eps, h=h, ar_mesh=mesh)
+        out, xs = kernel(*args, eps=self.norm.eps, h=h)
         return neuron_collectives.all_reduce(self.attn_tp_group, out.to(x.dtype)), xs
 
     def forward(self, x, real=None):

@@ -219,6 +219,8 @@ class DecoderLayer(nn.Module):
         if fuses is not None and self.post_mlp_layernorm is None and fuses(x):
             # the MLP kernel adds the residual and normalizes itself (QWEN3_VL_MOE_T1_RESID)
             h, x = self.mlp.residual_forward(x, h)
+            if h is None:  # the kernel also did the all-reduce and the layer's last add (QWEN3_VL_MOE_T1_AR)
+                return (x, None) if defer else x
             return (x, h) if defer else x + h
         x = x + h
         h = self.mlp(self.post_attention_layernorm(x))

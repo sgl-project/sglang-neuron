@@ -30,6 +30,7 @@ import os
 
 import nki
 import nki.isa as nisa
+import nki.collectives as ncc
 import nki.language as nl
 
 from nkilib.core.utils.kernel_assert import kernel_assert
@@ -82,6 +83,13 @@ def resid_enabled() -> bool:
     return os.environ.get("QWEN3_VL_MOE_T1_RESID", "0") == "1"
 
 
+def ar_enabled() -> bool:
+    """QWEN3_VL_MOE_T1_AR=1 (LNC2, q4 exchange, OUT_BF16): the kernel also does the block's all-reduce over the TP
+    group (each core its H half, nki.collectives on private HBM) and the residual add after it, returning the layer's
+    output, so the decode graph has no all-reduce of its own after the MoE block (attention's stays in the graph)."""
+    return os.environ.get("QWEN3_VL_MOE_T1_AR", "0") == "1"
+
+
 def _wdma(dst, src, q):
     kw = dict(oob_mode=nisa.oob_mode.skip) if OOB else {}
     if q == "p":
@@ -92,10 +100,12 @@ def _wdma(dst, src, q):
 
 
 @nki.jit
-def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None):
+def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None):
     """x [1, H] bf16 (pre-norm), gamma [1, H], router_w [H, E] bf16, w_all [E, 128, H / 128 * 2I + H / 2] bf16
     (pack_expert_weights). Returns the fp32 partial [1, H] (x's dtype with QWEN3_VL_MOE_T1_OUT_BF16=1 at LNC2). With
-    ``h`` [1, H] (resid_enabled): the block's input is x + h, and the kernel returns (partial, x + h)."""
+    ``h`` [1, H] (resid_enabled): the block's input is x + h, and the kernel returns (partial, x + h). With ``ar_mesh``
+    (ar_enabled; every TP group's ranks as a tuple of tuples, since a ReplicaGroup cannot cross into the trace): the
+    layer's output, x (+ h) + the block output all-reduced over the group, in x's dtype."""
     T, H = x.shape
     E = router_w.shape[1]
     H1 = H // P
@@ -105,6 +115,8 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None):
     WC = GU + H // 2
     kernel_assert(T == 1 and E == P and H == 4 * OCH and W <= P and GU == H1 * W, "need T == 1, E == 128, H == 2048")
     _, nc, s = get_verified_program_sharding_info("moe_lowc_t1", (0, 1))
+    AR = ar_mesh is not None
+    kernel_assert(not AR or (nc == 2 and OUT16 and XMODE == "q4"), "the in-kernel all-reduce needs LNC2, q4, OUT_BF16")
     NSL = TOPK // nc  # slots of this core
     NJ = -(-NSL // 4)  # slot columns per PE column tile
 
@@ -127,6 +139,8 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None):
     rw = nl.ndarray((P, H1, E), dtype=router_w.dtype, buffer=nl.sbuf)  # rw[p, h1] = router_w[h1 * 128 + p]
     nisa.dma_copy(dst=rw, src=router_w.ap(pattern=[[E, P], [P * E, H1], [1, E]], offset=0),
                   dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+    if AR:
+        xo = None  # the layer's output replaces x + h
     if xo is not None:
         hr = H1 // nc  # issued behind the gamma and router loads
         nisa.dma_copy(dst=xo.reshape((H1, P))[s * hr : (s + 1) * hr, :], src=x16[s * hr : (s + 1) * hr, :],
@@ -350,6 +364,8 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None):
                       recv_from_rank=1 - s, pipe_id=0)
         if O16:
             ysb = nl.ndarray((R, OCH), dtype=out.dtype, buffer=nl.sbuf)
+            if AR:
+                return _ar_tail(out, x16, ysb, accs, recv, rows(s), s, ar_mesh)
             if TAIL in ("1", "split"):
                 rs_ = rows(s)
                 qs = (nisa.engine.sync, nisa.engine.scalar)
@@ -396,3 +412,32 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None):
     nisa.tensor_tensor(dst=accs, data1=accs, data2=recv, op=nl.add)
     store(s)
     return out if xo is None else (out, xo)
+
+
+def _ar_tail(out, x16, ysb, accs, recv, my_rows, s, ar_mesh):
+    """This core's H half: its two partials summed (bf16), all-reduced over the TP group (nki.collectives work on
+    named internal HBM tensors), plus the residual (x16's rows of this half), stored to out."""
+    H1 = x16.shape[0]
+    NR = H1 // 2  # rows of [16, 128] in this half
+    src = nl.ndarray((1, NR * P), dtype=out.dtype, buffer=nl.private_hbm, name="t1ar_src")
+    qs = (nisa.engine.sync, nisa.engine.scalar)
+    for i, (r, c0, hc, wd) in enumerate(my_rows):
+        nisa.tensor_tensor(dst=ysb[r : r + 1, 0:wd], data1=accs[r : r + 1, c0 : c0 + wd],
+                           data2=recv[r : r + 1, c0 : c0 + wd], op=nl.add)
+        nisa.dma_copy(dst=src[:, i * wd : (i + 1) * wd], src=ysb[r : r + 1, 0:wd], dge_mode=nisa.dge_mode.hwdge,
+                      engine=qs[i % 2])
+    cells = []
+    for cell in ar_mesh:  # the tracer takes no list comprehension
+        c = []
+        for r in cell:
+            c.append(r)
+        cells.append(c)
+    red = nl.ndarray((1, NR * P), dtype=out.dtype, buffer=nl.private_hbm, name="t1ar_dst")
+    ncc.all_reduce(srcs=[src], dsts=[red], op=nl.add, replica_group=ncc.ReplicaGroup(cells))
+    rsb = nl.ndarray((NR, P), dtype=out.dtype, buffer=nl.sbuf)
+    nisa.dma_copy(dst=rsb, src=red.reshape((NR, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+    ysum = nl.ndarray((NR, P), dtype=out.dtype, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=ysum, data1=x16[s * NR : (s + 1) * NR, :], data2=rsb, op=nl.add)
+    nisa.dma_copy(dst=out.reshape((H1, P))[s * NR : (s + 1) * NR, :], src=ysum, dge_mode=nisa.dge_mode.hwdge,
+                  engine=nisa.engine.sync)
+    return out
