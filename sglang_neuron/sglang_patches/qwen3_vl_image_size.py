@@ -25,7 +25,8 @@ PIXELS_BF16_ENV = "QWEN3_VL_PIXELS_BF16"
 # installed, PIL otherwise; PNG is lossless, so the RGB pixels are identical (exact). It covers both decoders: the
 # per-request loader (base64 data URLs) and the media-artifact path (the snapshot's raw bytes), which is the one a
 # request takes when SGLang's preprocessed-image cache is on (the default). The 832x480 gate image: PIL 11.5 ms,
-# pyspng 7.6, imagecodecs 5.9
+# pyspng 7.6, imagecodecs 5.9. QWEN3_VL_FAST_PNG=2: first png_fast (libdeflate inflate and a compiled C unfilter, 3.9
+# ms), and base64 through pybase64 when it is installed (0.2 ms against 1.0)
 FAST_PNG_ENV = "QWEN3_VL_FAST_PNG"
 # QWEN3_VL_PIXELS_U8=1: an image's feature leaves the tokenizer as its uint8 pixels in the HF processor's patch order,
 # [patches, channels, 16, 16] (1.2 MB for 832x480, against 9.6 MB of fp32 patches); each scheduler rank rescales,
@@ -61,24 +62,41 @@ def _png_decoder():
         return None
 
 
+def _b64decode():
+    if os.environ.get(FAST_PNG_ENV, "0") == "2":
+        try:
+            import pybase64
+
+            return pybase64.b64decode
+        except ImportError:
+            pass
+    import base64
+
+    return base64.b64decode
+
+
 def _fast_png(data):
     """An RGB PIL image of a PNG (a base64 data URL or the file's bytes), or None (no fast decoder installed, not a
     PNG, or not 8-bit RGB/RGBA: PIL decodes those)."""
-    import base64
-
     if isinstance(data, str):
         if not data.startswith(_PNG_PREFIX):
             return None
-        data = base64.b64decode(data[len(_PNG_PREFIX):])
+        data = _b64decode()(data[len(_PNG_PREFIX):])
     if not isinstance(data, (bytes, bytearray, memoryview)) or bytes(data[:8]) != _PNG_SIGNATURE:
-        return None
-    decode = _png_decoder()
-    if decode is None:
         return None
     import numpy as np
     from PIL import Image
 
-    arr = decode(bytes(data))
+    arr = None
+    if os.environ.get(FAST_PNG_ENV, "0") == "2":
+        from sglang_neuron.sglang_patches import png_fast
+
+        arr = png_fast.decode(data)
+    if arr is None:
+        decode = _png_decoder()
+        if decode is None:
+            return None
+        arr = decode(bytes(data))
     if arr.dtype != np.uint8 or arr.ndim != 3 or arr.shape[2] not in (3, 4):
         return None
     return Image.fromarray(np.ascontiguousarray(arr[:, :, :3]), "RGB")
@@ -95,9 +113,9 @@ def u8_patches(image, grid, patch: int = PATCH, merge: int = 2):
     arr = np.asarray(image)
     if t != 1 or arr.dtype != np.uint8 or arr.shape != (h * patch, w * patch, 3) or h % merge or w % merge:
         return None
-    a = torch.from_numpy(np.array(arr, dtype=np.uint8, copy=True)).permute(2, 0, 1)
-    a = a.reshape(3, h // merge, merge, patch, w // merge, merge, patch).permute(1, 4, 2, 5, 0, 3, 6)
-    return a.reshape(h * w, 3, patch, patch).contiguous()
+    a = torch.from_numpy(np.array(arr, dtype=np.uint8, copy=True))
+    a = a.reshape(h // merge, merge, patch, w // merge, merge, patch, 3).permute(0, 3, 1, 4, 6, 2, 5)
+    return a.contiguous().reshape(h * w, 3, patch, patch)
 
 
 def _u8_normalization_matches(hf) -> bool:
@@ -139,7 +157,7 @@ def _resizing_subclass(base):
         # preprocessed-image cache, which SGLang's own startup warm-up image takes)
         @classmethod
         def _load_single_item(cls, data, modality, *args, **kwargs):
-            if (os.environ.get(FAST_PNG_ENV, "0") == "1" and getattr(modality, "name", "") == "IMAGE"
+            if (os.environ.get(FAST_PNG_ENV, "0") in ("1", "2") and getattr(modality, "name", "") == "IMAGE"
                     and isinstance(data, str) and data.startswith(_PNG_PREFIX)):
                 image = _fast_png(data)
                 if image is not None:
@@ -147,7 +165,7 @@ def _resizing_subclass(base):
             return resized(super()._load_single_item(data, modality, *args, **kwargs), modality)
 
         def decode_media_snapshot(self, snapshot, modality):
-            if os.environ.get(FAST_PNG_ENV, "0") == "1" and getattr(modality, "name", "") == "IMAGE":
+            if os.environ.get(FAST_PNG_ENV, "0") in ("1", "2") and getattr(modality, "name", "") == "IMAGE":
                 image = _fast_png(getattr(snapshot, "data", None))
                 if image is not None:
                     return resized(image, modality)
