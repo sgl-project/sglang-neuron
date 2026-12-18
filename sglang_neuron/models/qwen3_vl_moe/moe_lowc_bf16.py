@@ -36,6 +36,9 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
+# QWEN3_VL_MOE_LOWC_SILU_EXP=1: silu from exp (read at trace time)
+SILU_EXP = os.environ.get("QWEN3_VL_MOE_LOWC_SILU_EXP", "0") == "1"
+
 from nkilib.core.utils.kernel_assert import kernel_assert
 from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
 
@@ -349,7 +352,16 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6):
         # 32c + T + t at columns I:2I, zeros elsewhere, so the transposed rows 32c .. 32c + 2T are a block-diagonal
         # stationary [2I, 2T] and one matmul runs both down halves (rows 0:I and I:2I of the packed weights)
         sg = nl.ndarray((P, nj, I), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.activation(dst=sg, op=nl.silu, data=ps.ap(pattern=[[TJ * W, P], [W, nj], [1, I]], offset=0))
+        gate = ps.ap(pattern=[[TJ * W, P], [W, nj], [1, I]], offset=0)
+        if SILU_EXP:
+            # silu(g) = g / (1 + exp(-g)) on the exp table the attention softmax and the router already hold: no
+            # Scalar activation-table switch between them and this layer's silu
+            nisa.activation(dst=sg, op=nl.exp, data=gate, scale=-1.0)
+            nisa.tensor_scalar(dst=sg, data=sg, op0=nl.add, operand0=1.0)
+            nisa.reciprocal(dst=sg, data=sg)
+            nisa.tensor_tensor(dst=sg, data1=sg, data2=gate, op=nl.multiply)
+        else:
+            nisa.activation(dst=sg, op=nl.silu, data=gate)
         nisa.tensor_tensor(dst=sg, data1=sg, data2=ps.ap(pattern=[[TJ * W, P], [W, nj], [1, I]], offset=I),
                            op=nl.multiply)
         h2 = nl.ndarray((P, nj, W), dtype=nl.bfloat16, buffer=nl.sbuf)
