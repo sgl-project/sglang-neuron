@@ -273,7 +273,10 @@ class FusedBlockMoE(FusedExpertsMoE):
             mesh = tuple(tuple(r for r in cell) for cell in stack.resolve_full_mesh(self.attn_tp_group))
             return None, kernel(*args, eps=self.norm.eps, h=h, ar_mesh=mesh)
         out, xs = kernel(*args, eps=self.norm.eps, h=h)
-        return neuron_collectives.all_reduce(self.attn_tp_group, out.to(x.dtype)), xs
+        red = neuron_collectives.all_reduce(self.attn_tp_group, out.to(x.dtype))
+        if red.shape[0] == 2 * x.shape[0]:  # QWEN3_VL_MOE_T1_NOX: one row a core
+            red = red[0:1] + red[1:2]
+        return red, xs
 
     def forward(self, x, real=None):
         from sglang_neuron.models.qwen3_vl_moe import selective
@@ -292,6 +295,9 @@ class FusedBlockMoE(FusedExpertsMoE):
             out = wrap_nki(kernel)[get_logical_nc_config()](
                 x, self.norm.weight.reshape(1, -1), self.router_weight, self.lowc_weight, eps=self.norm.eps)
             out = out.to(x.dtype)
+            if out.shape[0] == 2 * x.shape[0]:  # QWEN3_VL_MOE_T1_NOX: one row a core, summed after the all-reduce
+                red = neuron_collectives.all_reduce(self.attn_tp_group, out)
+                return red[0:1] + red[1:2]
         else:
             out = selective.fused_moe_block(x, gamma=self.norm.weight, eps=self.norm.eps,
                                             router_weight_t=self.router_weight, gate_up=self.gate_up_weight,

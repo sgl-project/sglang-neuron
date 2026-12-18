@@ -74,6 +74,14 @@ OUT16 = os.environ.get("QWEN3_VL_MOE_T1_OUT_BF16", "0") == "1"
 # (Vector's cost is the free size, not the partition count; the rows in between are never stored) and the two stores
 # on the Sync and Scalar queues; "split" = the two adds on Vector and GpSimd at once, stores on Sync and Scalar
 TAIL = os.environ.get("QWEN3_VL_MOE_T1_TAIL", "")
+# QWEN3_VL_MOE_T1_NOX=1 (LNC2, q4, OUT_BF16): no cross-core exchange; each core stores its own bf16 partial of the
+# whole [1, H] as row s of a [2, H] output, and the graph's all-reduce (8 KB instead of 4, latency-bound) sums the
+# 32 partials, the two rows added after it (the sendrecv is ~2.7 us of latency a layer)
+NOX = os.environ.get("QWEN3_VL_MOE_T1_NOX", "0") == "1"
+
+
+def nox_enabled() -> bool:
+    return NOX
 
 
 def resid_enabled() -> bool:
@@ -331,6 +339,16 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None):
                            tile_position=(0, CW * q), tile_size=(P, CW), accumulate=True)
 
     O16 = OUT16 and nc == 2 and Q4
+    if NOX and O16 and ar_mesh is None:
+        # [2, H]: row s = this core's partial; block q = 2a + b of the down output sits on PSUM row 32q
+        out = nl.ndarray((2, H), dtype=x.dtype, buffer=nl.shared_hbm)
+        ysb = nl.ndarray((3 * CW + 1, OCH), dtype=x.dtype, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=ysb, src=acc[0 : 3 * CW + 1, 0, :], engine=nisa.engine.vector)
+        qs = (nisa.engine.sync, nisa.engine.scalar)
+        for q in range(4):
+            nisa.dma_copy(dst=out[s : s + 1, q * OCH : (q + 1) * OCH], src=ysb[CW * q : CW * q + 1, :],
+                          dge_mode=nisa.dge_mode.hwdge, engine=qs[q % 2])
+        return out if xo is None else (out, xo)
     out = nl.ndarray((T, H), dtype=x.dtype if O16 else nl.float32, buffer=nl.shared_hbm)
     # SBUF copy: [row, column] with row 32b + ro[a], column j: H column (2a + b) * 512 + j; rows1: row ro[a], column
     # 512b + j
