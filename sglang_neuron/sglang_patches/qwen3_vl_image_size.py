@@ -21,7 +21,27 @@ MM_PROFILE_ENV = "QWEN3_VL_MM_PROFILE"
 # QWEN3_VL_PIXELS_BF16=1: the tokenizer process casts pixel_values to bf16 (the tower's dtype), so the scheduler's
 # vision call uploads them without a host cast and the IPC carries half the bytes (the same cast, so exact)
 PIXELS_BF16_ENV = "QWEN3_VL_PIXELS_BF16"
+# QWEN3_VL_FAST_PNG=1: decode base64 PNG data URLs with pyspng (libspng) when it is installed, PIL otherwise; PNG is
+# lossless, so the RGB pixels are identical (exact)
+FAST_PNG_ENV = "QWEN3_VL_FAST_PNG"
+_PNG_PREFIX = "data:image/png;base64,"
 _SUBCLASSES = {}
+
+
+def _fast_png(data: str):
+    """An RGB PIL image of a base64 PNG data URL decoded by pyspng, or None (pyspng missing, or not 8-bit RGB/RGBA)."""
+    try:
+        import base64
+
+        import numpy as np
+        import pyspng
+        from PIL import Image
+    except ImportError:
+        return None
+    arr = pyspng.load(base64.b64decode(data[len(_PNG_PREFIX):]))
+    if arr.dtype != np.uint8 or arr.ndim != 3 or arr.shape[2] not in (3, 4):
+        return None
+    return Image.fromarray(np.ascontiguousarray(arr[:, :, :3]), "RGB")
 
 
 def served_size() -> tuple:
@@ -49,6 +69,11 @@ def _resizing_subclass(base):
         # preprocessed-image cache, which SGLang's own startup warm-up image takes)
         @classmethod
         def _load_single_item(cls, data, modality, *args, **kwargs):
+            if (os.environ.get(FAST_PNG_ENV, "0") == "1" and getattr(modality, "name", "") == "IMAGE"
+                    and isinstance(data, str) and data.startswith(_PNG_PREFIX)):
+                image = _fast_png(data)
+                if image is not None:
+                    return resized(image, modality)
             return resized(super()._load_single_item(data, modality, *args, **kwargs), modality)
 
         def decode_media_snapshot(self, snapshot, modality):
