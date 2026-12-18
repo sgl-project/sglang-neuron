@@ -98,6 +98,25 @@ class Attention(nn.Module):
         if self.qkv_bias is not None:
             set_weight_loader(self.qkv_bias, weights.fused_qkv_bias_loader(*shard))
         set_weight_loader(self.o_weight, weights.row_parallel_loader(self.num_heads * d))
+        # QWEN3_VL_MOE_ATTN_HEADSPLIT (LNC2, 2 query heads and 1 KV head a rank): each physical core's own QKV columns
+        # (its query head, K, V) and output-projection rows, one copy each (both graphs declare them)
+        from sglang_neuron.ops.attention.attention_decode_paged import headsplit_enabled
+        from sglang_neuron.utils.weight_loader import SafetensorsWeightLoader
+
+        self.headsplit = (headsplit_enabled() and self.num_heads == 2 and self.num_kv_heads == 1
+                          and self.qkv_bias is None)
+        if self.headsplit:
+            fused, rowp = weights.fused_qkv_weight_loader(*shard), weights.row_parallel_loader(self.num_heads * d)
+            for c in range(2):
+                qkv_c = nn.Parameter(torch.empty(config.hidden_size, 3 * d, dtype=DTYPE))
+                o_c = nn.Parameter(torch.empty(d, config.hidden_size, dtype=DTYPE))
+                set_weight_loader(qkv_c, SafetensorsWeightLoader(transform=lambda sl, rank, c=c: torch.cat(
+                    [fused.transform(sl, rank)[:, c * d:(c + 1) * d], fused.transform(sl, rank)[:, 2 * d:4 * d]],
+                    dim=1).contiguous()))
+                set_weight_loader(o_c, SafetensorsWeightLoader(
+                    transform=lambda sl, rank, c=c: rowp.transform(sl, rank)[c * d:(c + 1) * d].contiguous()))
+                setattr(self, f"qkv_h{c}", qkv_c)
+                setattr(self, f"o_h{c}", o_c)
 
     def prefill(self, x, cos, sin, md):
         page = md["block_size"]
@@ -145,6 +164,24 @@ class Attention(nn.Module):
     def decode(self, x, cos, sin, inputs, norm=None, resid=None):
         """``norm``: the layer's input RMSNorm, applied by the kernel to the raw ``x`` (else ``x`` is already normed).
         ``resid`` (with ``norm``): the layer's input is x + resid, and this returns (output, x + resid)."""
+        from sglang_neuron.utils.neuron_utils import can_run_kernel
+
+        if self.headsplit and resid is None and x.shape[0] == 1 and can_run_kernel(x):
+            import dataclasses
+
+            one = dataclasses.replace(inputs, active_mask=inputs.active_mask[:, :, :1].contiguous(), blk_pre=None)
+            part = attention_decode_paged(
+                x.unsqueeze(1),
+                rms_gamma=None if norm is None else norm.weight.reshape(1, -1),
+                rms_eps=None if norm is None else norm.eps,
+                w_qkv=self.qkv_h0, w_qkv_b=self.qkv_h1, w_out=self.o_h0, w_out_b=self.o_h1, bias_qkv=None,
+                q_norm=None if self.q_norm is None else self.q_norm.weight.unsqueeze(0),
+                k_norm=None if self.k_norm is None else self.k_norm.weight.unsqueeze(0),
+                norm_eps=self.norm_eps, cos=cos.t().unsqueeze(-1).contiguous(),
+                sin=sin.t().unsqueeze(-1).contiguous(), k_cache=self.k_cache, v_cache=self.v_cache, inputs=one,
+                softmax_scale=self.scaling)
+            red = neuron_collectives.all_reduce(self.attn_tp_group, part)
+            return red[0:1] + red[1:2]
         out = attention_decode_paged(
             x.unsqueeze(1),
             rms_gamma=None if norm is None else norm.weight.reshape(1, -1),
@@ -355,6 +392,9 @@ class TransformerForCausalLM(nn.Module):
             mappings.update({
                 f"{dst}.self_attn.qkv_weight": [f"{attn}.{n}_proj.weight" for n in "qkv"],
                 f"{dst}.self_attn.o_weight": f"{attn}.o_proj.weight",
+                **({f"{dst}.self_attn.qkv_h{c}": [f"{attn}.{n}_proj.weight" for n in "qkv"] for c in range(2)}
+                   | {f"{dst}.self_attn.o_h{c}": f"{attn}.o_proj.weight" for c in range(2)}
+                   if layer.self_attn.headsplit else {}),
                 f"{dst}.input_layernorm.weight": f"{src}.input_layernorm.weight",
                 f"{dst}.post_attention_layernorm.weight": f"{src}.post_attention_layernorm.weight",
             })

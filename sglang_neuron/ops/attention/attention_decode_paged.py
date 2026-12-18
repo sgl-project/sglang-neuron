@@ -74,8 +74,13 @@ def _blk_pre(table: Tensor, kv_heads: int) -> Tensor | None:
 @nki.jit
 def _attention_block_tkg(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table, K_cache,
                          V_cache, attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale,
-                         W_out, rms_gamma=None, rms_eps=None, blk_pre=None, resid=None):
+                         W_out, rms_gamma=None, rms_eps=None, blk_pre=None, resid=None, W_qkv_b=None, W_out_b=None):
     import sys
+
+    if W_qkv_b is not None:
+        return _attention_headsplit(X, W_qkv, W_qkv_b, bias_qkv, q_norm, k_norm, norm_eps, cos, sin,
+                                    active_blocks_table, K_cache, V_cache, attention_mask, kv_cache_update_idx,
+                                    pos_ids, max_context_len, softmax_scale, W_out, W_out_b, rms_gamma, rms_eps)
 
     qk_norm = q_norm is not None
     from sglang_neuron.ops.attention import attn_hwdge
@@ -99,6 +104,78 @@ def _attention_block_tkg(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin,
                                          K_cache, V_cache, attention_mask, kv_cache_update_idx, pos_ids,
                                          max_context_len, softmax_scale, W_out, rms_gamma, rms_eps, qk_norm)
     return res if xs is None else (*res, xs)
+
+
+def headsplit_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_HEADSPLIT=1 (LNC2, 2 query heads and 1 KV head a rank): the two physical cores split the
+    rank's attention by query head instead of by the prior. Core s runs nkilib's attention_block_tkg as a one-core
+    program on query head s and the shared KV head: its own QKV projection over the whole H (no exchange of QKV
+    partials), attention over the whole prior (no exchange of softmax halves), and the output projection of its head
+    over every column, stored as row s of a [2, H] output; the graph's all-reduce sums the 32 rows and the two are
+    added after it (as QWEN3_VL_MOE_T1_NOX). Both cores write the same new K / V. Costs ~0.5 MB more QKV weights and
+    the other half of the prior a core."""
+    import os
+
+    return os.environ.get("QWEN3_VL_MOE_ATTN_HEADSPLIT", "0") == "1"
+
+
+@contextlib.contextmanager
+def _one_core_view():
+    """While attention_block_tkg traces under headsplit: every sharding query sees one program, and the kernel's
+    internal shared HBM tensors become this core's private ones (two one-core programs share nothing)."""
+    import nki.language as nl
+
+    saved = (nl.num_programs, nl.program_id, nl.program_ndim, nl.ndarray)
+    real_ndarray = saved[3]
+
+    def ndarray(shape, dtype=None, buffer=None, *args, **kwargs):
+        if buffer is nl.shared_hbm:
+            buffer = nl.private_hbm
+        return real_ndarray(shape, dtype, buffer, *args, **kwargs)
+
+    nl.num_programs = lambda *a, **k: 1
+    nl.program_id = lambda *a, **k: 0
+    nl.program_ndim = lambda *a, **k: 0
+    nl.ndarray = ndarray
+    try:
+        yield
+    finally:
+        nl.num_programs, nl.program_id, nl.program_ndim, nl.ndarray = saved
+
+
+def _attention_headsplit(X, W_qkv_a, W_qkv_b, bias_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table,
+                         K_cache, V_cache, attention_mask, kv_cache_update_idx, pos_ids, max_context_len,
+                         softmax_scale, W_out_a, W_out_b, rms_gamma, rms_eps):
+    import nki.isa as nisa
+    import nki.language as nl
+    from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
+
+    from sglang_neuron.ops.attention import attn_hwdge
+
+    _, nc, s = get_verified_program_sharding_info("attn_headsplit", (0, 1))
+    B, S, H = X.shape
+    out = nl.ndarray((2, H), dtype=X.dtype, buffer=nl.shared_hbm)
+    qk_norm = q_norm is not None
+    W_qkv, W_out = (W_qkv_a, W_out_a) if s == 0 else (W_qkv_b, W_out_b)
+    with attn_hwdge.maybe(), _one_core_view():
+        res = attention_block_tkg(
+            X=X, X_hidden_dim_actual=None, rmsnorm_X_enabled=rms_gamma is not None, rmsnorm_X_eps=rms_eps,
+            rmsnorm_X_gamma=rms_gamma, W_qkv=W_qkv, bias_qkv=bias_qkv, quantization_type_qkv=QuantizationType.NONE,
+            weight_dequant_scale_qkv=None, input_dequant_scale_qkv=None, rmsnorm_QK_pre_rope_enabled=qk_norm,
+            rmsnorm_QK_pre_rope_eps=norm_eps if qk_norm else 0.0, rmsnorm_QK_pre_rope_W_Q=q_norm,
+            rmsnorm_QK_pre_rope_W_K=k_norm, cos=cos, sin=sin, rope_contiguous_layout=True,
+            rmsnorm_QK_post_rope_enabled=False, rmsnorm_QK_post_rope_eps=0.0, rmsnorm_QK_post_rope_W_Q=None,
+            rmsnorm_QK_post_rope_W_K=None, K_cache_transposed=False, active_blocks_table=active_blocks_table,
+            K_cache=K_cache, V_cache=V_cache, attention_mask=attention_mask, sink=None, update_cache=True,
+            kv_cache_update_idx=kv_cache_update_idx, W_out=W_out, bias_out=None,
+            quantization_type_out=QuantizationType.NONE, weight_dequant_scale_out=None, input_dequant_scale_out=None,
+            transposed_out=False, out_in_sb=True, softmax_scale=softmax_scale, pos_ids=pos_ids,
+            max_context_len=max_context_len)
+    o = res[0]
+    print(f"KMM attention headsplit traced: core {s} of {nc}, output {tuple(o.shape)} in {o.buffer}",
+          file=sys.stderr, flush=True)
+    nisa.dma_copy(dst=out[s : s + 1, :], src=o.reshape((1, H)) if tuple(o.shape) != (1, H) else o)
+    return out, K_cache, V_cache
 
 
 def qkvw_early_enabled() -> bool:
@@ -356,7 +433,7 @@ def attention_decode_paged(x: Tensor, *, w_qkv: Tensor, bias_qkv: Tensor | None,
                            k_norm: Tensor | None, norm_eps: float, cos: Tensor, sin: Tensor, k_cache: Tensor,
                            v_cache: Tensor, inputs: PagedDecodeInputs, softmax_scale: float, w_out: Tensor,
                            rms_gamma: Tensor | None = None, rms_eps: float | None = None,
-                           resid: Tensor | None = None):
+                           resid: Tensor | None = None, w_qkv_b: Tensor | None = None, w_out_b: Tensor | None = None):
     """One decode attention layer of x [B, 1, H] (already normed): returns [B, H], this rank's partial of the output
     projection. ``w_qkv`` [H, (q + 2 kv) * d] packs Q, K and V on its output dim, ``bias_qkv`` [1, (q + 2 kv) * d],
     ``q_norm``/``k_norm`` [1, d] the per-head RMSNorm gammas (None for a model without QK norm), cos/sin [d / 2, B, 1]
@@ -383,6 +460,12 @@ def attention_decode_paged(x: Tensor, *, w_qkv: Tensor, bias_qkv: Tensor | None,
     if resid is not None:
         out, _, _, xs = wrap_nki(_attention_block_tkg)[get_logical_nc_config()](x, resid=resid.unsqueeze(1), **args)
         return out, xs
+    if w_qkv_b is not None:
+        # QWEN3_VL_MOE_ATTN_HEADSPLIT: [2, H], one row a core (w_qkv / w_out are core 0's head, the _b ones core 1's)
+        args.pop("blk_pre", None)
+        out, _, _ = wrap_nki(_attention_block_tkg)[get_logical_nc_config()](x, W_qkv_b=w_qkv_b, W_out_b=w_out_b,
+                                                                             **args)
+        return out
     out, _, _ = wrap_nki(_attention_block_tkg)[get_logical_nc_config()](x, **args)
     return out
 
