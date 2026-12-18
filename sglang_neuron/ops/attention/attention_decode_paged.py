@@ -8,6 +8,8 @@ page: a row's block table and its write slot are folded per KV head (``page * kv
 prior by position (``pos_ids``) over every block of the graph's table; ``max_context_len`` ends its loop early only on
 nkilib's flash-attention path, a prior above its 8K tile. On a CPU the torch path computes the same attention."""
 
+import contextlib
+import sys
 from dataclasses import dataclass
 
 import nki
@@ -89,11 +91,88 @@ def _attention_block_tkg(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin,
     xs = None
     if resid is not None:
         X, xs = _residual_in_sbuf(X, resid)
-    with attn_hwdge.maybe(), qk_row, blk:
+    wout = _wout_early(W_out, q_norm.shape[-1] if q_norm is not None else V_cache.shape[-1]) \
+        if wout_early_enabled() else contextlib.nullcontext()
+    with attn_hwdge.maybe(), qk_row, blk, wout:
         res = _attention_block_tkg_call(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table,
                                          K_cache, V_cache, attention_mask, kv_cache_update_idx, pos_ids,
                                          max_context_len, softmax_scale, W_out, rms_gamma, rms_eps, qk_norm)
     return res if xs is None else (*res, xs)
+
+
+def wout_early_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_WOUT_EARLY=1: the output-projection weights load into their own SBUF at the kernel's start.
+
+    Why: in the 1-stream profile (plugin e77fda0) the O-projection weight load (1 MB a core) waits on the QKV matmuls
+    (it reuses their SBUF), starts once they end and holds all 16 DMA rings for ~3.5 us; the kernel's core barrier
+    right after QKV signals the other core through those rings, so attention starts ~4 us late (QKV done 38.1 us,
+    attention 42.7 us into the layer)."""
+    import os
+
+    return os.environ.get("QWEN3_VL_MOE_ATTN_WOUT_EARLY", "0") == "1"
+
+
+@contextlib.contextmanager
+def _wout_early(W_out, d):
+    """While attention_block_tkg traces: W_out's shard of this core [d, heads, H / nc] is loaded here, first in program
+    order, and output_projection_tkg's weight tiles are views of it (its own loads of those tiles are skipped)."""
+    import importlib
+
+    import nki.isa as nisa
+    import nki.language as nl
+    from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
+
+    op = importlib.import_module("nkilib.core.output_projection.output_projection_tkg")
+    _, nc, s = get_verified_program_sharding_info("attn_wout", (0, 1))
+    nd, H = W_out.shape
+    n, hs = nd // d, H // nc
+    pre = nl.ndarray((d, n, hs), dtype=W_out.dtype, buffer=nl.sbuf)
+    src = W_out.reshape((n, d, nc, hs)).select(dim=2, index=s)
+    for h in range(n):
+        nisa.dma_copy(dst=pre.select(dim=1, index=h), src=src.select(dim=0, index=h), dge_mode=nisa.dge_mode.hwdge,
+                      engine=nisa.engine.sync if h % 2 == 0 else nisa.engine.scalar)
+    mine = {}  # id(view) -> its h offset
+
+    class _Sbm:
+        def __init__(self, sbm):
+            self._sbm, self._k = sbm, 0
+
+        def __getattr__(self, name):
+            return getattr(self._sbm, name)
+
+        def alloc_stack(self, shape, dtype=None, buffer=None, *args, **kwargs):
+            shape = tuple(shape)
+            pair = len(shape) == 3 and shape[1] == 2
+            if buffer == nl.sbuf and dtype == W_out.dtype and shape[0] == d and (len(shape) == 2 or pair):
+                mh = shape[-1]
+                per = n // 2 if pair else n
+                blk, head = divmod(self._k, per)
+                off = blk * mh
+                if off + mh <= hs:
+                    self._k += 1
+                    v = (pre.slice(dim=1, start=2 * head, end=2 * head + 2) if pair
+                         else pre.select(dim=1, index=head)).slice(dim=len(shape) - 1, start=off, end=off + mh)
+                    mine[id(v)] = off
+                    return v
+            return self._sbm.alloc_stack(shape, dtype, buffer, *args, **kwargs)
+
+    impl, load = op._output_projection_tkg_impl, op._load_weight_h_block
+
+    def impl2(*args, **kwargs):
+        kwargs["sbm"] = _Sbm(kwargs["sbm"])
+        return impl(*args, **kwargs)
+
+    def load2(w_sbuf_slot, w_shard_hbm, h_block_size, h_block_offset, cfg):
+        if all(mine.get(id(w)) == h_block_offset for w in w_sbuf_slot):
+            return None
+        return load(w_sbuf_slot, w_shard_hbm, h_block_size, h_block_offset, cfg)
+
+    op._output_projection_tkg_impl, op._load_weight_h_block = impl2, load2
+    try:
+        yield
+    finally:
+        op._output_projection_tkg_impl, op._load_weight_h_block = impl, load
+    print(f"KMM attention W_out early: {len(mine)} weight tile(s) from the preload", file=sys.stderr, flush=True)
 
 
 def residual_enabled() -> bool:
