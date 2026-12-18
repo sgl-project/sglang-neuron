@@ -115,8 +115,47 @@ def norm_dma_load():
               flush=True)
 
 
+def pe_k_transpose_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_PE_KT=<n>: for decode batches of at most n, attention_tkg loads the block KV cache's K with a
+    plain gather and transposes it on the PE array instead of one indirect DMA transpose per fold. At one decode stream the DMA transpose sits behind a
+    semaphore wait of ~18 us a layer (attention_tkg.py:2380 in the 1-stream decode profile); nkilib already takes the
+    PE path for small block_len configs (_setup_block_kv_cache). Exact: the same values, transposed elsewhere."""
+    return _pe_kt_max_batch() > 0
+
+
+def _pe_kt_max_batch() -> int:
+    try:
+        return int(os.environ.get("QWEN3_VL_MOE_ATTN_PE_KT", "0"))
+    except ValueError:
+        return 0
+
+
+@contextlib.contextmanager
+def pe_k_transpose():
+    import importlib
+
+    mod = importlib.import_module("nkilib.core.attention.attention_tkg")
+    orig = mod._compute_tile_params
+
+    def patched(*args, **kwargs):
+        atp = orig(*args, **kwargs)
+        cfg = args[0] if args else kwargs.get("cfg")
+        if getattr(cfg, "bs", 0) <= _pe_kt_max_batch():
+            atp.use_dma_transpose = False
+            print(f"KMM attention K load: PE transpose at bs={cfg.bs}", file=sys.stderr, flush=True)
+        return atp
+
+    mod._compute_tile_params = patched
+    try:
+        yield
+    finally:
+        mod._compute_tile_params = orig
+
+
 def maybe():
     stack = contextlib.ExitStack()
+    if pe_k_transpose_enabled():
+        stack.enter_context(pe_k_transpose())
     if norm_dma_enabled():
         stack.enter_context(norm_dma_load())
     if icol_enabled():
