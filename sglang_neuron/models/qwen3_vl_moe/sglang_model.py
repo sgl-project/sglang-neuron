@@ -70,6 +70,8 @@ EP_PREFILL_ENV = "QWEN3_VL_MOE_EP_PREFILL"
 # decode experts (+1.08x their bytes per rank); smaller buckets keep moe_block_tkg
 LOWC_ENV = "QWEN3_VL_MOE_LOWC_DECODE"
 LOWC_MIN_ENV = "QWEN3_VL_MOE_LOWC_MIN_TOKENS"
+# opt-in on top of it: the 1-token bucket runs moe_lowc_t1 (same weights; laid out for one token)
+LOWC_T1_ENV = "QWEN3_VL_MOE_LOWC_T1"
 
 
 # QWEN3_VL_VISION_TP=<n>: the vision tower runs tensor-parallel over groups of n consecutive ranks (n = 4: the four
@@ -255,8 +257,11 @@ class FusedBlockMoE(FusedExpertsMoE):
             from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import moe_lowc_bf16
             from sglang_neuron.utils.hardware_config import get_logical_nc_config
 
+            kernel = moe_lowc_bf16
+            if x.shape[0] == 1 and os.environ.get(LOWC_T1_ENV, "0") == "1":
+                from sglang_neuron.models.qwen3_vl_moe.moe_lowc_t1 import moe_lowc_t1 as kernel
             # the bucket is static per graph: this branch is chosen when the graph is traced
-            out = wrap_nki(moe_lowc_bf16)[get_logical_nc_config()](
+            out = wrap_nki(kernel)[get_logical_nc_config()](
                 x, self.norm.weight.reshape(1, -1), self.router_weight, self.lowc_weight, eps=self.norm.eps)
             out = out.to(x.dtype)
         else:
