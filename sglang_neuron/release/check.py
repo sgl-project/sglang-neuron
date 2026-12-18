@@ -59,6 +59,8 @@ def installed_distribution(wheel: neuron_sdk.Wheel):
     if spec is None:
         return None
     package_dir = spec.submodule_search_locations[0] if spec.submodule_search_locations else spec.origin
+    if not package_dir:
+        return None
     site = os.path.dirname(package_dir)
     return next(iter(metadata.distributions(name=wheel.name, path=[site])), None)
 
@@ -127,10 +129,13 @@ def check_program(deb: neuron_sdk.Deb, environ: Mapping[str, str]) -> list:
     except OSError as error:
         problems.append(f"{deb.name}: {found} cannot run ({error})")
     else:
-        words = (done.stdout or done.stderr).split()
-        reported = words[1].split("%", 1)[0] if len(words) > 1 else "nothing"
-        if reported != deb.upstream_version:
-            problems.append(f"{deb.name}: {found} reports {reported}, not {deb.upstream_version}")
+        if done.returncode != 0:
+            problems.append(f"{deb.name}: {found} --version exited {done.returncode}")
+        else:
+            words = (done.stdout or done.stderr).split()
+            reported = words[1].split("%", 1)[0] if len(words) > 1 else "nothing"
+            if reported != deb.upstream_version:
+                problems.append(f"{deb.name}: {found} reports {reported}, not {deb.upstream_version}")
     pinned = [want for packaged, want in deb.files.items() if os.path.basename(packaged) == deb.program]
     if pinned and file_sha256(os.path.realpath(found)) != pinned[0]:
         problems.append(f"{deb.name}: {found} is not the pinned package's {deb.program}")

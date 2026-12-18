@@ -140,7 +140,8 @@ def python_problems(path: str, source: str | bytes, package: list) -> list:
         elif isinstance(node, ast.Call) and _called(node.func) in IMPORT_CALLS:
             skip.update(id(n) for n in _import_call_literals(node))
         elif isinstance(node, ast.Call) and _called(node.func) in loaders:
-            if node.args and _loads_no_path(node.args[0]):
+            target = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+            if target is not None and _loads_no_path(target):
                 pathless_loads.add(id(node.func))
         # a loader named as a type (``def _libc() -> ctypes.CDLL``, ``lib: ctypes.CDLL``) loads nothing
         annotations = [node.returns, *(a.annotation for a in ast.walk(node.args) if isinstance(a, ast.arg))] \

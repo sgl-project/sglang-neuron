@@ -159,26 +159,30 @@ def line_chart(cid: str, title: str, sub: str, xs: list[int],
         f'concurrency</text>'
     )
     # End labels only if the series separate at the right edge.
-    ends = [ys[-1] for _, ys in series if ys and ys[-1] is not None]
+    ends = []
+    for _, ys in series:
+        vals = [v for v in ys if v is not None]
+        if vals:
+            ends.append(vals[-1])
     label_ends = len(ends) < 2 or min(
         abs(ypos(a) - ypos(b)) for i, a in enumerate(ends) for b in ends[i + 1:]
     ) >= 14
 
     for si, (name, ys) in enumerate(series):
-        pts = [(xpos[i], ypos(v)) for i, v in enumerate(ys) if v is not None]
+        pts = [(xpos[i], ypos(v), v) for i, v in enumerate(ys) if v is not None]
         if not pts:
             continue
-        d = " ".join(f"{'M' if k == 0 else 'L'}{x:.1f},{y:.1f}" for k, (x, y) in enumerate(pts))
+        d = " ".join(f"{'M' if k == 0 else 'L'}{x:.1f},{y:.1f}" for k, (x, y, _) in enumerate(pts))
         svg.append(f'<path d="{d}" fill="none" stroke="{series_var(si)}" stroke-width="2" '
                    f'stroke-linejoin="round" stroke-linecap="round"/>')
-        for x, y in pts:
+        for x, y, _ in pts:
             svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="{series_var(si)}" '
                        f'stroke="var(--surface-1)" stroke-width="2"/>')
         if label_ends:
-            ex, ey = pts[-1]
+            ex, ey, ev = pts[-1]
             svg.append(
                 f'<text x="{ex + 12:.1f}" y="{ey + 4:.1f}" class="endlab">'
-                f'{fmt(ys[-1])} <tspan class="endlab-name">{html.escape(name)}</tspan></text>'
+                f'{fmt(ev)} <tspan class="endlab-name">{html.escape(name)}</tspan></text>'
             )
     svg.append(f'<line class="crosshair" id="{cid}-cross" y1="{PAD_T}" '
                f'y2="{PAD_T + ih}" style="display:none"/>')
@@ -290,6 +294,7 @@ def build(points: list[dict[str, Any]], title: str, meta: dict[str, Any]) -> str
         charts="".join(charts), thead=head, tbody="".join(rows),
         svars_l="".join(f"--s{i + 1}:{lo};" for i, (lo, _) in enumerate(SERIES_COLORS)),
         svars_d="".join(f"--s{i + 1}:{dk};" for i, (_, dk) in enumerate(SERIES_COLORS)),
+        plot_w=PLOT_W,
     )
 
 
@@ -412,7 +417,7 @@ for (const el of document.querySelectorAll('script.cdata')) {{
     }}
     const box = svg.getBoundingClientRect();
     const card = svg.closest('.card').getBoundingClientRect();
-    const px = box.left - card.left + (gx / {{plot_w}}) * box.width;
+    const px = box.left - card.left + (gx / {plot_w}) * box.width;
     tip.style.opacity = 1;
     tip.style.left = Math.min(Math.max(px + 14, 8), card.width - tip.offsetWidth - 8) + 'px';
     tip.style.top = (box.top - card.top + 16) + 'px';
@@ -550,11 +555,12 @@ def main() -> None:
     title = args.title or (
         f"{meta.get('model', 'Serving')} — benchmark" if meta.get("model")
         else "Serving benchmark")
-    page = build(points, title, meta).replace("{plot_w}", str(PLOT_W))
+    page = build(points, title, meta)
 
     stem = args.out.with_suffix("")
     for f in formats:
         target = args.out if args.out.suffix.lstrip(".") == f else stem.with_suffix(f".{f}")
+        target.parent.mkdir(parents=True, exist_ok=True)
         if f == "html":
             target.write_text(page)
         elif f == "pdf":
