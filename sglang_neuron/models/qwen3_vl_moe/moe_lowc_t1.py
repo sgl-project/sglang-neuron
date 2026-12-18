@@ -63,6 +63,11 @@ R4 = os.environ.get("QWEN3_VL_LOWC_T1_R4", "0") == "1"
 N16 = os.environ.get("QWEN3_VL_LOWC_T1_N16", "1") == "1"
 # QWEN3_VL_LOWC_T1_LGP=1: max8 / find_index8 read the router logits in PSUM (no SBUF copy)
 LGP = os.environ.get("QWEN3_VL_LOWC_T1_LGP", "0") == "1"
+# QWEN3_VL_MOE_T1_OUT_BF16=1 (LNC2, q4 exchange): each core sums its H half's two partials on Vector into x's dtype
+# (bf16: the same round as the graph's convert) and stores that, so the decode graph has no fp32 -> bf16 convert
+# between the kernel and the all-reduce (a GpSimd DMA and one more core barrier, ~2.6 us a layer in the 1-stream
+# profile)
+OUT16 = os.environ.get("QWEN3_VL_MOE_T1_OUT_BF16", "0") == "1"
 
 
 def _wdma(dst, src, q):
@@ -77,7 +82,7 @@ def _wdma(dst, src, q):
 @nki.jit
 def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
     """x [1, H] bf16 (pre-norm), gamma [1, H], router_w [H, E] bf16, w_all [E, 128, H / 128 * 2I + H / 2] bf16
-    (pack_expert_weights). Returns the fp32 partial [1, H]."""
+    (pack_expert_weights). Returns the fp32 partial [1, H] (x's dtype with QWEN3_VL_MOE_T1_OUT_BF16=1 at LNC2)."""
     T, H = x.shape
     E = router_w.shape[1]
     H1 = H // P
@@ -283,7 +288,8 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
             nisa.nc_matmul(acc[CW * q : CW * q + 2, bank, :], hT[:, j, CW * c : CW * c + 2], dn(k, b),
                            tile_position=(0, CW * q), tile_size=(P, CW), accumulate=True)
 
-    out = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)
+    O16 = OUT16 and nc == 2 and Q4
+    out = nl.ndarray((T, H), dtype=x.dtype if O16 else nl.float32, buffer=nl.shared_hbm)
     # SBUF copy: [row, column] with row 32b + ro[a], column j: H column (2a + b) * 512 + j; rows1: row ro[a], column
     # 512b + j
     R, NB = (2, 2) if ONE else ((3 * CW + 1) if Q4 else (CW + 2), 1)
@@ -314,6 +320,14 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
         h1_ = 2 * CW * s
         nisa.sendrecv(src=accs[h0 : h0 + CW + 1], dst=recv[h1_ : h1_ + CW + 1], send_to_rank=1 - s,
                       recv_from_rank=1 - s, pipe_id=0)
+        if O16:
+            ysb = nl.ndarray((R, OCH), dtype=out.dtype, buffer=nl.sbuf)
+            for r, c0, hc, wd in rows(s):
+                nisa.tensor_tensor(dst=ysb[r : r + 1, 0:wd], data1=accs[r : r + 1, c0 : c0 + wd],
+                                   data2=recv[r : r + 1, c0 : c0 + wd], op=nl.add)
+                nisa.dma_copy(dst=out[:, hc : hc + wd], src=ysb[r : r + 1, 0:wd], dge_mode=nisa.dge_mode.hwdge,
+                              engine=nisa.engine.sync)
+            return out
         for r, c0, hc, wd in rows(s):
             nisa.dma_compute(dst=out[:, hc : hc + wd], srcs=[accs[r : r + 1, c0 : c0 + wd], recv[r : r + 1, c0 : c0 + wd]],
                              scales=[1.0, 1.0], reduce_op=nl.add)
