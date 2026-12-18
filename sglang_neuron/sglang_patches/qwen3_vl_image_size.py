@@ -31,6 +31,14 @@ FAST_PNG_ENV = "QWEN3_VL_FAST_PNG"
 # [patches, channels, 16, 16] (1.2 MB for 832x480, against 9.6 MB of fp32 patches); each scheduler rank rescales,
 # normalizes and repeats the frame for its own rows only (vision.py, bit-identical to the processor's fp32 values)
 PIXELS_U8_ENV = "QWEN3_VL_PIXELS_U8"
+# QWEN3_VL_PIXELS_U8_DIRECT=1 (with PIXELS_U8): after the HF processor has run once on an image of a size, later images
+# of that size skip it (their uint8 patches and the grid it gave are the whole artifact)
+U8_DIRECT_ENV = "QWEN3_VL_PIXELS_U8_DIRECT"
+# QWEN3_VL_PIXELS_U8_INLINE=1 (with PIXELS_U8): the uint8 feature rides the request's pickle to the scheduler instead
+# of a shared-memory segment, so the scheduler ranks skip the segment's barrier, materialize and all-reduce
+U8_INLINE_ENV = "QWEN3_VL_PIXELS_U8_INLINE"
+# the largest uint8 feature sent inline (an 832x480 image is 1.2 MB)
+U8_INLINE_MAX_BYTES = 8 << 20
 _PNG_PREFIX = "data:image/png;base64,"
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _SUBCLASSES = {}
@@ -148,16 +156,39 @@ def _resizing_subclass(base):
     if os.environ.get(PIXELS_U8_ENV, "0") == "1" and hasattr(base, "prepare_artifact_batch"):
         import dataclasses
 
+        # (width, height) -> (a processor-made artifact to copy, its grid): the HF processor ran once on an image of
+        # that size and its grid matched the uint8 patches, so later images of that size skip it (U8_DIRECT_ENV)
+        templates = {}
+
         def prepare_artifact_batch(self, entries, *args, **kwargs):
-            artifacts = base.prepare_artifact_batch(self, entries, *args, **kwargs)
             if not _u8_normalization_matches(getattr(getattr(self, "_processor", None), "image_processor", None)):
-                return artifacts
+                return base.prepare_artifact_batch(self, entries, *args, **kwargs)
+            if os.environ.get(U8_DIRECT_ENV, "0") == "1" and entries and all(
+                    getattr(getattr(e, "media", None), "size", None) in templates for e in entries):
+                from sglang.srt.multimodal.processors import qwen_vl
+
+                out = []
+                for entry in entries:
+                    template, grid = templates[entry.media.size]
+                    u8 = u8_patches(entry.media, grid.reshape(-1).tolist())
+                    if u8 is None:
+                        break
+                    out.append(dataclasses.replace(
+                        template, content_digest=entry.content_digest, artifact_key=entry.artifact_key,
+                        feature_hash=qwen_vl.resolve_multimodal_item_hash(existing_hash=0,
+                                                                          namespace=entry.artifact_key),
+                        feature=u8, model_specific_data={"image_grid_thw": grid.clone()}))
+                else:
+                    return out
+            artifacts = base.prepare_artifact_batch(self, entries, *args, **kwargs)
             out = []
             for artifact, entry in zip(artifacts, entries):
                 grid = (artifact.model_specific_data or {}).get("image_grid_thw")
                 u8 = None
                 if grid is not None and getattr(artifact, "feature", None) is not None:
                     u8 = u8_patches(entry.media, grid.reshape(-1).tolist())
+                if u8 is not None and set(artifact.model_specific_data) == {"image_grid_thw"}:
+                    templates.setdefault(getattr(entry.media, "size", None), (artifact, grid))
                 out.append(artifact if u8 is None else dataclasses.replace(artifact, feature=u8))
             return out
 
@@ -234,3 +265,33 @@ def register() -> None:
 
     __init__._neuron_fixed_size = True
     cls.__init__ = __init__
+    if os.environ.get(PIXELS_U8_ENV, "0") == "1" and os.environ.get(U8_INLINE_ENV, "0") == "1":
+        _inline_u8_features()
+
+
+def _inline_u8_features() -> None:
+    """The tokenizer's shared-memory wrap of multimodal tensors, leaving uint8 features (QWEN3_VL_PIXELS_U8) of up to
+    U8_INLINE_MAX_BYTES in the request itself."""
+    import torch
+    from sglang.srt.managers import tokenizer_manager
+
+    wrap = tokenizer_manager.wrap_shm_features
+    if getattr(wrap, "_neuron_u8_inline", False):
+        return
+
+    def wrap_shm_features(obj):
+        held = []
+        for item in getattr(getattr(obj, "mm_inputs", None), "mm_items", None) or ():
+            feature = getattr(item, "feature", None)
+            if (isinstance(feature, torch.Tensor) and feature.dtype == torch.uint8 and feature.is_cpu
+                    and feature.numel() <= U8_INLINE_MAX_BYTES):
+                held.append((item, feature))
+                item.feature = None
+        try:
+            return wrap(obj)
+        finally:
+            for item, feature in held:
+                item.feature = feature
+
+    wrap_shm_features._neuron_u8_inline = True
+    tokenizer_manager.wrap_shm_features = wrap_shm_features
