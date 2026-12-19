@@ -552,6 +552,13 @@ def check_host_sampler(server_args, megakernel=None, spec=None) -> None:
     from sglang_neuron import sampling
     from sglang_neuron.sglang_patches import source_guard
 
+    if sampling.device_grammar() and sampling.sampler_mode() != sampling.HOST_SAMPLER:
+        # under the overlap schedule a batch with a grammar row launches at its delayed sample
+        # (graph_runner._grammar_defers); the others stay overlapped
+        if getattr(server_args, "enable_speculative_decoding", False) or getattr(server_args, "speculative_algorithm",
+                                                                                  None):
+            raise ValueError("SGLANG_NEURON_DEVICE_GRAMMAR=1 is not served with speculative decoding")
+        return
     if sampling.sampler_mode() != sampling.HOST_SAMPLER:
         return
     source_guard.check_targets(_HOST_SAMPLER_SOURCES_MD5, __name__)
@@ -656,7 +663,7 @@ class NeuronSRTPlatform(SRTPlatform, NeuronDeviceMixin):
         # backend resolves, even a PD prefill server's disabled one (cuda_graph_setup.capture_decode_graph)
         server_args.enable_torch_compile = True
         # the device sampler refuses constrained requests at admission; the host sampler uses SGLang's grammar backend
-        if sampling.sampler_mode() != sampling.HOST_SAMPLER:
+        if sampling.sampler_mode() != sampling.HOST_SAMPLER and not sampling.device_grammar():
             server_args.grammar_backend = "none"
         # SGLang's idle mem-leak check counts pool slots the NEFF still holds
         # between steps; make it a warning.

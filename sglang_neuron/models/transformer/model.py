@@ -275,6 +275,9 @@ def _lm_head_greedy_wanted(config) -> bool:
         return False
     from sglang_neuron import sampling
 
+    if sampling.device_grammar():  # a grammar masks the full shard's logits, which the fused head does not return
+        return False
+
     return sampling.sampler_mode() == "greedy" and sampling.MAX_TOP_LOGPROBS == 0
 
 

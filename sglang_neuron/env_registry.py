@@ -22,6 +22,7 @@ CONFIG, DEBUG, INTERNAL, BENCHMARK = "config", "debug", "internal", "benchmark"
 KNOBS: dict = {
     # the device sampler
     "SGLANG_NEURON_SAMPLER": CONFIG,
+    "SGLANG_NEURON_DEVICE_GRAMMAR": CONFIG,
     "SGLANG_NEURON_MAX_TOP_LOGPROBS": CONFIG,
     # GPT-OSS's expert numeric format (models/gpt_oss/config.expert_format)
     "SGLANG_NEURON_GPT_OSS_EXPERTS": CONFIG,

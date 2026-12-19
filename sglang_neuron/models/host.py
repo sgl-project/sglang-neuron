@@ -219,12 +219,14 @@ class SampledExecution(nn.Module):
 
     def forward(self, **kwargs):
         rank = self.group.rank_in_group_tensor
+        vocab_mask = kwargs.pop("sampling_vocab_mask", None)  # SGLANG_NEURON_DEVICE_GRAMMAR
         if self.mode == "greedy":
-            return sampling.greedy_sharded_logits(self.model_graph(**kwargs), self.group, rank, self.vocabulary_size)
+            return sampling.greedy_sharded_logits(sampling.mask_vocab(self.model_graph(**kwargs), vocab_mask),
+                                                  self.group, rank, self.vocabulary_size)
         temperatures = kwargs.pop("sampling_temperatures")
         seeds = kwargs.pop("sampling_seeds")
         filters = kwargs.pop("sampling_filters", None)
-        logits = self.model_graph(**kwargs)
+        logits = sampling.mask_vocab(self.model_graph(**kwargs), vocab_mask)
         keys = sampling.noise_row_keys(seeds, sampling.sampled_positions(kwargs["positions"],
                                                                          kwargs["sampling_positions"]))
         if self.mode == "topk_topp":

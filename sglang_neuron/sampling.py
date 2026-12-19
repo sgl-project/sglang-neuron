@@ -63,6 +63,40 @@ _MIX_C2 = 0x42B2AE35
 _COLUMN_SALT = 0x1E3779B9
 
 
+def device_grammar() -> bool:
+    """SGLANG_NEURON_DEVICE_GRAMMAR=1: the device sampler serves constrained requests (json_schema, regex, ebnf,
+    structural_tag, so forced tool calls). SGLang's grammar backend fills each step's token bitmask on the host, the
+    runtime uploads each rank's vocabulary shard of it with the step's inputs, and the sampler masks the logits it
+    reduces. A step's mask follows the previous step's token: under the overlap schedule a batch with a grammar row
+    launches at its sample, which SGLang delays until the previous result is processed; other batches stay overlapped."""
+    return os.environ.get("SGLANG_NEURON_DEVICE_GRAMMAR", "0") == "1"
+
+
+def mask_vocab(logits: torch.Tensor, vocab_mask) -> torch.Tensor:
+    """Disallowed tokens (``vocab_mask`` 0, [R, shard] uint8, 1 for rows without a grammar) to -inf."""
+    if vocab_mask is None:
+        return logits
+    return logits.masked_fill(vocab_mask[: logits.shape[0], : logits.shape[-1]] == 0, float("-inf"))
+
+
+def grammar_shard_mask(bitmask: torch.Tensor, rows: int, start: int, width: int) -> torch.Tensor:
+    """xgrammar's int32 bitmask [r, ceil(V / 32)] (bit i of word j: token 32j + i) as the uint8 mask [rows, width]
+    of tokens [start, start + width); rows past r, and ids past the bitmask, are allowed (padding)."""
+    import numpy as np
+
+    out = torch.ones(rows, width, dtype=torch.uint8)
+    r = min(int(bitmask.shape[0]), rows)
+    words = bitmask[:r].to(torch.int32).contiguous().numpy()
+    first, last = start // 32, min(-(-(start + width) // 32), words.shape[1])
+    if r == 0 or first >= last:
+        return out
+    bits = np.unpackbits(words[:, first:last].view(np.uint8), axis=1, bitorder="little")
+    lo = start - first * 32
+    n = min(width, bits.shape[1] - lo)
+    out[:r, :n] = torch.from_numpy(np.ascontiguousarray(bits[:, lo:lo + n]))
+    return out
+
+
 def sampler_mode() -> str:
     """This server's sampler mode (SGLANG_NEURON_SAMPLER), validated."""
     mode = os.environ.get("SGLANG_NEURON_SAMPLER", "greedy").strip().lower() or "greedy"
@@ -630,7 +664,8 @@ def _validate_device_sampler_features(obj, get, hint=""):
         raise ValueError(f"Minimum-length token masking (min_new_tokens={get('min_new_tokens')}) is not applied by "
                          f"the Neuron device sampler{hint}")
     _refuse_beam_search(get)
-    constrained = [name for name in ("logit_bias", "json_schema", "regex", "ebnf", "structural_tag") if get(name)]
+    names = ("logit_bias",) if device_grammar() else ("logit_bias", "json_schema", "regex", "ebnf", "structural_tag")
+    constrained = [name for name in names if get(name)]
     if getattr(obj, "custom_logit_processor", None):
         constrained.append("custom_logit_processor")
     if constrained:
