@@ -116,10 +116,13 @@ def _wdma(dst, src, q):
 
 
 @nki.jit
-def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None, fp8_gu_scale=None, fp8_dn_scale=None):
+def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None, fp8_gu_scale=None, fp8_dn_scale=None,
+                fp8_col_scale=None, fp8_down_bf16=False):
     """x [1, H] bf16 (pre-norm), gamma [1, H], router_w [H, E] bf16, w_all [E, 128, H / 128 * 2I + H / 2] bf16
     (pack_expert_weights), or float8_e4m3fn with its two scales (as moe_lowc_bf16; QWEN3_VL_MOE_LOWC_FP8_DOUBLE_ROW
-    also runs gate/up in the fp8 double-row mode). Returns the fp32 partial [1, H] (x's dtype with
+    also runs gate/up in the fp8 double-row mode), or with per-column scales fp8_col_scale [E, 2, 2I] (one more DMA a
+    slot: its row onto the slot's two PSUM rows), or with fp8_down_bf16 quantize_packed_gu_fp8's fp8 gate/up and bf16
+    down bytes (moe_lowc_bf16). Returns the fp32 partial [1, H] (x's dtype with
     QWEN3_VL_MOE_T1_OUT_BF16=1 at LNC2). With
     ``h`` [1, H] (resid_enabled): the block's input is x + h, and the kernel returns (partial, x + h). With ``ar_mesh``
     (ar_enabled; every TP group's ranks as a tuple of tuples, since a ReplicaGroup cannot cross into the trace): the
@@ -127,23 +130,27 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None, fp8_g
     T, H = x.shape
     E = router_w.shape[1]
     H1 = H // P
-    GU = w_all.shape[2] - H // 2
+    MIX = fp8_down_bf16  # fp8 gate/up, the down rows' bf16 bytes (H bytes a row)
+    GU = w_all.shape[2] - (H if MIX else H // 2)
     W = GU // H1
     I = W // 2
-    WC = GU + H // 2
+    WC = GU + (H if MIX else H // 2)
     kernel_assert(T == 1 and E == P and H == 4 * OCH and W <= P and GU == H1 * W, "need T == 1, E == 128, H == 2048")
     _, nc, s = get_verified_program_sharding_info("moe_lowc_t1", (0, 1))
     AR = ar_mesh is not None
     kernel_assert(not AR or (nc == 2 and OUT16 and XMODE == "q4"), "the in-kernel all-reduce needs LNC2, q4, OUT_BF16")
     NSL = TOPK // nc  # slots of this core
     NJ = -(-NSL // 4)  # slot columns per PE column tile
-    FP8 = fp8_gu_scale is not None
-    DR = FP8 and FP8_DOUBLE_ROW
-    if FP8:
-        kernel_assert(fp8_dn_scale is not None, "fp8 experts need both scales")
+    FP8 = fp8_gu_scale is not None  # one constant scale per layer and region
+    COL = fp8_col_scale is not None  # per-column scales
+    DR = (FP8 or COL) and FP8_DOUBLE_ROW
+    if FP8 or COL:
+        kernel_assert(not (FP8 and COL), "fp8 experts take constant or per-column scales, not both")
+        kernel_assert(not MIX or (FP8 and GU % 2 == 0), "bf16 down rows need the constant gate/up scale")
+        kernel_assert(not FP8 or fp8_dn_scale is not None, "fp8 experts need both scales")
         kernel_assert(not DR or H1 % 2 == 0, "fp8 double-row gate/up pairs the H tiles")
-        print(f"MOE_LOWC_T1 trace: fp8=1 double_row={int(DR)} gu_scale={fp8_gu_scale} dn_scale={fp8_dn_scale}",
-              file=sys.stderr, flush=True)
+        print(f"MOE_LOWC_T1 trace: fp8=1 scale={'col' if COL else 'layer'} down_bf16={int(MIX)} double_row={int(DR)} "
+              f"gu_scale={fp8_gu_scale} dn_scale={fp8_dn_scale}", file=sys.stderr, flush=True)
 
     # loads: x and gamma as [16, 128] rows (h = h1 * 128 + p after the transpose), the router weights
     x16 = nl.ndarray((H1, P), dtype=x.dtype, buffer=nl.sbuf)
@@ -283,7 +290,7 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None, fp8_g
 
     # weight DMAs: slot k = position s + nc * k; gate/up rows of every slot first, then the down rows
     wgu = nl.ndarray((P, NSL, GU if SPLIT else WC), dtype=w_all.dtype, buffer=nl.sbuf)
-    wdn = nl.ndarray((W, NSL, H // 2), dtype=w_all.dtype, buffer=nl.sbuf) if SPLIT else None
+    wdn = nl.ndarray((W, NSL, H if MIX else H // 2), dtype=w_all.dtype, buffer=nl.sbuf) if SPLIT else None
     regs = []
     for k in range(NSL):
         r = nisa.register_alloc()
@@ -296,6 +303,14 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None, fp8_g
                 _wdma(wgu[:, k, i * cw : (i + 1) * cw], src[:, i * cw : (i + 1) * cw], _Q[(k + i) % len(_Q)])
             continue
         _wdma(wgu[:, k, :], src[:, 0:GU] if SPLIT else src, _Q[k % len(_Q)])
+    if COL:
+        # slot k's scale row (both copies) onto rows 32c, 32c + 1 of its slot column, on its gate/up queue
+        SS = nl.ndarray((P, NJ * W), dtype=fp8_col_scale.dtype, buffer=nl.sbuf)
+        nisa.memset(SS, 0.0, engine=nisa.engine.gpsimd)
+        for k in range(NSL):
+            c, j = k % 4, k // 4
+            _wdma(SS[CW * c : CW * c + 2, j * W : (j + 1) * W], fp8_col_scale.select(dim=0, index=regs[k]),
+                  _Q[k % len(_Q)])
     if SPLIT:
         for k in range(NSL):
             q = _QD[k % len(_QD)]
@@ -306,6 +321,10 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None, fp8_g
             _wdma(wdn[:, k, :], w_all.select(dim=0, index=r)[0:W, GU:WC], q)
 
     def dn(k, b):
+        if MIX:  # the bf16 down bytes viewed as bf16
+            if SPLIT:
+                return wdn.view(nl.bfloat16)[:, k, b * OCH : (b + 1) * OCH]
+            return wgu.view(nl.bfloat16)[0:W, k, GU // 2 + b * OCH : GU // 2 + (b + 1) * OCH]
         if SPLIT:
             return wdn[:, k, b * OCH : (b + 1) * OCH]
         return wgu[0:W, k, GU + b * OCH : GU + (b + 1) * OCH]
@@ -360,10 +379,18 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None, fp8_g
                            tile_position=(0, CW * c), tile_size=(P, CW), accumulate=(h1 > 0))
     # h2[32c + a, j, a * I : (a + 1) * I] = silu(g) * u * aff (rows 32c and 32c + 1 hold the token), else 0
     sg = nl.ndarray((P, NJ, I), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.activation(dst=sg, op=nl.silu, data=ps_g.ap(pattern=[[NJ * W, P], [W, NJ], [1, I]], offset=0),
-                    **({"scale": fp8_gu_scale} if FP8 else {}))
+    gate = ps_g.ap(pattern=[[NJ * W, P], [W, NJ], [1, I]], offset=0)
+    if COL:
+        gs = nl.ndarray((P, NJ, I), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=gs, data1=gate, data2=SS.ap(pattern=[[NJ * W, P], [W, NJ], [1, I]], offset=0),
+                           op=nl.multiply)
+        gate = gs
+    nisa.activation(dst=sg, op=nl.silu, data=gate, **({"scale": fp8_gu_scale} if FP8 else {}))
     nisa.tensor_tensor(dst=sg, data1=sg, data2=ps_g.ap(pattern=[[NJ * W, P], [W, NJ], [1, I]], offset=I),
                        op=nl.multiply)
+    if COL:  # the up column scale times the down row scale
+        nisa.tensor_tensor(dst=sg, data1=sg, data2=SS.ap(pattern=[[NJ * W, P], [W, NJ], [1, I]], offset=I),
+                           op=nl.multiply)
     h2 = nl.ndarray((P, NJ, W), dtype=nl.bfloat16, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=h2.ap(pattern=[[NJ * W, P], [W, NJ], [I, 2], [1, I]], offset=0),
                        data1=sg.ap(pattern=[[NJ * I, P], [I, NJ], [0, 2], [1, I]], offset=0),
