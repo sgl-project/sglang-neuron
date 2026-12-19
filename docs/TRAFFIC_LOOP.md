@@ -145,6 +145,15 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
 
 ### Prefill
 
+- Win (qwen3-vl 16156bc): a 2-row graph, LONG_DECODE_BS="1 2 3 6 13". 2 streams 193.7 tok/s a stream against
+  176.5 on 1 3 6 13 (moderation at 2 streams 188 against 194 ms); 1, 3, 6 and 13 streams unchanged (297, 172.9,
+  135.0, 98.6). Gate PASS.
+- Refuted: SGLANG_NEURON_MOE_HYBRID_HWDGE=0: 6 streams 130.4 (134.9), 13 streams 96.7 (98.5), moderation 122 ms
+  alone (117).
+- Profile, 1 row at 2048 (shipped): 3.59 ms a step (server 3.37 ms at 297 tok/s): experts (moe_lowc_t1) 1.05 ms,
+  attention 0.96 ms (attention_tkg 0.76, block 0.15, paged 0.06), collectives 0.72-0.79 ms (98 a step),
+  semaphores 0.21 ms, output projection 0.12, QKV 0.11; compute 2.21, DMA issue 0.38, exposed wait 0.21 ms.
+  Shortening the context from 8192 to 2048 cut attention 1.25 -> 0.96 ms only: the rest is per-layer fixed cost.
 - Prefill buckets must be KV segment tiles (512, 1024, 2048, ...): a 522-token moderation prompt runs the 1024
   graph, a 1222-token chat the 2048 graph (--cuda-graph-bs-prefill 640/768/1280/1536 refused at launch).
 - Host trace: ~40 ms launch-to-stream for ~0.5-0.8k tokens, ~53 ms for ~1.3k. Ceiling (estimate): ~3.4 TFLOP and
