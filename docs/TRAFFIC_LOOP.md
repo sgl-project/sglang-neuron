@@ -75,6 +75,13 @@ is about 23 s (fine at 6). Their three asks, with status:
      Result: greedy forced tool calls 175.6 / 102.5 / 76.4 tok/s at 1 / 6 / 13 streams, first token 133 / 179 / 198
      ms, against 157-161 / 89-91.5 / 71-74.4 on merged vision (two runs); 13/13 constrained answers token-identical to
      the host sampler; no errors. A win, merged to vision (d63478f), on by default under the flag.
+   - Host time split at 11-13 rows with early inputs (same run's trace): 11.92 ms a step (plain chat at 13 streams
+     about 10.3). The token wait is 7.22 ms (the device); then on the critical path the deferred launch, 1.84 ms:
+     xgrammar's fill 0.62 ms (13 rows one at a time, about 48 us a row), the mask's unpack and upload 0.35 ms (13 x
+     9496 bytes a rank), submit 0.68 ms; and 0.45 ms of result handling after the wait. At 1 stream the step is now
+     5.70 ms (was 6.23), the deferred launch 0.99 ms. Candidates: fill the rows in parallel (xgrammar's batch matcher
+     fills with a thread pool), and upload the packed int32 words (about 15 KB at 13 rows) and unpack on the device
+     with constant bit tests (no shifts of negative int32).
    - Host sampler at 32k with a 13-row decode graph crashes in warmup: NRT 1004, a sequencer fatal on every core at
      the first run of the 13-row, 32k-context graph, on two nodes (-59, -9), on plain vision f29b4e1 and on the
      grammar branch. Batch sizes up to 7 warm clean. The customer reported 13-stream host numbers, so their host
