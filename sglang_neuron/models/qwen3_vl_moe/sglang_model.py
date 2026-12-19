@@ -87,8 +87,10 @@ LOWC_FP8_MIN_T_ENV = "QWEN3_VL_MOE_LOWC_FP8_MIN_T"
 # scales per expert, gate/up per output column and down per input row, the up and down ones multiplied into one
 # [E, 2I] row the kernels take as an input (no TP-group max needed: the scales are data)
 LOWC_FP8_SCALE_ENV = "QWEN3_VL_MOE_LOWC_FP8_SCALE"
-# QWEN3_VL_MOE_LOWC_FP8_PART (with LOWC_FP8): all (default); gu / down = only that part rounded through e4m3fn, held in
-# the bf16 packed copy that the bf16 kernels read (an accuracy probe: no speed or memory change; MIN_T must stay 1)
+# QWEN3_VL_MOE_LOWC_FP8_PART (with LOWC_FP8): all (default); gu = gate/up as e4m3fn (per-layer scale) and down as
+# bf16 in one packed copy of mixed bytes (quantize_packed_gu_fp8; 0.70x the bf16 copy's bytes, which it replaces);
+# gu_probe / down_probe = only that part rounded through e4m3fn, held in the bf16 packed copy the bf16 kernels read
+# (an accuracy probe: no speed or memory change; MIN_T must stay 1)
 LOWC_FP8_PART_ENV = "QWEN3_VL_MOE_LOWC_FP8_PART"
 
 
@@ -98,8 +100,10 @@ def lowc_fp8_mode():
     part = os.environ.get(LOWC_FP8_PART_ENV, "all")
     if scale not in ("layer", "col"):
         raise ValueError(f"{LOWC_FP8_SCALE_ENV}={scale!r}: set layer or col")
-    if part not in ("all", "gu", "down"):
-        raise ValueError(f"{LOWC_FP8_PART_ENV}={part!r}: set all, gu or down")
+    if part not in ("all", "gu", "gu_probe", "down_probe"):
+        raise ValueError(f"{LOWC_FP8_PART_ENV}={part!r}: set all, gu, gu_probe or down_probe")
+    if part == "gu" and scale != "layer":
+        raise ValueError(f"{LOWC_FP8_PART_ENV}=gu takes the per-layer scale: leave {LOWC_FP8_SCALE_ENV} unset")
     return scale, part
 
 
@@ -173,9 +177,11 @@ class FusedExpertsMoE(SparseMoE):
         fp8_on = self.lowc and os.environ.get(LOWC_FP8_ENV, "0") == "1"
         scale_mode, part = lowc_fp8_mode() if fp8_on else ("layer", "all")
         # lowc_fp8: an e4m3fn packed copy the fp8 kernels read; a part-only probe rounds the bf16 copy instead
-        self.lowc_fp8 = fp8_on and part == "all"
+        self.lowc_fp8 = fp8_on and part in ("all", "gu")
         self.lowc_fp8_col = self.lowc_fp8 and scale_mode == "col"
-        probe = fp8_on and part != "all"
+        self.lowc_fp8_mix = self.lowc_fp8 and part == "gu"  # fp8 gate/up, bf16 down bytes
+        probe = fp8_on and part.endswith("_probe")
+        part = part[: -len("_probe")] if probe else part
         if self.lowc:
             from sglang_neuron.models.qwen3_vl_moe import moe_lowc_bf16 as lowc_mod
             from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import pack_expert_weights, quantize_packed_fp8
@@ -220,11 +226,14 @@ class FusedExpertsMoE(SparseMoE):
 
                 def packed_fp8(sl, rank):
                     # this rank's scales; load_weights raises them to the TP group's max (finalize_lowc_fp8)
-                    q, self.lowc_fp8_local = quantize_packed_fp8(
+                    quant = lowc_mod.quantize_packed_gu_fp8 if self.lowc_fp8_mix else quantize_packed_fp8
+                    q, self.lowc_fp8_local = quant(
                         pack_expert_weights(gate_up([sl[0]], rank), down([sl[1]], rank)), self.lowc_fp8_gu_cols)
                     return q
 
-                self.lowc_weight_fp8 = nn.Parameter(torch.empty(local, 128, width, dtype=torch.float8_e4m3fn),
+                # PART=gu: the down columns' bf16 bytes, 2 a column
+                fp8_width = width + hidden // 2 if self.lowc_fp8_mix else width
+                self.lowc_weight_fp8 = nn.Parameter(torch.empty(local, 128, fp8_width, dtype=torch.float8_e4m3fn),
                                                     requires_grad=False)
                 set_weight_loader(self.lowc_weight_fp8, SafetensorsWeightLoader(transform=packed_fp8))
         self.ep_prefill = os.environ.get(EP_PREFILL_ENV, "0") == "1"
@@ -287,7 +296,8 @@ class FusedExpertsMoE(SparseMoE):
             return self.lowc_weight_fp8, {"fp8_col_scale": self.lowc_fp8_scale}
         if self.lowc_fp8 and rows >= int(os.environ.get(LOWC_FP8_MIN_T_ENV, "1")):
             gu, dn = self.lowc_fp8_scales
-            return self.lowc_weight_fp8, {"fp8_gu_scale": gu, "fp8_dn_scale": dn}
+            return self.lowc_weight_fp8, {"fp8_gu_scale": gu, "fp8_dn_scale": dn,
+                                          **({"fp8_down_bf16": True} if self.lowc_fp8_mix else {})}
         return self.lowc_weight, {}
 
     def forward(self, x, real=None):
@@ -681,7 +691,8 @@ def finalize_lowc_fp8(graphs: dict) -> None:
         modules = by_name[name]
         if (gu, dn) != tuple(mine):
             p = modules[0].lowc_weight_fp8
-            q = requantize_packed_fp8(p.detach().to("cpu"), modules[0].lowc_fp8_gu_cols, mine, (gu, dn))
+            q = requantize_packed_fp8(p.detach().to("cpu"), modules[0].lowc_fp8_gu_cols, mine, (gu, dn),
+                                      down_bf16=modules[0].lowc_fp8_mix)
             new = nn.Parameter(q.to(p.device), requires_grad=False)
             for m in modules:
                 m._parameters["lowc_weight_fp8"] = new
@@ -717,7 +728,7 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3MoeForCausalLM):
 
     def load_weights(self, weights):
         super().load_weights(weights)
-        if os.environ.get(LOWC_FP8_ENV, "0") == "1" and lowc_fp8_mode() == ("layer", "all"):
+        if os.environ.get(LOWC_FP8_ENV, "0") == "1" and lowc_fp8_mode() in (("layer", "all"), ("layer", "gu")):
             # the per-layer constants (col scales are data; a part-only probe keeps bf16 kernels)
             finalize_lowc_fp8(self.model_graphs)
         if self.vision is not None:

@@ -143,11 +143,26 @@ def quantize_packed_fp8(packed, gu_cols: int, scales=None):
     return q.contiguous(), (float(scales[0]), float(scales[1]))
 
 
-def requantize_packed_fp8(q, gu_cols: int, local, group):
+def quantize_packed_gu_fp8(packed, gu_cols: int):
+    """QWEN3_VL_MOE_LOWC_FP8_PART=gu: pack_expert_weights' [E, 128, WC] bf16 tensor -> ([E, 128, gu_cols + 2 (WC -
+    gu_cols)] float8_e4m3fn bytes, (gate/up scale, 1.0)): the gate/up columns as e4m3fn at this tensor's power-of-two
+    scale, then the down columns' bf16 bytes as they are (the kernels view that part of a loaded row as bf16)."""
+    import torch
+
+    q, (s_gu, _) = quantize_packed_fp8(packed, gu_cols)
+    dn = packed[..., gu_cols:].to(torch.bfloat16).contiguous().view(torch.float8_e4m3fn)
+    return torch.cat([q[..., :gu_cols], dn], dim=-1).contiguous(), (s_gu, 1.0)
+
+
+def requantize_packed_fp8(q, gu_cols: int, local, group, down_bf16: bool = False):
     """An e4m3fn tensor quantized at the ``local`` scales -> the same at the (larger or equal) ``group`` scales. Both
     are powers of two, so the rescale is exact except for values it moves below e4m3fn's smallest normal."""
     import torch
 
+    if down_bf16:  # quantize_packed_gu_fp8's layout: the down bytes are bf16, left as they are
+        out = q.clone()
+        out[..., :gu_cols] = (q[..., :gu_cols].float() * (local[0] / group[0])).to(torch.float8_e4m3fn)
+        return out.contiguous()
     w = q.float()
     out = torch.empty(w.shape, dtype=torch.float8_e4m3fn)
     out[..., :gu_cols] = (w[..., :gu_cols] * (local[0] / group[0])).to(torch.float8_e4m3fn)
@@ -381,18 +396,21 @@ def route_slots(lg, c, T, E, NS, aff_scale=None):
 
 
 @nki.jit
-def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn_scale=None, fp8_col_scale=None):
+def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn_scale=None, fp8_col_scale=None,
+                  fp8_down_bf16=False):
     """x [T, H] bf16 (pre-norm), gamma [1, H], router_w [H, E] bf16, w_all [E, 128, H / 128 * 2I + H / 2] bf16
     (pack_expert_weights of the served gate_up / down), or float8_e4m3fn (quantize_packed_fp8) with its two scales as
     fp8_gu_scale / fp8_dn_scale, or with its per-column scales as fp8_col_scale [E, 2, 2I] (quantize_packed_fp8_col).
-    Returns the fp32 partial [T, H]."""
+    fp8_down_bf16 (with the constant scales): w_all is quantize_packed_gu_fp8's layout, e4m3fn gate/up and the down
+    rows' bf16 bytes (viewed as bf16 in SBUF; fp8_dn_scale 1.0). Returns the fp32 partial [T, H]."""
     T, H = x.shape
     E = router_w.shape[1]
     H1 = H // P
-    GU = w_all.shape[2] - H // 2  # gate/up columns of a packed row
+    MIX = fp8_down_bf16  # fp8 gate/up, bf16 down bytes (H bytes: H / 2 bf16 columns)
+    GU = w_all.shape[2] - (H if MIX else H // 2)  # gate/up columns of a packed row
     W = GU // H1
     I = W // 2
-    WC = GU + H // 2
+    WC = GU + (H if MIX else H // 2)
     kernel_assert(T <= CW // 2 and E == P and w_all.shape[1] == P and GU == H1 * W and W <= P,
                   f"need T <= 16, E == 128, 2I <= 128 (T={T}, E={E}, I={I})")
     _, nc, s = get_verified_program_sharding_info("moe_lowc_bf16", (0, 1))
@@ -409,9 +427,11 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     DR = (FP8 or COL) and FP8_DOUBLE_ROW
     if FP8 or COL:
         kernel_assert(not (FP8 and COL), "fp8 experts take constant or per-column scales, not both")
+        kernel_assert(not MIX or (FP8 and GU % 2 == 0), "bf16 down rows need the constant gate/up scale")
         kernel_assert(not FP8 or fp8_dn_scale is not None, "fp8 experts need both scales")
         kernel_assert(not DR or H1 % 2 == 0, "fp8 double-row gate/up pairs the H tiles")
-        print(f"MOE_LOWC trace: T={T} fp8=1 scale={'col' if COL else 'layer'} double_row={int(DR)} "
+        print(f"MOE_LOWC trace: T={T} fp8=1 scale={'col' if COL else 'layer'} down_bf16={int(MIX)} "
+              f"double_row={int(DR)} "
               f"gu_scale={fp8_gu_scale} dn_scale={fp8_dn_scale}", file=sys.stderr, flush=True)
 
     # NBUF main weight buffers (main tile t in buffer t % NBUF) and one overflow buffer, cleared once (its loads are
@@ -569,9 +589,10 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
             c, j = k % CT, k // CT
             for b in range(2):
                 q = 2 * (k % 2) + b
-                col = GU + b * OCH
+                col = (GU // 2 if MIX else GU) + b * OCH
+                wd = wb.view(nl.bfloat16) if MIX else wb  # bf16 down rows: the row's bytes past GU as bf16
                 nisa.nc_matmul(acc[CW * q : CW * q + 2 * T], hT[:, j, CW * c : CW * c + 2 * T],
-                               wb[0:W, k, col : col + OCH], tile_position=(0, CW * q), tile_size=(P, CW),
+                               wd[0:W, k, col : col + OCH], tile_position=(0, CW * q), tile_size=(P, CW),
                                accumulate=True)
 
     # every tile unrolled. Main tile t + NBUF - 1's loads go out (into another buffer) before main tile t's compute;
