@@ -78,6 +78,12 @@ _OQ = os.environ.get("QWEN3_VL_LOWC_OQ", "p")
 # and 64..127. The second DMA goes out on QWEN3_VL_LOWC_WSPLIT_Q2 (s = Sync, default; a = Scalar; p = GpSimd).
 # Exact: the same bytes reach every SBUF location the matmuls read.
 WSPLIT = os.environ.get("QWEN3_VL_LOWC_WSPLIT", "")
+# QWEN3_VL_LOWC_ROUTE_EARLY=1: the router reads bf16(x * gamma) (no norm scale) and the expert ids come from those
+# logits (the per-token norm scale rstd > 0 does not change a token's top-8), so the weight DMAs no longer wait for
+# the norm; the affinities apply rstd inside the softmax's exp (exp(rstd * (l - max))). Numerics: the router input
+# is rounded to bf16 before the norm scale instead of after (logits move by bf16 rounding; a near-tied 8th expert
+# can flip); the experts still read bf16(normed x).
+ROUTE_EARLY = os.environ.get("QWEN3_VL_LOWC_ROUTE_EARLY", "0") == "1"
 _WQ2 = os.environ.get("QWEN3_VL_LOWC_WSPLIT_Q2", "s")
 OVAT = int(os.environ.get("QWEN3_VL_LOWC_OVAT", "0"))
 _OMS = os.environ.get("QWEN3_VL_LOWC_OMS", "gpsimd")
@@ -279,7 +285,7 @@ def static_tiles(T, E, nc, TS):
     return max(1, -(-int(n + 0.999) // TS))
 
 
-def rstd_rows(x_sb, T, H, eps):
+def rstd_rows(x_sb, T, H, eps, col=False):
     """rsqrt(mean(x^2) + eps) of every token, as a row on all 128 partitions: [128, T] fp32 in PSUM (the [T, 128]
     broadcast transposed on the PE, bit-exact), in SBUF."""
     # sum of squares: half the columns on Scalar, half on Vector
@@ -306,7 +312,7 @@ def rstd_rows(x_sb, T, H, eps):
     nisa.nc_transpose(dst=rT, data=rb)
     r_sb = nl.ndarray((P, T), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=r_sb, src=rT, engine=nisa.engine.scalar)
-    return r_sb
+    return (r_sb, rstd) if col else r_sb
 
 
 def route_consts(T, E, NS, nc, s):
@@ -341,7 +347,7 @@ def route_consts(T, E, NS, nc, s):
     return c
 
 
-def route_slots(lg, c, T, E, NS, aff_scale=None):
+def route_slots(lg, c, T, E, NS, aff_scale=None, lg_scale=None):
     """Router logits lg [T, E] (PSUM) -> exactly top-8 (ties to the lower id), the picked experts compacted; core s of
     nc takes compacted positions s, s + nc, ... Returns ids [2, NS] int32 (row 0: unused slots expert 0, for the first
     fill of each weight buffer; row 1: unused slots E, out of range, their loads skipped) and the renormalised slot
@@ -369,9 +375,15 @@ def route_slots(lg, c, T, E, NS, aff_scale=None):
     nisa.tensor_scalar(dst=ids, data=ps_id, op0=nl.add, operand0=c["badd"])
     # affinities: exp(lg - max) on the picks, renormalised (the softmax denominator cancels)
     nmx = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_scalar(dst=nmx, data=top8[:, 0:1], op0=nl.multiply, operand0=-1.0)
     ex = nl.ndarray((T, E), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.activation(dst=ex, op=nl.exp, data=lg, bias=nmx)
+    if lg_scale is None:
+        nisa.tensor_scalar(dst=nmx, data=top8[:, 0:1], op0=nl.multiply, operand0=-1.0)
+        nisa.activation(dst=ex, op=nl.exp, data=lg, bias=nmx)
+    else:
+        # unscaled logits (QWEN3_VL_LOWC_ROUTE_EARLY): exp(rstd * l - rstd * max)
+        nisa.tensor_scalar(dst=nmx, data=top8[:, 0:1], op0=nl.multiply, operand0=lg_scale, op1=nl.multiply,
+                           operand1=-1.0)
+        nisa.activation(dst=ex, op=nl.exp, data=lg, bias=nmx, scale=lg_scale)
     sel = nl.ndarray((T, E), dtype=nl.float32, buffer=nl.sbuf)
     ksum = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.scalar_tensor_tensor(dst=sel, data=msk, op0=nl.multiply, operand0=1.0, op1=nl.multiply, operand1=ex,
@@ -474,7 +486,19 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     tpx = nl.ndarray((P, H1, TPAD), dtype=nl.bfloat16, buffer=nl.psum)
     for h1 in range(H1):
         nisa.nc_transpose(dst=tpx[:, h1, 0:T], data=x_sb[:, h1 * P : (h1 + 1) * P])
-    rT = rstd_rows(x_sb, T, H, eps)
+    ps_lg = nl.ndarray((T, E), dtype=nl.float32, buffer=nl.psum)
+    rcol = None
+    if ROUTE_EARLY:
+        # the router on bf16(x * gamma) first, off the norm's path (the ids do not need rstd)
+        xg = nl.ndarray((P, H1, T), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=xg, data1=tpx[:, :, 0:T], data2=gT.ap(pattern=[[H1, P], [1, H1], [0, T]], offset=0),
+                           op=nl.multiply)
+        nisa.nc_matmul(ps_lg, cs["ones1"], cs["nud"], accumulate=False)
+        for h1 in range(H1):
+            nisa.nc_matmul(ps_lg, xg[:, h1, :], rw[:, h1, :], accumulate=True)
+        rT, rcol = rstd_rows(x_sb, T, H, eps, col=True)
+    else:
+        rT = rstd_rows(x_sb, T, H, eps)
     xr = nl.ndarray((P, H1, T), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=xr, data1=tpx[:, :, 0:T], data2=rT.ap(pattern=[[T, P], [0, H1], [1, T]], offset=0),
                        op=nl.multiply)
@@ -482,12 +506,13 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     nisa.tensor_tensor(dst=xT.ap(pattern=[[H1 * 2 * T, P], [2 * T, H1], [T, 2], [1, T]], offset=0),
                        data1=xr.ap(pattern=[[H1 * T, P], [T, H1], [0, 2], [1, T]], offset=0),
                        data2=gT.ap(pattern=[[H1, P], [1, H1], [0, 2], [0, T]], offset=0), op=nl.multiply)
-    ps_lg = nl.ndarray((T, E), dtype=nl.float32, buffer=nl.psum)
-    nisa.nc_matmul(ps_lg, cs["ones1"], cs["nud"], accumulate=False)
-    for h1 in range(H1):
-        nisa.nc_matmul(ps_lg, xT[:, h1, 0:T], rw[:, h1, :], accumulate=True)
+    if not ROUTE_EARLY:
+        nisa.nc_matmul(ps_lg, cs["ones1"], cs["nud"], accumulate=False)
+        for h1 in range(H1):
+            nisa.nc_matmul(ps_lg, xT[:, h1, 0:T], rw[:, h1, :], accumulate=True)
     ids, affs = route_slots(ps_lg, cs, T, E, NS,
-                            aff_scale=fp8_aff_factor(fp8_gu_scale, fp8_dn_scale, SILU_EXP) if FP8 else None)
+                            aff_scale=fp8_aff_factor(fp8_gu_scale, fp8_dn_scale, SILU_EXP) if FP8 else None,
+                            lg_scale=rcol)
     xq = fp8_stationary_x(xT, H1, 2 * T, w_all.dtype) if DR else None
     if COL:
         # SS[32c + r, 2I j + n] = scale row n of slot 4j + c (r < 2T), the gate/up output layout: the one-hot slot
