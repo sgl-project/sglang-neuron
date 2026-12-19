@@ -61,8 +61,15 @@ is about 23 s (fine at 6). Their three asks, with status:
      branch q3vl-device-grammar-split, not merged). Not needed, since the mask costs nothing with overlap on; and it
      cannot work as built: decode graphs compile with keep_tensor_guards_unsafe, so a call with one more kwarg reuses
      the plain graph (no NEFF recorded for any of the 21 twins; the SPMD check refused warmup, q3vl-trf-gsplit).
-   - Remaining gap: a grammar step cannot overlap the next (token back, grammar accept, mask fill, upload, launch):
-     6.4 ms a step at 1 stream against 4.0 ms for plain chat. Being measured.
+   - Remaining gap: a grammar step cannot overlap the next: 6.2 ms a step at 1 stream against 4.0 ms for plain chat.
+     Host time split (q3vl-trf-gtrace, host trace on rank 0, merged vision; repeat 157.6 / 88.9 tok/s at 1 / 6
+     streams): at 1 stream the step is the token wait 3.12 ms (the device running the previous step), the deferred
+     launch 1.44 ms (input build 0.42, submit 0.66, grammar fill 0.07 of which xgrammar 0.06, mask unpack and upload
+     0.06), the result 0.18 and the next forward's scheduling (run_batch 0.62, receive 0.25, select 0.21, stream
+     0.10); accept_token 0.01. At 6 streams: 10.74 ms a step, fill 0.31, upload 0.15, deferred launch 1.91. The
+     grammar work is about 0.15 ms of 6.2: the cost is the ordinary input build and submit moved onto the critical
+     path. Next (q3vl-trf-gearly, branch q3vl-grammar-early-inputs, SGLANG_NEURON_DEVICE_GRAMMAR_EARLY_INPUTS=1):
+     build the step's inputs at its forward, overlapped, and fill and upload only the mask at the launch.
    - Host sampler at 32k with a 13-row decode graph crashes in warmup: NRT 1004, a sequencer fatal on every core at
      the first run of the 13-row, 32k-context graph, on two nodes (-59, -9), on plain vision f29b4e1 and on the
      grammar branch. Batch sizes up to 7 warm clean. The customer reported 13-stream host numbers, so their host
