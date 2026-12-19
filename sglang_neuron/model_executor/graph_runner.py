@@ -392,6 +392,9 @@ class NeuronModelRuntime:
         self.model_tp_rank = get_attn_tp_group().rank_in_group
         self.model_tp_size = get_attn_tp_group().world_size
         self.rank_tensor = torch.tensor([self.model_tp_rank], dtype=torch.int32, device=neuron_device())
+        from sglang_neuron import sampling as _sampling
+
+        self._device_grammar = _sampling.device_grammar()
         sa = model_runner.server_args
         role = str(getattr(sa, "disaggregation_mode", "null"))
         # graph families: a disaggregated role builds its own phase only; an aggregated server builds one runtime per
@@ -1200,6 +1203,8 @@ class NeuronModelRuntime:
 
         if self.sampler_mode in DRAWING_MODES:
             out.update(self._sampling_inputs(md, n, padded_reqs, temperatures, seeds, dev, filters))
+        if self._device_grammar:
+            out["sampling_vocab_mask"] = self._grammar_input(md, padded_reqs, dev)
         if extra_d:  # last, where a subclass adding its own upload puts them: the same argument order
             out.update(extra_d)
         return out
@@ -1247,6 +1252,43 @@ class NeuronModelRuntime:
         if md.is_prefill:
             return {name: upload(value, dev) for name, value in host.items()}
         return {name: self._staged(name, value, dev) for name, value in host.items()}
+
+    def _grammar_input(self, md, rows: int, dev):
+        """SGLANG_NEURON_DEVICE_GRAMMAR: this rank's vocabulary shard of the step's grammar mask, uint8 [rows, shard]
+        (1: allowed). Rows without a grammar, padding and synthetic dispatches allow every token."""
+        from sglang_neuron import sampling
+        from sglang_neuron.backend.device_io import upload
+
+        width = -(-self.vocab_size // self.model_tp_size)
+        bitmask = getattr(md, "grammar_bitmask", None)
+        host = (torch.ones(rows, width, dtype=torch.uint8) if bitmask is None
+                else sampling.grammar_shard_mask(bitmask, rows, self.model_tp_rank * width, width))
+        if md.is_prefill:
+            return upload(host, dev)
+        return self._staged("sampling_vocab_mask", host, dev)
+
+    def _note_grammar(self, fb, md) -> None:
+        """SGLANG_NEURON_DEVICE_GRAMMAR: the batch's grammar bitmask on md (None: no row has a grammar), filled as
+        SGLang's SamplingBatchInfo.update_regex_vocab_mask fills it, on the host."""
+        if not self._device_grammar:
+            return
+        md.grammar_bitmask = None
+        si = getattr(fb, "sampling_info", None)
+        grammars = getattr(si, "grammars", None)
+        if not grammars:
+            return
+        from sglang.srt.constrained.base_grammar_backend import GrammarRow
+
+        first = next((g for g in grammars if g), None)
+        if first is None:
+            return
+        rows = len(grammars)
+        mask = first.allocate_vocab_mask(vocab_size=si.vocab_size, batch_size=rows, device="cpu")
+        entries = [GrammarRow(row=i, grammar=g) for i, g in enumerate(grammars)
+                   if g and not g.finished and not g.is_terminated()]
+        if entries:
+            first.fill_vocab_mask_batched(entries, mask)
+            md.grammar_bitmask = mask
 
     def _staged(self, key, host: torch.Tensor, dev):
         """Reuse the device copy of a decode input whose host value is unchanged.
@@ -1417,6 +1459,7 @@ class NeuronModelRuntime:
         fingerprint (None on the first stage), and a non-last stage returns its boundary's descriptor."""
         bucket = bucket or self.buckets.prefill_bucket(md.num_tokens)
         token_ids = fb.input_ids.to("cpu")[: md.num_tokens]
+        self._note_grammar(fb, md)
         if not getattr(self, "pp_active", False):
             if pp_proxy is not None:
                 raise RuntimeError("a pipeline boundary reached a runtime that is not a pipeline stage")
@@ -1634,6 +1677,7 @@ class NeuronModelRuntime:
         """A decode forward. On a PP stage ``pp_proxy`` is the previous stage's step descriptor and batch fingerprint
         (None on the first stage), and a non-last stage returns its boundary's descriptor."""
         token_ids = fb.input_ids.to("cpu")[: md.num_tokens]
+        self._note_grammar(fb, md)
         if getattr(self, "pp_active", False):
             return self._run_decode_stage(fb, md, bucket, context, token_ids, pp_proxy)
         if pp_proxy is not None:
