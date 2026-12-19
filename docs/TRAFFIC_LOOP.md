@@ -158,6 +158,17 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   the cached-prefix answer differs from cold at word 5).
 - Crashed at warmup (NRT 1004): a graph between 6 and 13 rows in every form tried (1 2 3 6 8 13; 1 2 3 6 9 13 over
   4096 alone), and QWEN3_VL_LOWC_QMAP=sa on the shipped set: the same program-sequence-dependent crash.
+- FP8 experts in the decode kernels (opt-in QWEN3_VL_MOE_LOWC_FP8=1, plugin 63a9137; default off, off is the
+  old code): e4m3fn expert weights, one power-of-two scale per layer for gate/up and one for down (max over the TP
+  group), the fp8 copy replaces the bf16 decode copy (~4.0 -> 2.0 GB a rank). On shipped 1 2 3 4 6 13: 1 stream
+  306.0 tok/s (297.7), moderation 115 ms (117); 4 streams 175.6 (162.9); 6 streams 144.8 (132.0), moderation
+  378 ms (394); 13 streams 107.2 (98.6), moderation 692 ms (712); first token unchanged. FAILS the CPU gate:
+  58/64, CE 0.320 against the shipped answer's 57/61, CE 0.256 (first CPU disagreement at token 23, logit gap
+  0.08; most gaps under 0.3). Not on by default; the customer's reference deployment runs FP8 weights, so it is
+  a quality trade-off for them to choose.
+- Refuted (expert-kernel tiling and DMA on shipped 1 2 3 4 6 13, control 297.7 / 132.0 / 98.6): TSO=8 (13 streams
+  95.4), LAST=0 (6 streams 129.8), TS=12 (6 streams 96.2, 13 streams 62.7), OQ=s (1 stream 294.8, 13 streams
+  97.2), OVAT=1 (13 streams 95.8); a 5-row graph (5 streams 139.3 against 136.4 but 1 stream 290.8).
 - Profile, 1 row at 2048 (shipped): 3.59 ms a step (server 3.37 ms at 297 tok/s): experts (moe_lowc_t1) 1.05 ms,
   attention 0.96 ms (attention_tkg 0.76, block 0.15, paged 0.06), collectives 0.72-0.79 ms (98 a step),
   semaphores 0.21 ms, output projection 0.12, QKV 0.11; compute 2.21, DMA issue 0.38, exposed wait 0.21 ms.
