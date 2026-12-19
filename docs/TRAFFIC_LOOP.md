@@ -464,3 +464,38 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   loop's barriers cost more than the skipped tiles: 1 / 6 / 7 / 13 streams 305.5 or 296.1 / 152 / 128 / 103.6
   (306 / 154.2 / 140.1 / 108.2); one run died at 13 streams with a device execution error on every rank. The
   13-row attention custom-call is about 1.3 ms of Sync-engine waits, 0.31 ms GpSimd work and 0.26 ms GpSimd waits.
+
+### 2026-12-19 (evening): the topk_topp decode compiles at -O2
+
+The customer samples with topk_topp, which ran 15-20% below greedy (1 / 6 / 13 streams 246.6 / 131.4 / 97.1 against
+306 / 154 / 108 tok/s). Breakdown, 6-row decode profile of topk_topp (q3vl-trf-ptk6 / anatk6, plugin c186ce1): 7.59 ms a
+step against greedy's 5.89 (anapk6, an earlier build); compute 4.20 against 3.46 ms, collective-only time 1.91 against
+0.97 ms. The sampler's own engine time: the XLA LM head GEMV 0.41 ms (the greedy kernel 0.05), the Gumbel noise hash
+over the rank's 9496 tokens about 0.6 ms (sampling.py:95-117), the two rotational top-256 passes about 0.7 ms
+(rotational_topk_utils.py), the tempered scores 0.14 ms. Engines overlap, so these sum past the step's gap. The logits
+reaching the sampler are the rank's shard (the [topk] log reads vocab=9496), not a gathered full vocabulary.
+
+The cause found first: the decode compiled at -O1 under topk_topp (and with top logprobs), from a host.py rule that
+-O2 miscompiled the sampler's top-k. That top-k now runs in NKI kernels (sampling_topk), which the XLA level does not
+compile. SGLANG_NEURON_SAMPLED_DECODE_O2 (fork branch q3vl-sampled-o2 1a583c3): on by default under topk_topp, 0 keeps
+-O1. Each config against a control on the same node (other users' CPU jobs share the nodes):
+
+| Config | 1 stream | 6 streams | 13 streams | Seeded answers (4) |
+|---|---|---|---|---|
+| control -O1, node -22 (q3vl-trf-ta) | 251.3 | 131.5 | 97.1 | reference |
+| control -O1, node -137 (q3vl-trf-ta2) | 250.7 | 131.6 | 97.3 | identical |
+| -O2 (q3vl-trf-tb, -137) | 268.5 | 142.1 | 102.1 | identical |
+| -O2 + NKI LM head (q3vl-trf-tc, -22) | 264.0 | 142.2 | 102.9 | 3 of 4 differ |
+
+- **Ships**: -O2, +7 / +8 / +5% at 1 / 6 / 13 streams; first token unchanged (69-76 ms); image gate PASS; the four
+  seeded sampled answers (T 0.7, top_p 0.8, top_k 20) identical to both controls. Teacher-forced gate on the -O2
+  topk_topp path (q3vl-trf-tt, top logprobs from the filter pool): 411/417 (61/66, 58/58, 128/128, 37/37, 127/128), CE
+  0.2829 / 0.1442 / 0.0287 / 0.0003 / 0.3096 against the CPU fp32 references, against the shipped greedy -O1 409/417.
+- Refuted: the NKI LM head for the sampled modes (QWEN3_VL_LM_HEAD_LOGITS=1, lm_head_greedy's weight stream storing the
+  bf16 logits, fork branch q3vl-topk-pool e05b702): no gain over -O2 alone, and it changes 3 of 4 seeded answers and
+  the greedy image answer (its accumulation order rounds some logits differently). Not merged.
+- In work: the filter pool size (SGLANG_NEURON_TOPK_POOL, q3vl-topk-pool), tested alone at -O1; a 32-token pool
+  changes draws for top_p-only or top_k > 32 requests whenever the nucleus passes 32 tokens, so it is measured on the
+  traffic prompts first (scripts/sglang_traffic_bench.py --nucleus). Within one run, a seeded repeat of the first
+  request does not match its first answer, while all runs agree with each other; the likely cause is the prefix
+  cache (the image gates show cached against cold differing too), checked next with the cache flushed first.
