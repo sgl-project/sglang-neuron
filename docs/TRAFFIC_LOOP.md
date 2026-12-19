@@ -326,3 +326,14 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   compute, collective only 1.07, exposed wait 0.60.
 - Refuted from the docs, not built: fp8 double-row for the down matmul (double-row cannot combine with the column
   tiling the down matmul uses for four experts at once; FP8_DOUBLE_ROW on gate/up was already slower).
+- Experts at 6 rows (1.85 ms of the 5.89 ms step): gate/up matmul 355 us + weight loads 88 (floor estimate ~260 us:
+  fp8 bytes over four 32-column PE tiles), down 162, weight-DMA issue on Sync 203, activation-table loads ~211 us;
+  per layer ~10 us of routing precede the weight loads, then weight arrival paces gate/up. Refuted: rsqrt on Vector
+  (fork q3vl-lowc-rsqrt-dve: NKI allows tensor_scalar rsqrt only on GpSimd, trace fails); LOWC_RSQRT_POOL=1 alone
+  305.6 / 149.8 / 107.0 (teacher 409/417, CE 0.1698; the table loads are not on the critical path); crashed:
+  LOWC_QMAP=sa (Sync/Scalar alternating weight queues), NRT 1004 at decode warmup.
+- Attention at 6 rows: of 0.96 ms compute, ~0.61 ms is the K transpose on PE (attention_tkg.py:2465 + the PSUM copy
+  at :2478; K-read floor ~0.1 ms). Refuted: PE_KT=1 (DMA transpose; 4 / 6 streams 173.7 / 149.4 against 178.4 /
+  151.6); a 1536-token context rung (1 / 6 / 13 streams 293.3 / 151.9 / 97.5) and 1536+1792 (288.4 / 139.4 / 75.9):
+  a non-power-of-two page count makes nkilib shrink the cache loads to 2-4 tokens. In work: K stored pre-transposed in
+  the cache so decode skips the transpose.
