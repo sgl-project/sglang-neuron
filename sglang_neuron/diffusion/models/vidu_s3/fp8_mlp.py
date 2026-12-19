@@ -23,6 +23,37 @@ def quantize(weight: Tensor) -> tuple[Tensor, Tensor]:
     return bits.to(weight.device), scale.expand(128, -1).contiguous().to(weight.device)
 
 
+#: VIDU_FP8_MLP_KERNEL: ``swiglu`` runs FP8Weights on kernels/swiglu_fp8 (one launch: weight-stationary gate / up whose
+#: PSUM is already the down projection's layout), else nkilib's ROW FP8 MLP (kernels/flux3.fp8_mlp).
+_SWIGLU = os.environ.get("VIDU_FP8_MLP_KERNEL")
+_swiglu = None
+#: Fewer rows stay on nkilib's: the kernel splits its 128-row tiles over the LNC programs (each needs one), and a few
+#: rows gain nothing.
+_SWIGLU_MIN_ROWS = 1024
+
+
+def swiglu_kernel() -> bool:
+    """``VIDU_FP8_MLP_KERNEL`` ``swiglu`` (default on one device, a world of 4 ranks or fewer; ``nkilib`` the ROW FP8
+    MLP): per core at the refiner's [8112, 4096] x 2720 shard 2.12 ms against nkilib's 2.65 ms in a graph (76.5% /
+    61.3% of the FP8 peak). One-device Editing Mini 7.11 -> 7.01 s (refiner window 256.8 -> 249.6 ms), Avatar Mini
+    7.01 -> 6.78 s (synced, one prompt); from the BF16 MLPs' video 29.9 / 21.5 dB against nkilib's 29.6 / 23.5 dB."""
+    if _SWIGLU is not None:
+        return _SWIGLU == "swiglu"
+    import torch.distributed as dist
+
+    return dist.is_initialized() and dist.get_world_size() <= 4
+
+
+def _swiglu_launch():
+    global _swiglu
+    if _swiglu is None:
+        from sglang_neuron.diffusion.kernels.swiglu_fp8 import swiglu_fp8_mlp
+        from sglang_neuron.diffusion.neuron_api import wrap_nki_kernel
+
+        _swiglu = wrap_nki_kernel(swiglu_fp8_mlp, supported_lnc=(1, 2))
+    return _swiglu
+
+
 class FP8Weights(nn.Module):
     """A SwiGLU MLP shard's gate and up [H, I] and down [I, H] as e4m3 with their column scales, and the AdaLN quant's
     unit modulation."""
@@ -39,6 +70,11 @@ class FP8Weights(nn.Module):
 
     def forward(self, rows: Tensor) -> Tensor:
         """[S, H] BF16 rows -> [S, H]: this shard's ``silu(x @ gate) * (x @ up) @ down`` (partial over TP)."""
+        if swiglu_kernel() and rows.shape[0] >= _SWIGLU_MIN_ROWS:
+            from sglang_neuron.diffusion.kernels.swiglu_fp8 import swiglu_fp8_mlp_call
+
+            return swiglu_fp8_mlp_call(_swiglu_launch(), rows.contiguous(), self.gate, self.up, self.down,
+                                       self.gate_scale, self.up_scale, self.down_scale)
         from sglang_neuron.diffusion.kernels.flux3 import fp8_mlp
 
         return fp8_mlp(rows[None], self.ones, self.zeros, self.gate, self.up, self.down, self.gate_scale,

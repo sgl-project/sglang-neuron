@@ -58,7 +58,13 @@ N / T` runs SGLang's Ulysses sequence parallelism across them (`32 / T` heads mu
   164.5 → 153.2 ms; the MP4s are 38.8-39.5 dB from the BF16 refiner's, as close as the compiler's and the FGCC BF16
   projections are to each other (39.3 dB). On one device the backbone's video and condition MLPs run the same FP8 MLP
   too (`VIDU_BACKBONE_MLP_KERNEL`, default on for a Mini on at most 4 ranks), which frees the HBM an Avatar request
-  needs; at TP 8 it is no faster.
+  needs; at TP 8 it is no faster. On one device both run on `kernels/swiglu_fp8.py` instead (`VIDU_FP8_MLP_KERNEL`,
+  default `swiglu` on at most 4 ranks, `nkilib` the FLUX.3 kernel): one launch whose gate / up projections keep the
+  weight stationary, so their PSUM is already the down projection's contraction layout, with the row scales from L2
+  norms. A refiner MLP shard ([8112, 4096] x 2720 a core) takes 2.12 ms against 2.65 ms (76.5% / 61.3% of the FP8
+  peak); one call holds at most 12288 rows (above, one call falls into PE throttling), longer windows are split.
+  One-device Editing Mini 7.50 -> 7.30 s, Avatar Mini 6.97 s either way. Its videos are as far from the BF16 MLPs'
+  as nkilib's (Editing 29.9 / 29.6 dB, Avatar 21.5 / 23.5 dB).
 - **Compiler optimization levels**: backbone graphs `-O3` (`VIDU_CC_OPT`), refiner `-O2` (`VIDU_REFINER_CC_OPT`), VAE
   `-O1` (`VIDU_VAE_CC_OPT`); the other combinations measured were slower.
 - **The video VAE** (`vae_shard.py`): each decode (and each encode) is split into one block of the latent per rank on a
@@ -84,8 +90,11 @@ N / T` runs SGLang's Ulysses sequence parallelism across them (`32 / T` heads mu
   is the 4 cores of one device and each TP group one core of 8 devices.
 - **T5Gemma** is folded over the TP group, so T divides its 8 KV heads; its 256000-token embedding table, whole on
   every core otherwise (1.8 GB), stays on the host (`VIDU_TEXT_EMBEDDING_HOST`, default on), and a prompt's rows are
-  looked up there. On one device Avatar Mini cannot also hold it (`VIDU_TEXT_ENCODER_HOST`, default on there): it runs
-  on the host, about 1.9 s a new prompt, against 0.23 s on the device.
+  looked up there. On one device Avatar Mini holds it only with its MLP weights in e4m3 (`text_fp8.py`,
+  `VIDU_TEXT_FP8`, default `mlp` there; `kernels/fp8_weight_matmul.py`, BF16 rows on the weight dequantized in SBUF)
+  and the refiner as block graphs (`VIDU_REFINER_BLOCK_GRAPH`, default on there: three graphs, the 24 blocks sharing
+  one, 23.73 -> 20.69 GB a core). On a 675-token prompt the FP8 encoder's last hidden state is 9.3% off BF16's (FP32
+  and BF16 are 5.4% apart). `VIDU_TEXT_ENCODER_HOST=1` runs it on the host instead, about 1.9 s a new prompt.
 - **Caption buckets** (`caption_pad.py`, `VIDU_CAPTION_PAD`, default on): SGLang trims T5Gemma's output to the prompt's
   own token count, a dimension of every backbone graph, so each new prompt length compiled the backbone again (one
   device: 445-520 s a request). Mini's caption is padded to the next of `VIDU_CAPTION_BUCKETS` (32, 128, 256, 768, 2048,
@@ -288,10 +297,10 @@ the second to fourth requests in one process):
 
 | Variant | RTX PRO 6000 INT8 (default) | RTX PRO 6000 BF16 | One device | cookbook's RTX PRO 6000 |
 |---|---|---|---|---|
-| editing-mini | 5.14 s | 6.88 s | 7.50 s | 5.57 s |
-| avatar-mini | 4.81 s | 6.19 s | 8.90 s | 5.26 s |
+| editing-mini | 5.14 s | 6.88 s | 7.30 s | 5.57 s |
+| avatar-mini | 4.81 s | 6.19 s | 6.97 s | 5.26 s |
 
-Of Avatar's 8.90 s, 1.89 s is T5Gemma on the host (above); repeating one prompt, 7.11 s and 6.98 s. These inputs are
+Avatar runs its T5Gemma FP8 on the device (above; 8.90 s with it on the host); the swiglu FP8 MLP took Editing 7.50 -> 7.30 s and left Avatar at 6.97 s. These inputs are
 synthetic (color bars), on which even the GPU's INT8 and BF16 videos are 28.9 dB (Editing) and 16.9 dB (Avatar)
 apart, so their PSNR does not grade accuracy; the padded and unpadded one-device videos look the same.
 
@@ -350,7 +359,7 @@ Repeated sessions are bit-identical; the two meshes' videos differ by the chunk-
 
 Pro 的 MoE 在 block 图内跑 nkilib blockwise kernel。专家之后的 reduce-scatter 改为 out-of-place 补零（`torch.split` + `torch.cat`）：原来往零 buffer 切片赋值的写法与 MoE kernel 同图时被 neuronx-cc 编译错，Avatar Pro 从第二个 chunk 起漂到与 eager 只有 14–16 dB、画面崩坏，尽管每次图调用的输出都与逐算子执行一致；改后与 eager 23.2 dB（dense 专家循环 24.8 dB），与两次正确 BF16 运行之间的差距相当。
 
-单芯片（4 个 NeuronCore，`--num-gpus 4 --tp-size 4`，cookbook 短输入：Editing 48 帧 832×1248、Avatar 49 帧 768×1376，seed 42；每个请求换新 prompt，五次热 HTTP 请求中位数，独占整机）：Editing 7.50 s、Avatar 8.90 s。实测 RTX PRO 6000（g7e.4xlarge，SGLang `fba287ba`，SDPA）：INT8 默认 5.14 / 4.81 s，BF16 6.88 / 6.19 s（cookbook 写 5.57 / 5.26 s）。Avatar 的 8.90 s 中 1.89 s 是 host 上的 T5Gemma；重复同一 prompt 为 7.11 / 6.98 s。这组输入是合成彩条，GPU 自己 INT8 与 BF16 都只差 28.9 dB（Editing）/ 16.9 dB（Avatar），PSNR 不能评画质；补齐与未补齐的单芯片视频看起来相同。
+单芯片（4 个 NeuronCore，`--num-gpus 4 --tp-size 4`，cookbook 短输入：Editing 48 帧 832×1248、Avatar 49 帧 768×1376，seed 42；每个请求换新 prompt，五次热 HTTP 请求中位数，独占整机）：Editing 7.30 s、Avatar 6.97 s。实测 RTX PRO 6000（g7e.4xlarge，SGLang `fba287ba`，SDPA）：INT8 默认 5.14 / 4.81 s，BF16 6.88 / 6.19 s（cookbook 写 5.57 / 5.26 s）。Avatar 的 T5Gemma 在 device 上、MLP 权重为 e4m3（`text_fp8.py`，`VIDU_TEXT_FP8` 单芯片 Avatar Mini 默认 `mlp`；`kernels/fp8_weight_matmul.py`，BF16 行乘 SBUF 里反量化的权重），refiner 走 block graph（`VIDU_REFINER_BLOCK_GRAPH` 同样默认开，24 个 block 共用一张图，每核 23.73→20.69 GB）；675 token prompt 上 FP8 编码器最后一层与 BF16 差 9.3%（FP32 与 BF16 自身差 5.4%）。`VIDU_TEXT_ENCODER_HOST=1` 改回 host，为 8.90 s。单芯片上 backbone 与 refiner 的 FP8 MLP 走 `kernels/swiglu_fp8.py`（`VIDU_FP8_MLP_KERNEL` 默认 `swiglu`，`nkilib` 为 FLUX.3 原 kernel）：gate/up 权重做 stationary，PSUM 直接就是 down 的收缩布局，行 scale 取 L2 范数；refiner 每核 [8112, 4096]×2720 由 2.65 ms 降到 2.12 ms（FP8 峰值 61.3%→76.5%），单次调用最多 12288 行（再多会触发 PE 降频），更长的 window 自动切分。Editing 7.50→7.30 s，Avatar 不变；与 BF16 MLP 的视频距离与 nkilib 相当（Editing 29.9/29.6 dB，Avatar 21.5/23.5 dB）。这组输入是合成彩条，GPU 自己 INT8 与 BF16 都只差 28.9 dB（Editing）/ 16.9 dB（Avatar），PSNR 不能评画质；补齐与未补齐的单芯片视频看起来相同。
 
 Caption 分桶（`caption_pad.py`，`VIDU_CAPTION_PAD` 默认开）：SGLang 把 T5Gemma 输出截到 prompt 自己的 token 数，这个长度是每张 backbone 图的维度，每个新长度都要重编 backbone（单芯片每请求 445–520 s）。Mini 的 caption 补到 `VIDU_CAPTION_BUCKETS`（32/128/256/768/2048/4096；cookbook 单芯片 prompt 6–27 token、4×H200 的 567–693，checkpoint 上限 4096）中下一个桶，补齐是精确的：每个 block 的 `c_qkv` 用原地更新的设备 mask 把补齐行置零，caption 的 K/V 放在每个 attention 的 key 最后（Editing 每步的 key 顺序重排），NKI attention（`nki_attention_trailing_zero_keys_masked`）只看零尾之前的 key（`kv_used_len` 运行时长度，与不补齐的 kernel 一样快）；T5Gemma 在 device 上时 token 也补到同一桶并带 attention mask。`tests/vidu_s3/test_caption_pad.py` 对照未补齐的 caption 验证。Pro 的 caption 尚未补齐。
 

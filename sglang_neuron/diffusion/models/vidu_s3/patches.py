@@ -738,6 +738,9 @@ def _install_bf16_tp_attention() -> None:
                     sp_refiner.enable(model, tp)
             from sglang_neuron.diffusion.models.vidu_s3 import flash_attention, graphs
 
+            if component_name == "transformer_2" and getattr(model, "_vidu_sp", None) is not None:
+                model._vidu_refiner_blocks = graphs.refiner_block_graphs(server_args)
+
             if graphs.installed():
                 flash_attention.use(model)
                 from sglang_neuron.diffusion.models.vidu_s3 import caption_pad
@@ -811,6 +814,10 @@ def _install_text_encoder_tp_fold() -> None:
             model = device(self, component_model_path, server_args, component_name)
             if text_embedding_on_host():
                 model.encoder.embed_tokens = _HostEmbedding(model.encoder.embed_tokens)
+            from sglang_neuron.diffusion.models.vidu_s3 import text_fp8
+
+            if text_fp8.enabled(server_args):
+                text_fp8.convert(model, server_args)
             return model
         global _text_on_host
         _text_on_host = True
@@ -844,13 +851,10 @@ class _HostEmbedding(torch.nn.Module):
 
 
 def text_encoder_on_host(server_args) -> bool:
-    """``VIDU_TEXT_ENCODER_HOST`` (default on for Avatar Mini on one device, ``--num-gpus`` 4 or fewer): its
-    T5Gemma's 5.6 GB a core folded over 4 ranks leaves no HBM for the request (NRT_RESOURCE); on the host the first
-    encode of a prompt costs ~3 s, a cached prompt nothing. Editing Mini fits with it on the device (8.41 s)."""
-    value = os.environ.get("VIDU_TEXT_ENCODER_HOST")
-    if value is not None:
-        return value == "1"
-    return server_args.model_variant == "avatar-mini" and server_args.num_gpus <= 4
+    """``VIDU_TEXT_ENCODER_HOST`` (default off): T5Gemma whole on the host of every rank. A new prompt's encode there
+    costs ~1.9 s against 0.23 s on the device; one-device Avatar Mini fits it on the device with its MLP in FP8
+    (``text_fp8``) and the refiner's block graphs (``graphs.refiner_block_graphs``): 8.90 -> 7.17 s a new prompt."""
+    return os.environ.get("VIDU_TEXT_ENCODER_HOST", "0") == "1"
 
 
 def _run_text_encoder_outside_residency() -> None:

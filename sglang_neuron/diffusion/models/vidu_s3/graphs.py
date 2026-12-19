@@ -140,6 +140,36 @@ def refiner_affine(x, scale, residual=None, *, selector=None):
     return delta if residual is None else residual + delta
 
 
+def refiner_block_graphs(server_args) -> bool:
+    """``VIDU_REFINER_BLOCK_GRAPH`` (default on for Avatar Mini on one device, ``--num-gpus`` 4 or fewer): the SP
+    refiner as three graphs, its 24 blocks sharing one, instead of one graph a window shape. Each whole-refiner
+    graph's instructions take ~2 GB of a core's HBM and one-device Avatar Mini compiles two window shapes: 23.73 ->
+    20.69 GB a core at the same speed, the room T5Gemma on the device takes. Editing Mini 7.50 -> 7.61 s with it."""
+    value = os.environ.get("VIDU_REFINER_BLOCK_GRAPH")
+    if value is not None:
+        return value == "1"
+    return server_args.model_variant == "avatar-mini" and server_args.num_gpus <= 4
+
+
+_refiner_block = None
+
+
+def _blockwise_refiner(self, state, audio_ref, positions):
+    from sglang_neuron.diffusion.models.vidu_s3 import sp_refiner
+
+    global _refiner_block
+    if _refiner_block is None:
+        _refiner_block = compile_graph(lambda block, *a: block(*a), REFINER_COMPILER_ARGS)
+    _, video_rope, audio_rope = positions
+    video, audio, selector, count = _compiled(self, "_neuron_refiner_start", sp_refiner._start, REFINER_COMPILER_ARGS)(
+        state, audio_ref, positions)
+    self._vidu_sp.compiler = sp_refiner._compiler(video.shape[1])
+    for block in self.vidu_blocks:
+        video, audio = _refiner_block(block, video, audio, selector, video_rope, audio_rope)
+    return _compiled(self, "_neuron_refiner_finish", sp_refiner._finish, REFINER_COMPILER_ARGS)(
+        video, selector, count, tuple(state.shape))
+
+
 def installed() -> bool:
     """Whether the DiTs run as these graphs (and so take the NKI flash attention, ``flash_attention``)."""
     return _installed
@@ -164,6 +194,8 @@ def install() -> None:
         method = sp_refiner.forward_with_positions if hasattr(self, "_vidu_sp") else forward_with_positions
         if hasattr(self, "_vidu_sp"):
             self._vidu_sp.stamp_rank(state.device)  # in eager: made inside the trace, it fails the next call's guards
+            if getattr(self, "_vidu_refiner_blocks", False):
+                return _blockwise_refiner(self, state, audio_ref, positions)
         return _compiled(self, "_neuron_forward_graph", method, REFINER_COMPILER_ARGS)(state, audio_ref, positions)
 
     from sglang.multimodal_gen.runtime.models.dits.vidu_s3 import mini

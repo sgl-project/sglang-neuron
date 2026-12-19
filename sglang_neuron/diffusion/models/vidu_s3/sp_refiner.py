@@ -350,6 +350,33 @@ def forward_with_positions(self, state: Tensor, audio_ref: Tensor | None, positi
         audio = _enter(sp, self.a_embed(split_sequence(audio, self.cp_group).transpose(0, 1)))
     for block in self.vidu_blocks:
         video, audio = block(video, audio, selector, video_rope, audio_rope)
-    velocity = _leave(sp, self.final_layer(video, selector), count).transpose(0, 1)
+    return _finish(self, video, selector, count, state.shape)
+
+
+def _finish(self, video: Tensor, selector, count: int, shape) -> Tensor:
+    """The final layer on this rank's rows, gathered back to the window's velocity."""
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import gather_sequence, sequence_counts
+
+    batch, _, frames, height, width = shape
+    velocity = _leave(self._vidu_sp, self.final_layer(video, selector), count).transpose(0, 1)
     velocity = gather_sequence(velocity, sequence_counts(frames * height * width, self.cp_group), self.cp_group)
     return velocity.reshape(frames, height, width, batch, -1).permute(3, 4, 0, 1, 2).float()
+
+
+def _start(self, state: Tensor, audio_ref: Tensor | None, positions):
+    """``forward_with_positions`` up to the blocks: this TP rank's video (and audio) rows, its selector."""
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import split_sequence
+
+    sp = self._vidu_sp
+    selector = positions[0]
+    video = state.permute(2, 3, 4, 0, 1).flatten(0, 2).to(self.dtype)
+    video = self.patch_embed(split_sequence(video, self.cp_group).transpose(0, 1))
+    count = video.shape[1]
+    video = _enter(sp, video)
+    if isinstance(selector, Tensor):
+        selector = _enter(sp, selector[None])[0]
+    audio = None
+    if self.task == "avatar":
+        audio = audio_ref.permute(2, 0, 1).to(self.dtype)
+        audio = _enter(sp, self.a_embed(split_sequence(audio, self.cp_group).transpose(0, 1)))
+    return video, audio, selector, count
