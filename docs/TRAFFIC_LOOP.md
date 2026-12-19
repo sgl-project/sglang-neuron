@@ -57,6 +57,10 @@ is about 23 s (fine at 6). Their three asks, with status:
      No errors in any run. Plain chat with the flag on equals topk_topp without it (q3vl-trf-gsplov: 246.6 / 131.4 /
      97.1): the mask costs nothing with overlap on. Overlap off costs plain chat 46 / 35 / 26% (q3vl-trf-gsplno:
      134.2 / 85.5 / 71.8).
+   - Refuted: plain decode graphs for grammar-free batches beside masked twins (SGLANG_NEURON_DEVICE_GRAMMAR_SPLIT,
+     branch q3vl-device-grammar-split, not merged). Not needed, since the mask costs nothing with overlap on; and it
+     cannot work as built: decode graphs compile with keep_tensor_guards_unsafe, so a call with one more kwarg reuses
+     the plain graph (no NEFF recorded for any of the 21 twins; the SPMD check refused warmup, q3vl-trf-gsplit).
    - Remaining gap: a grammar step cannot overlap the next (token back, grammar accept, mask fill, upload, launch):
      6.4 ms a step at 1 stream against 4.0 ms for plain chat. Being measured.
    - Host sampler at 32k with a 13-row decode graph crashes in warmup: NRT 1004, a sequencer fatal on every core at
