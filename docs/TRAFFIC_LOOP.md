@@ -299,3 +299,19 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   _attention_block_tkg_lnc0, exit 70).
 - Next: the attention KV read at the 2048 bucket (nkilib resizes the 128-token cache blocks to small blocks
   because 2048 is not a multiple of 2 x 128 blocks of 128); a larger-block or flat read is in work.
+
+### 2026-12-19 (night, later): attention rows split across the two cores ships
+
+- Re-measure of the PE_KT=7 default (def7): 1 / 4 / 6 / 13 streams 306.0 / 179.8 / 145.6 / 107.2 tok/s,
+  moderation 115 / 274 / 376 / 693 ms, first token 69-73 ms.
+- Small KV blocks are not the attention cost: at 2 to 13 rows nkilib splits each row's context over the two cores,
+  which shrinks the 128-token pages to 8-token loads at 2048 and 16 at 4096, yet the earlier profiles show about
+  44 us a layer at both 6 x 2048 and 13 x 4096 (about 4x the bytes). The cost is a fixed per-layer chain.
+- QWEN3_VL_MOE_ATTN_BSHARD=<n> (sglang_neuron/ops/attention/attn_hwdge.py): even decode batches up to n give each
+  core half the rows over the whole context (nkilib's batch-split mode), so no softmax exchange between the cores
+  and half the serial row loop. n=6: 6 streams 150.0 / 149.6 (and 149.8) against 145.6; 1 / 7 / 13 streams
+  unchanged; moderation at 6 streams 374 ms (376). Gate: image check identical over 3 cold runs; 6 requests
+  batched 1/6 identical, as the default; teacher-forced 411/417, CE 0.1703 against the default's 410/417, 0.1699 in
+  the same run (batching was partial: 2-4 rows on some steps). **Shipped**: merge d616ba0, qwen3-vl vision 98c1008.
+- Refuted: n=14 with a 14-row graph so 13 streams use it: 13 streams 105.9 (107.1) and 0/13 batched answers
+  identical (7 distinct; default 1/13).
