@@ -242,3 +242,20 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
     (297.1 / 132.8 / 94.8).
 - Blocked: an LNC1 replica (4 devices, 32 ranks): the plugin fixes Qwen3-VL at LNC2 (platform.set_logical_nc_config
   refuses NEURON_LOGICAL_NC_CONFIG=1 before load). --enable-mixed-chunk: refused (one compiled graph a forward).
+- New default re-measured end to end, two runs on separate nodes (ship6, ship6b): 1 stream 303.5 / 303.1 tok/s,
+  first token 69-70 ms, moderation 115-116 ms; 4 streams 170.8; 6 streams 141.4 / 141.0 (moderation 380 ms);
+  7 streams 133.0 / 133.1 (424 ms); 13 streams 102.9 / 102.8, first token 74 ms (moderation 700-701 ms).
+- Re-profile at the new default (TP0, 2048 context):
+  - 1 row: 3.38 ms a step: experts (moe_lowc_t1) 0.99 ms, attention 0.91, collectives alone 0.59 (96 all-reduces
+    of 8192 bf16 at 8.2 us median: latency-bound), semaphores 0.21. Expert floor (estimate) ~0.2 ms.
+  - 13 rows: 8.04 ms a step: experts 3.08, attention ~2.3, collectives alone 0.85, custom-call 0.68 (155 us of
+    compute, the rest waiting after collectives). Line level: gate/up matmul 0.87 ms with its weight loads, down
+    matmul 0.44, weight-DMA issue 0.38, output-buffer memset 0.15, activation-table loads ~0.24 ms. No line is
+    above ~8% of the step.
+- Where the targets stand: first token (69-74 ms), 1-stream speed (303 tok/s) and the 1-stream moderation call
+  (115 ms) are met. 285 tok/s a stream at 6 and 13 streams is not: it needs a 3.5 ms step at 13 rows, which is
+  about the sum of the estimated floors (experts ~1.9, attention ~0.5, collectives ~0.8 latency-bound) with
+  nothing else; the measured step is 8.04 ms. The gaps are inside the expert and attention kernels, spread over
+  many lines, plus the fixed cost of two all-reduces a layer.
+- Refuted: QWEN3_VL_MOE_ATTN_NOSPLIT=13 (6 streams 119.3, 13 streams 83.2). Blocked: a 2-chip TP8 server (the
+  packed expert layout needs 2I <= 128 partitions; with it off an attention kernel fails to trace at TP8).
