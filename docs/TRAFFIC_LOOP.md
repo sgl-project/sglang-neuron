@@ -150,6 +150,14 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   135.0, 98.6). Gate PASS.
 - Refuted: SGLANG_NEURON_MOE_HYBRID_HWDGE=0: 6 streams 130.4 (134.9), 13 streams 96.7 (98.5), moderation 122 ms
   alone (117).
+- Win (qwen3-vl 0b92139): a 4-row graph, LONG_DECODE_BS="1 2 3 4 6 13". 4 streams 162.9 tok/s a stream against
+  137.4 (moderation at 4 streams 286 against 309 ms); 1, 5 and 6 streams unchanged (297.8, 136.6, 132.0). Gate PASS.
+- Control (shipped 1 2 3 6 13, rerun): 1 stream 297.7, 6 streams 132.0, 13 streams 98.6, moderation 117 / 394 /
+  712 ms. The 6-stream number reads 132.0 today against 134.9-135.0 earlier: comparisons use the same-day control.
+- Refuted: QWEN3_VL_LOWC_NBUF=6 (13 streams 80.4); QWEN3_VL_PREFILL_SP=0 (6 streams 130.6, 13 streams 96.9, and
+  the cached-prefix answer differs from cold at word 5).
+- Crashed at warmup (NRT 1004): a graph between 6 and 13 rows in every form tried (1 2 3 6 8 13; 1 2 3 6 9 13 over
+  4096 alone), and QWEN3_VL_LOWC_QMAP=sa on the shipped set: the same program-sequence-dependent crash.
 - Profile, 1 row at 2048 (shipped): 3.59 ms a step (server 3.37 ms at 297 tok/s): experts (moe_lowc_t1) 1.05 ms,
   attention 0.96 ms (attention_tkg 0.76, block 0.15, paged 0.06), collectives 0.72-0.79 ms (98 a step),
   semaphores 0.21 ms, output projection 0.12, QKV 0.11; compute 2.21, DMA issue 0.38, exposed wait 0.21 ms.
