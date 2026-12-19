@@ -213,3 +213,32 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
 - Refuted: the prefill expert all-reduce split into 2 or 4 row blocks (SGLANG_NEURON_PREFILL_AR_PIECES): first
   token 69-73 / 77 / 83 ms and decode unchanged at every load.
 
+
+### 2026-12-19: gate/up fp8 ships; prefill chunk, table switch and attention options refuted
+
+- Teacher-forced gate (qwen3-vl branch teacher-gate, scripts/gate_prompts.py: the 512x295 JPEG prompt and four
+  ~1.1-1.2k-token text prompts; CPU fp32 answers of 37-128 tokens; the server scores each reference token,
+  `sglang_vision_client.py teacher --top-logprobs 20` with SGLANG_NEURON_MAX_TOP_LOGPROBS=20 so every token's
+  reference logprob is exact). Over 417 tokens: shipped 411/417, CE 0.1678; gate/up fp8 411/417, CE 0.1706.
+  Paired per-token difference +0.0028, bootstrap 95% interval -0.0005..+0.0063: within noise. **Shipped**:
+  sglang-neuron vision 376f54f (merge of q3vl-lowc-fp8-col), qwen3-vl vision f4ca829
+  (QWEN3_VL_MOE_LOWC_FP8=1, QWEN3_VL_MOE_LOWC_FP8_PART=gu). Speed (alone on a node, fp8gu2): 1 stream 297.7 ->
+  303.9, 4 streams 162.8 -> 171.0, 6 streams 133.2 -> 141.1, 13 streams 98.7 -> 102.8; moderation 116 ms.
+- Batch accuracy at 7 streams (the 7-row graph): the commonest 7-way answer through CPU fp32 is 58/61, CE 0.239
+  (single answer 57/61, CE 0.256).
+- Profile, 13 rows at 2048, shipped bf16 (pbfd13): 8.39 ms a step: experts 3.52 ms (gate/up matmul
+  moe_lowc_bf16.py:443 is 35% of tensor-engine time), attention ~2.37 ms, collectives 0.75 ms. Expert floor
+  (estimate): ~104 active experts x 48 layers of bf16 weights over 16 ranks at ~1.2 TB/s a rank, ~2.4 ms.
+- Profile, 6 rows at 2048, gate/up fp8 (pgu6): 6.49 ms a step: attention 2.11 + block 0.18 ms, experts 2.09 ms,
+  collectives 0.79 ms. Attention is now the largest part; its floor (estimate, one 512 B KV head a token a layer
+  a rank) is ~0.25 ms, so it is mostly a fixed per-layer cost (1 row: 0.96 ms).
+- Same-day shipped control (ctl5): 297.6 / 132.0 / 98.6 tok/s at 1 / 6 / 13 streams, moderation 117 / 393 / 710 ms.
+- Refuted (control in brackets):
+  - CHUNK=1024: first token 94 ms (69), 6 streams 126.8 (132.0), 13 streams 91.8 (98.6); moderation unchanged.
+  - CHUNK=512: first token 117 ms, 13 streams 90.6, moderation at 13 streams 1011 ms (710).
+  - QWEN3_VL_MOE_LOWC_SILU_EXP + LOWC_RSQRT_POOL + ATTN_RSQRT_POOL (every Scalar activation on one table):
+    291.6 / 130.0 / 95.6.
+  - QWEN3_VL_MOE_ATTN_QKROW + QKVW_EARLY + WOUT_EARLY: 297.6 / 132.9 / 94.8; with ATTN_NOSPLIT=4 the same
+    (297.1 / 132.8 / 94.8).
+- Blocked: an LNC1 replica (4 devices, 32 ranks): the plugin fixes Qwen3-VL at LNC2 (platform.set_logical_nc_config
+  refuses NEURON_LOGICAL_NC_CONFIG=1 before load). --enable-mixed-chunk: refused (one compiled graph a forward).
