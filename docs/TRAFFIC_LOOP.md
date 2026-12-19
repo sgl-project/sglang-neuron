@@ -286,3 +286,16 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   gap to 285 tok/s at 6 and 13 streams is inside the attention kernel (KV DMA and the LNC2 exchange, ~1.7 ms of
   non-compute at 6 rows) and the expert kernel (matmuls and weight-DMA issue), which needs kernel work rather
   than flags.
+
+### 2026-12-19 (night): key transpose on the tensor engine up to 7 rows ships
+
+- QWEN3_VL_MOE_ATTN_PE_KT=7 (decode attention loads K with a gather and a tensor-engine transpose instead of the
+  DMA transpose for batches of at most 7 rows; it was 1): two runs on separate nodes, 6 streams 144.3 / 145.5
+  tok/s against the default's 143.4 / 143.4; 1 stream 305.9 / 305.8, 7 streams 137.8 (137.6), 13 streams 107.1
+  (107.1), moderation unchanged (115-116 ms at 1 stream, 377-378 at 6). Gate: the 1-request dump is
+  token-identical to the default; batched at 6 requests both builds give 1/6 identical to the 1-stream answer
+  with the same two answers (the trailing comma at word 37). **Shipped**: qwen3-vl vision ecf23fd.
+- QWEN3_VL_MOE_ATTN_PE_KT=13 crashed at compile (a DMACopy in k_prior_block_load_indirect inside
+  _attention_block_tkg_lnc0, exit 70).
+- Next: the attention KV read at the 2048 bucket (nkilib resizes the 128-token cache blocks to small blocks
+  because 2048 is not a multiple of 2 x 128 blocks of 128); a larger-block or flat read is in work.
