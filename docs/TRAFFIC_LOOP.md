@@ -22,6 +22,31 @@ Resume by pasting the loop command below. It follows the e2e-latency-optimizatio
 - Moderation call about 115 ms end to end.
 - 13 streams per 4-chip replica.
 
+## Customer asks (2026-12-19): the loop's first priority
+
+The customer tested fork commit 92b5dac (TP16, 4 trn3 chips): greedy and topk_topp ran at 230 / 195 tok/s, about
+0.1 s first token, 13 streams with no errors, images working. But every production request is a forced tool call,
+and some use json_schema. Only the host sampler accepts grammars: about 95 tok/s, and at 13 streams first token p50
+is about 23 s (fine at 6). Their three asks, with status:
+
+1. **Constrained decoding on the device sampler** (tool_call, json_schema). In work. The host sampler pulls the full
+   vocabulary's logits to the CPU every step and runs without async, so it falls behind at 13 streams. The fix: the
+   CPU still runs xgrammar each step, but uploads only the allowed-token bitmask (about 19 KB a request, packed
+   [rows, vocab / 32] int32) as a decode-graph input. The graph applies it before argmax or the top-k pool, so only
+   tokens come back. It ships behind an opt-in flag. Gate: identical tokens to the host sampler with greedy, on a
+   forced tool call and a json_schema request.
+2. **Smaller decode buckets at 32k.** Supported: SGLANG_NEURON_DECODE_CONTEXT_LADDER=2048,4096 with
+   `--cuda-graph-bs-decode "1 2 3 4 6 7 13"`. It replaces the shorter contexts; SGLANG_NEURON_DECODE_CONTEXTS adds
+   graphs, and the extra graphs crash warmup (NRT 1004), which is what the customer hit. All the 32k numbers here run
+   the ladder. To do: re-check it on the current head with their flags.
+3. **A 512x288 vision grid.** Supported: QWEN3_VL_VISION_GRID=1,18,32 (16-pixel patches; h and w even for the 2x2
+   merge) is exactly 512x288, 144 image tokens against 390 at 832x480. Images are resized to the grid. To do:
+   measure image first token and gate the answer at that grid (a CPU fp32 reference at 512x288).
+
+From now on every speed number is taken on forced-tool-call traffic as well as plain chat: scripts/sglang_traffic_bench.py
+gets a mode that sends `tools` with `tool_choice` naming a function (and one with `response_format` json_schema).
+The first numbers are the host-sampler baseline on the current head at 1, 6 and 13 streams.
+
 ## Known pressure points
 
 1. Moderation: 20 output tokens at ~3.4 ms each is ~65 ms, leaving ~50 ms for first token at 500 tokens in.
@@ -39,7 +64,7 @@ Resume by pasting the loop command below. It follows the e2e-latency-optimizatio
 ## Loop command
 
 ```
-/loop Use the e2e-latency-optimization skill on trn3-dev1 for the customer traffic profile in docs/TRAFFIC_LOOP.md, Qwen3-VL-30B-A3B-Instruct on the sglang-neuron plugin, fork branch vision (current shipping defaults are the baseline). For stuck or hung nodes follow the bad-node-check skill and reboot a hung node without asking. Pick up the uncommitted handover work in ~/qwen3-vl (scripts/vision_prompt.py and scripts/qwen3_vl_hf_reference.py edits for JPEG and 512 px images, new scripts/sglang_traffic_bench.py, media/cat_512x295.jpg); no cluster jobs were launched yet. One replica = the customer's 4-chip unit; confirm what that is on trn3 (cores, TP) before the first run. Traffic: text-only, or text plus one JPEG image resized to at most 512 px on the longer side (about 512x295; use a 512x512 bucket), about 1.2k tokens in and 400 out, streaming chat completions with the qwen tool-call parser, 32k context. Moderation calls: about 500 in, 20 out. Load: about 6 requests in flight on average, 13 streams with no queueing. Targets: first token 50 to 100 ms, 285 tok/s per request, moderation call about 115 ms end to end, 13 streams per replica. First reproduce the baseline on this traffic and measure the noise floor. Then, for each phase (JPEG decode and resize, vision tower, prefill, decode at 1, 6 and 13 streams, moderation end to end), give the measured breakdown, the ceiling at hardware peak with its inputs, and the reason for the gap, comparing against the 832x480 runs already done. Rank by measured minus ceiling, test the largest gap at the smallest decisive scale, ship wins behind opt-in flags, gate every change on the answer matching eager, and re-measure end to end. Record progress in docs/TRAFFIC_LOOP.md. Commit to the vision branch on the fork. Keep every free node busy with the next experiment on the largest gap. Watch every running job with a monitor on all pods and check each artifact the moment it is made. Report in a few lines. Never stop to ask, and don't open a PR without asking.
+/loop Use the e2e-latency-optimization skill on trn3-dev1 for the customer traffic profile in docs/TRAFFIC_LOOP.md, Qwen3-VL-30B-A3B-Instruct on the sglang-neuron plugin, fork branch vision (current shipping defaults are the baseline). For stuck or hung nodes follow the bad-node-check skill and reboot a hung node without asking. Pick up the uncommitted handover work in ~/qwen3-vl (scripts/vision_prompt.py and scripts/qwen3_vl_hf_reference.py edits for JPEG and 512 px images, new scripts/sglang_traffic_bench.py, media/cat_512x295.jpg); no cluster jobs were launched yet. One replica = the customer's 4-chip unit; confirm what that is on trn3 (cores, TP) before the first run. Traffic: text-only, or text plus one JPEG image resized to at most 512 px on the longer side (about 512x295; use a 512x512 bucket), about 1.2k tokens in and 400 out, streaming chat completions with the qwen tool-call parser, 32k context. Moderation calls: about 500 in, 20 out. Load: about 6 requests in flight on average, 13 streams with no queueing. Targets: first token 50 to 100 ms, 285 tok/s per request, moderation call about 115 ms end to end, 13 streams per replica. First reproduce the baseline on this traffic and measure the noise floor. Then, for each phase (JPEG decode and resize, vision tower, prefill, decode at 1, 6 and 13 streams, moderation end to end), give the measured breakdown, the ceiling at hardware peak with its inputs, and the reason for the gap, comparing against the 832x480 runs already done. Rank by measured minus ceiling, test the largest gap at the smallest decisive scale, ship wins behind opt-in flags, gate every change on the answer matching eager, and re-measure end to end. Record progress in docs/TRAFFIC_LOOP.md. Commit to the vision branch on the fork. Keep every free node busy with the next experiment on the largest gap. Watch every running job with a monitor on all pods and check each artifact the moment it is made. Report in a few lines. Never stop to ask, and don't open a PR without asking. First priority: the three customer asks in "Customer asks" (constrained decoding on the device sampler, 32k decode buckets, the 512x288 grid), measured on forced-tool-call traffic; when all three are done, prepare the customer update.
 ```
 
 ## How the loop runs
