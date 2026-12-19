@@ -40,8 +40,9 @@ is about 23 s (fine at 6). Their three asks, with status:
    graphs, and the extra graphs crash warmup (NRT 1004), which is what the customer hit. All the 32k numbers here run
    the ladder. To do: re-check it on the current head with their flags.
 3. **A 512x288 vision grid.** Supported: QWEN3_VL_VISION_GRID=1,18,32 (16-pixel patches; h and w even for the 2x2
-   merge) is exactly 512x288, 144 image tokens against 390 at 832x480. Images are resized to the grid. To do:
-   measure image first token and gate the answer at that grid (a CPU fp32 reference at 512x288).
+   merge) is exactly 512x288, 144 image tokens against 390 at 832x480. Images are resized to the grid. Gated on
+   2026-12-18 (plugin 92b5dac): the cold answer at grid 1,18,32 equals the CPU fp32 reference (q3vl-trf-ref288). To
+   do: image first token at that grid on the current head.
 
 From now on every speed number is taken on forced-tool-call traffic as well as plain chat: scripts/sglang_traffic_bench.py
 gets a mode that sends `tools` with `tool_choice` naming a function (and one with `response_format` json_schema).
