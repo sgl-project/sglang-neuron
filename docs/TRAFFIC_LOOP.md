@@ -315,3 +315,14 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   the same run (batching was partial: 2-4 rows on some steps). **Shipped**: merge d616ba0, qwen3-vl vision 98c1008.
 - Refuted: n=14 with a 14-row graph so 13 streams use it: 13 streams 105.9 (107.1) and 0/13 batched answers
   identical (7 distinct; default 1/13).
+- Re-measure with BSHARD=6 (def8): 1 / 4 / 6 / 13 streams 305.8 / 178.4 / 151.6 / 107.1. Paired check of the split on
+  and off at 2 / 4 / 6 streams (bs6c, bs0c): 231.3 vs 212.6 (+8.8%), 182.0 vs 182.8 (no change; 178.4 was noise),
+  151.6 vs 145.5 (+4.2%); moderation at 2 streams 181 vs 190 ms. Batch gate at 4 requests: 0/4 identical, 2 distinct
+  answers, every split at the known comma near-tie.
+- Profiles of the new default: 13 rows 7.68 ms a step (experts 2.69 wall / 2.56 compute, attention_tkg 1.91 wall /
+  0.58 compute, collective only 0.87, custom-call 0.63; gate/up matmul 645 us + weight loads 152, down 369, weight-DMA
+  issue on Scalar/GpSimd 280, overflow memset 132, activation-table loads ~270 us); 6 rows 5.89 ms (was 6.19):
+  attention_tkg 1.82 wall / 0.96 compute (each core now walks the whole context for half the rows), experts 1.72
+  compute, collective only 1.07, exposed wait 0.60.
+- Refuted from the docs, not built: fp8 double-row for the down matmul (double-row cannot combine with the column
+  tiling the down matmul uses for four experts at once; FP8_DOUBLE_ROW on gate/up was already slower).
