@@ -342,3 +342,23 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   and 44.7 -> 41.8 us; 2 rows 19.5 -> 17.6 and 27.1 -> 25.2): 0.10-0.14 ms of the 5.89 ms step, about 3 tok/s at 6
   streams at best. The transpose's 0.61 ms of tensor-engine time mostly overlaps the K load wait. Building it would
   change the K layout in the prefill cache write, the cached-prefix read and decode attention.
+
+### 2026-12-19 (morning): the expert router runs off the norm path
+
+- Expert weight loads are limited by load count, not bytes: a one-core-pair fp8 microbench (qwen3-vl branch
+  moe-bench-fp8, scripts/moe_decode_bench.py; two baselines within 0.1 us a layer) puts each load at about 0.8 us of
+  issue plus a small per-row cost, so fp8 loads reach about 260-300 GB/s a core against about 530 for bf16. Refuted
+  (us a layer at 6 / 13 rows, default 40.6 / 59.1): Sync/Scalar alternating 40.9 / 62.4; QWEN3_VL_LOWC_WSPLIT trim
+  64.9 / 96.0 (second load on Scalar 53.9 / 85.4); half 56.3 / 80.8 (two queues 52.0 / 76.3). One load reads one
+  expert, so the count cannot fall; the lever is starting the loads earlier.
+- QWEN3_VL_LOWC_ROUTE_EARLY=1: the router reads bf16(x * gamma), so expert selection does not wait for the norm's
+  rstd (applied inside the affinity exp; top-k is unchanged by a positive scale). Microbench 1-2 us a layer less at
+  2, 6 and 13 rows, error against fp32 unchanged. Serving, two runs: 1 stream 306.0 / 306.0; 6 streams 152.2 / 152.6
+  (five default runs 149.6-151.6); 13 streams 108.2 / 108.0 (107.0-107.2); moderation unchanged. Gate: image check
+  pass; teacher-forced 411/417, CE 0.1687 (default 411/417, 0.1703 in the same setup); 13 requests batched 1/13
+  identical as the default (one new split at word 19, a near-tie in the fp32 reference too).
+  **Shipped**: merge 15b2885 (fork branch q3vl-lowc-wsplit 5ea133f), qwen3-vl vision c0684c6.
+- Refuted: attention batch split for odd batches with one padded row (fork branch q3vl-attn-bshard-pad de6e62b,
+  QWEN3_VL_MOE_ATTN_BSHARD_PAD=1): attention alone 68.7 -> 55.0 us a layer at 13 rows and 49.0 -> 39.6 at 7, but
+  serving 7 streams 131.0 / 131.1 (about 138) and 13 streams 103.9 / 103.9 (107.2): the context split overlaps the
+  rest of the layer and the row split does not (hypothesis, not profiled).
