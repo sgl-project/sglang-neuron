@@ -85,7 +85,17 @@ N / T` runs SGLang's Ulysses sequence parallelism across them (`32 / T` heads mu
 - **T5Gemma** is folded over the TP group, so T divides its 8 KV heads; its 256000-token embedding table, whole on
   every core otherwise (1.8 GB), stays on the host (`VIDU_TEXT_EMBEDDING_HOST`, default on), and a prompt's rows are
   looked up there. On one device Avatar Mini cannot also hold it (`VIDU_TEXT_ENCODER_HOST`, default on there): it runs
-  on the host, about 3 s a new prompt, against 0.4 s on the device.
+  on the host, about 1.9 s a new prompt, against 0.23 s on the device.
+- **Caption buckets** (`caption_pad.py`, `VIDU_CAPTION_PAD`, default on): SGLang trims T5Gemma's output to the prompt's
+  own token count, a dimension of every backbone graph, so each new prompt length compiled the backbone again (one
+  device: 445-520 s a request). Mini's caption is padded to the next of `VIDU_CAPTION_BUCKETS` (32, 128, 256, 768, 2048,
+  4096 tokens: the cookbook's one-device prompts are 6-27 tokens, its 4x H200 ones 567-693; the checkpoint holds
+  4096), and the padding is exact: each block's `c_qkv` zeroes the padding's rows through a device mask updated in place,
+  the caption's K/V go last in every attention's keys (an Editing step's are reordered), and the NKI attention
+  (`nki_attention_trailing_zero_keys_masked`) attends only the keys before that zero tail (`kv_used_len`, a runtime
+  length, as fast as the unpadded kernel). T5Gemma's tokens on the device are padded to the same bucket with their
+  attention mask. `tests/vidu_s3/test_caption_pad.py` checks the masked attention against the unpadded caption. Pro's
+  caption is not padded yet.
 - **RoPE** is a torch implementation of SGLang's Triton kernels (`torch_ops.py`,
   `tests/vidu_s3/test_rope_vs_triton_interpreter.py`), its tables cached per chunk shape.
 - **Host work**: the refiner's per-frame noise is drawn on the host from the same seeded generator, and the Avatar audio
@@ -271,6 +281,20 @@ Neuron re-measured on 12-19 with the FP8 refiner defaults; with the refiner in B
 `VIDU_WINDOW_SYNC=1` print each stage's and each refine window's device time; without them a stage's logged time is
 its host time, as the device runs behind.)
 
+**One device** (4 NeuronCores, `--num-gpus 4 --tp-size 4`), the cookbook's short inputs (Editing: 48 frames at
+832 x 1248; Avatar: 49 frames at 768 x 1376; seed 42), a new prompt every request (`bench_serve.py`'s default rewrite),
+the median of five warm HTTP requests, the host to itself; one RTX PRO 6000 (g7e.4xlarge, SGLang `fba287ba`, SDPA,
+the second to fourth requests in one process):
+
+| Variant | RTX PRO 6000 INT8 (default) | RTX PRO 6000 BF16 | One device | cookbook's RTX PRO 6000 |
+|---|---|---|---|---|
+| editing-mini | 5.14 s | 6.88 s | 7.50 s | 5.57 s |
+| avatar-mini | 4.81 s | 6.19 s | 8.90 s | 5.26 s |
+
+Of Avatar's 8.90 s, 1.89 s is T5Gemma on the host (above); repeating one prompt, 7.11 s and 6.98 s. These inputs are
+synthetic (color bars), on which even the GPU's INT8 and BF16 videos are 28.9 dB (Editing) and 16.9 dB (Avatar)
+apart, so their PSNR does not grade accuracy; the padded and unpadded one-device videos look the same.
+
 PSNR of the same requests' MP4s against the H200 BF16 run, mean / minimum over the frames:
 
 | Variant | 32 NeuronCores BF16 | for scale: H200 INT8 (its default) |
@@ -325,6 +349,10 @@ Repeated sessions are bit-identical; the two meshes' videos differ by the chunk-
 实时 Avatar Pro1064.0 ms（0.94 chunk/s，按语速送 867.2 ms，画面落后从 1.7 s 增长到 8.6 s），约为实时的一半（4×H200 为 1.85 chunk/s）。
 
 Pro 的 MoE 在 block 图内跑 nkilib blockwise kernel。专家之后的 reduce-scatter 改为 out-of-place 补零（`torch.split` + `torch.cat`）：原来往零 buffer 切片赋值的写法与 MoE kernel 同图时被 neuronx-cc 编译错，Avatar Pro 从第二个 chunk 起漂到与 eager 只有 14–16 dB、画面崩坏，尽管每次图调用的输出都与逐算子执行一致；改后与 eager 23.2 dB（dense 专家循环 24.8 dB），与两次正确 BF16 运行之间的差距相当。
+
+单芯片（4 个 NeuronCore，`--num-gpus 4 --tp-size 4`，cookbook 短输入：Editing 48 帧 832×1248、Avatar 49 帧 768×1376，seed 42；每个请求换新 prompt，五次热 HTTP 请求中位数，独占整机）：Editing 7.50 s、Avatar 8.90 s。实测 RTX PRO 6000（g7e.4xlarge，SGLang `fba287ba`，SDPA）：INT8 默认 5.14 / 4.81 s，BF16 6.88 / 6.19 s（cookbook 写 5.57 / 5.26 s）。Avatar 的 8.90 s 中 1.89 s 是 host 上的 T5Gemma；重复同一 prompt 为 7.11 / 6.98 s。这组输入是合成彩条，GPU 自己 INT8 与 BF16 都只差 28.9 dB（Editing）/ 16.9 dB（Avatar），PSNR 不能评画质；补齐与未补齐的单芯片视频看起来相同。
+
+Caption 分桶（`caption_pad.py`，`VIDU_CAPTION_PAD` 默认开）：SGLang 把 T5Gemma 输出截到 prompt 自己的 token 数，这个长度是每张 backbone 图的维度，每个新长度都要重编 backbone（单芯片每请求 445–520 s）。Mini 的 caption 补到 `VIDU_CAPTION_BUCKETS`（32/128/256/768/2048/4096；cookbook 单芯片 prompt 6–27 token、4×H200 的 567–693，checkpoint 上限 4096）中下一个桶，补齐是精确的：每个 block 的 `c_qkv` 用原地更新的设备 mask 把补齐行置零，caption 的 K/V 放在每个 attention 的 key 最后（Editing 每步的 key 顺序重排），NKI attention（`nki_attention_trailing_zero_keys_masked`）只看零尾之前的 key（`kv_used_len` 运行时长度，与不补齐的 kernel 一样快）；T5Gemma 在 device 上时 token 也补到同一桶并带 attention mask。`tests/vidu_s3/test_caption_pad.py` 对照未补齐的 caption 验证。Pro 的 caption 尚未补齐。
 
 精度（与 H200 BF16 输出比，均值/最小 PSNR）：Editing 36.20/28.62 dB，Avatar 26.27/18.83 dB；作为参照，H200 自己的 INT8 对 BF16 是 34.34/19.16 与 29.19/20.91 dB。逐 chunk 自回归会累积舍入，长视频两次正确的 BF16 运行也会逐渐分开。两次 Neuron 运行逐位相同。
 

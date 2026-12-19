@@ -26,9 +26,15 @@ class FlashLocalAttention(LocalAttention):
             or q.device.type == "cpu"
         ):
             return super().forward(q, k, v, attn_mask, native_masked_gqa=native_masked_gqa)
-        from sglang_neuron.diffusion.attention.cp_attention import nki_attention
+        from sglang_neuron.diffusion.attention import cp_attention
+        from sglang_neuron.diffusion.models.vidu_s3 import caption_pad
 
-        out = nki_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), self.softmax_scale)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        size = caption_pad.current_bucket() if getattr(self, "zero_key_mask", False) else 0
+        if size:  # a Mini block with a padded caption, last in its keys: the padding is masked out
+            out = cp_attention.nki_attention_trailing_zero_keys_masked(q, k, v, self.softmax_scale, size)
+        else:
+            out = cp_attention.nki_attention(q, k, v, self.softmax_scale)
         return out.permute(0, 3, 1, 2)  # [B, H, D, S] -> [B, S, H, D]
 
 

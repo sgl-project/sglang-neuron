@@ -122,6 +122,9 @@ def install() -> None:
     stage_split.install()  # after the realtime overlap, which rebuilds the stages' realtime forwards
     _install_fast_rgb24()
     _install_compiled_mark()
+    from sglang_neuron.diffusion.models.vidu_s3 import caption_pad
+
+    caption_pad.install()
 
     from sglang_neuron.diffusion.models.vidu_s3 import host_video_encoder, sequence_exchange, shared_media, vae_shard
 
@@ -737,6 +740,10 @@ def _install_bf16_tp_attention() -> None:
 
             if graphs.installed():
                 flash_attention.use(model)
+                from sglang_neuron.diffusion.models.vidu_s3 import caption_pad
+
+                if caption_pad.enabled():
+                    caption_pad.wrap_model(model)
         return model
 
     cls.load_customized = neuron_load_customized
