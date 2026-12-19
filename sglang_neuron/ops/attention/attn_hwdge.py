@@ -218,6 +218,61 @@ def no_sprior_split():
         mod.is_s_prior_sharded = orig
 
 
+def bshard_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_BSHARD=<n>: for even decode batches of at most n, attention_tkg splits the rows over the two
+    physical cores of an LNC2 core (nkilib's batch-sharded mode, which it picks itself only once batch x query heads
+    fills 128 partitions) instead of splitting each row's prior. Each core then attends over the whole prior for half
+    of the rows: no softmax max/sum and output exchange between the cores, half the rows in each core's serial row
+    loop, and the cache blocks resized to 2x longer sub-blocks (16 tokens, 4 KB a partition, at the 2048 bucket
+    instead of 8). Same math up to the order of the softmax sum."""
+    return _bshard_max_batch() > 0
+
+
+def _bshard_max_batch() -> int:
+    try:
+        return int(os.environ.get("QWEN3_VL_MOE_ATTN_BSHARD", "0"))
+    except ValueError:
+        return 0
+
+
+@contextlib.contextmanager
+def batch_shard():
+    """Swaps nkilib's is_batch_sharded in every loaded nkilib module that holds it (attention_tkg_utils' own
+    is_s_prior_sharded and resize calls look it up there; attention_tkg, attention_block_tkg and gen_mask_tkg import
+    it by name)."""
+    import importlib
+
+    utils = importlib.import_module("nkilib.core.attention.attention_tkg_utils")
+    for name in ("nkilib.core.attention.attention_tkg", "nkilib.core.attention.gen_mask_tkg",
+                 "nkilib.experimental.transformer.attention_block_tkg"):
+        try:
+            importlib.import_module(name)
+        except ImportError:
+            pass
+    orig = utils.is_batch_sharded
+
+    def patched(bs, q_head, s_active, curr_sprior, p_max, fuse_rope=False):
+        if not fuse_rope and bs % 2 == 0 and 2 <= bs <= _bshard_max_batch():
+            return True
+        return orig(bs, q_head, s_active, curr_sprior, p_max, fuse_rope)
+
+    swapped = []
+    for mname, mod in list(sys.modules.items()):
+        if not mname.startswith("nkilib") or mod is None:
+            continue
+        for attr, val in list(vars(mod).items()):
+            if val is orig:
+                setattr(mod, attr, patched)
+                swapped.append((mod, attr))
+    print(f"KMM attention batch-sharded over the LNC for even bs <= {_bshard_max_batch()} "
+          f"({len(swapped)} references)", file=sys.stderr, flush=True)
+    try:
+        yield
+    finally:
+        for mod, attr in swapped:
+            setattr(mod, attr, orig)
+
+
 def one_exchange_enabled() -> bool:
     """QWEN3_VL_MOE_ATTN_ONEXCHG=<n>: for decode batches of at most n with the prior sharded over the two physical
     cores, the cores combine their halves of the softmax with one sendrecv instead of two. Each core sends its
@@ -625,6 +680,8 @@ def maybe():
         stack.enter_context(pe_k_transpose())
     if nosplit_enabled():
         stack.enter_context(no_sprior_split())
+    if bshard_enabled():
+        stack.enter_context(batch_shard())
     if one_exchange_enabled():
         stack.enter_context(one_exchange_finalize())
     if norm_dma_enabled():
