@@ -72,6 +72,13 @@ LAST = int(os.environ.get("QWEN3_VL_LOWC_LAST", "4"))
 # follows (QWEN3_VL_LOWC_OVAT, default 0; then every other position), the engine that clears their buffer once
 # (QWEN3_VL_LOWC_OMS: gpsimd | vector | scalar).
 _OQ = os.environ.get("QWEN3_VL_LOWC_OQ", "p")
+# QWEN3_VL_LOWC_WSPLIT (main tiles' weight DMAs; default off: one DMA an expert): trim = two DMAs an expert, the
+# gate/up columns on all 128 partitions and the down columns on the 2I rows the down matmul reads (the zero rows
+# 2I..127 of pack_expert_weights' down part not moved: ~10% fewer bytes); half = two DMAs an expert, partitions 0..63
+# and 64..127. The second DMA goes out on QWEN3_VL_LOWC_WSPLIT_Q2 (s = Sync, default; a = Scalar; p = GpSimd).
+# Exact: the same bytes reach every SBUF location the matmuls read.
+WSPLIT = os.environ.get("QWEN3_VL_LOWC_WSPLIT", "")
+_WQ2 = os.environ.get("QWEN3_VL_LOWC_WSPLIT_Q2", "s")
 OVAT = int(os.environ.get("QWEN3_VL_LOWC_OVAT", "0"))
 _OMS = os.environ.get("QWEN3_VL_LOWC_OMS", "gpsimd")
 # fp8 experts (the kernel called with fp8_gu_scale / fp8_dn_scale, sglang_model's QWEN3_VL_MOE_LOWC_FP8): w_all holds
@@ -518,12 +525,21 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     ps_t = [nl.ndarray((W, TJ, P), dtype=nl.bfloat16, buffer=nl.psum) for _ in range(2)]
     NS4 = NS // CT
 
-    def issue(wb, k0, ns, qmap=_QMAP):
+    def issue(wb, k0, ns, qmap=_QMAP, split=False):
         for k in range(ns):
             r = nisa.register_alloc()
             row = 0 if k0 + k < NRAW else 1
             nisa.register_load(r, tb["ids"][row : row + 1, k0 + k : k0 + k + 1])
-            _wdma(wb[:, k, :], w_all.select(dim=0, index=r), _QNAME[qmap[k % len(qmap)]])
+            src = w_all.select(dim=0, index=r)
+            q1 = _QNAME[qmap[k % len(qmap)]]
+            if split and WSPLIT == "trim":
+                _wdma(wb[:, k, 0:GU], src[:, 0:GU], q1)
+                _wdma(wb[0:W, k, GU:WC], src[0:W, GU:WC], _QNAME[_WQ2])
+            elif split and WSPLIT == "half":
+                _wdma(wb[0:HP, k, :], src[0:HP, :], q1)
+                _wdma(wb[HP:P, k, :], src[HP:P, :], _QNAME[_WQ2])
+            else:
+                _wdma(wb[:, k, :], src, q1)
 
     # Slot k of a tile sits in PE column tile c = k % 4 (column j = k // 4): gate/up accumulates every H tile into
     # partitions 32c .. 32c + 2T (the tokens twice), the four column tiles side by side, so the elementwise ops run on
@@ -598,8 +614,10 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     # every tile unrolled. Main tile t + NBUF - 1's loads go out (into another buffer) before main tile t's compute;
     # overflow tile i's loads (on their own queue) go out after overflow tile i - NOB's compute. PE order: the next
     # tile's gate/up before this tile's transposes and down, so the PE works while Scalar / Vector make h.
+    if WSPLIT:
+        kernel_assert(WSPLIT in ("trim", "half") and not MIX, f"QWEN3_VL_LOWC_WSPLIT={WSPLIT!r}: trim or half (not with bf16 down rows)")
     for t in range(min(len(main), NBUF - 1)):
-        issue(bufs[t % NBUF], *main[t])
+        issue(bufs[t % NBUF], *main[t], split=bool(WSPLIT))
     for t in range(min(len(ovf), NOB)):
         issue(obufs[t], *ovf[t], qmap=_OQ)
 
@@ -610,7 +628,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     gate_up(tile(0)[0], tile(0)[2], ps_g[0])
     for i, (kind, t) in enumerate(order):
         if kind == "m" and t + NBUF - 1 < len(main):
-            issue(bufs[(t + NBUF - 1) % NBUF], *main[t + NBUF - 1])
+            issue(bufs[(t + NBUF - 1) % NBUF], *main[t + NBUF - 1], split=bool(WSPLIT))
         if i + 1 < len(order):
             nb, _, nns = tile(i + 1)
             gate_up(nb, nns, ps_g[(i + 1) % 2])
