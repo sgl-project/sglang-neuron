@@ -169,6 +169,29 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
 - Refuted (expert-kernel tiling and DMA on shipped 1 2 3 4 6 13, control 297.7 / 132.0 / 98.6): TSO=8 (13 streams
   95.4), LAST=0 (6 streams 129.8), TS=12 (6 streams 96.2, 13 streams 62.7), OQ=s (1 stream 294.8, 13 streams
   97.2), OVAT=1 (13 streams 95.8); a 5-row graph (5 streams 139.3 against 136.4 but 1 stream 290.8).
+- Win (qwen3-vl c843c20): a 7-row graph, LONG_DECODE_BS="1 2 3 4 6 7 13". 7 streams 126.6 tok/s a stream against
+  108.1 (padded to 13), moderation at 7 streams 432 against 464 ms; 1, 6 and 13 streams unchanged (297.2, 131.9,
+  98.6 against 297.7, 133.2, 98.7). Gate PASS. A 7-row graph in place of the 6-row one costs 6 streams 129.4.
+  The 8- and 9-row graphs still crash warmup: with NEURON_LAUNCH_BLOCKING=1 the crash is a collective hang
+  ("TOPSP missing collectives status" on every rank, 30 s execution timeout) followed by the BAD_OPCODE.
+- Accuracy at concurrency: the job's batch gate (GATE_BATCH=n identical concurrent requests) gives 3/13 and 2/6
+  answers identical to the 1-stream one (2/6 on an earlier commit too). The commonest 13-way answer through CPU
+  fp32: 45/48, CE 0.243, the original baseline's answer word for word: the multi-row graphs cost no accuracy.
+- FP8 by part (plugin fork branch q3vl-lowc-fp8-col): probes that round only one part through fp8 on the bf16
+  kernels: gate/up 58/61, CE 0.239; down 57/61, CE 0.256 (the shipped answer); both (the full-fp8 kernel) 58/64,
+  CE 0.320. The real gate/up-fp8 kernel (QWEN3_VL_MOE_LOWC_FP8=1 QWEN3_VL_MOE_LOWC_FP8_PART=gu, 0ca91f2; down
+  bf16, ~30% fewer expert bytes): 1 stream 303.9 (297.7), 4 streams 171.0 (162.8), 6 streams 141.1 (133.2),
+  13 streams 102.8 (98.7), moderation 116 ms; CPU score mixed: 59/62 (better) but CE 0.288 (worse), all three
+  disagreements near-ties. Not on by default until a teacher-forced gate over several prompts decides it.
+  Refuted: per-column fp8 scales (no accuracy gain on the CPU check, 6 streams 140.9 vs 144.8 per-layer) and fp8
+  double-row gate/up (slower than plain fp8 at every load).
+- Refuted / no change: K transposes batched in the 13-row attention (QWEN3_VL_MOE_ATTN_KBATCH, fork branch
+  q3vl-attn-fixed: 13 streams 99.0 vs 98.7); QWEN3_VL_LOWC_OMS=vector (within noise).
+- Measurement: a trn3 node has 16 devices and a replica uses 4, but two timed servers on one node cost ~7% at
+  1 stream (277 vs 297 tok/s, moderation 124 vs 117 ms): each timed run gets a node to itself. Run-to-run noise
+  alone: 6 streams 132.0-133.4, 13 streams 98.6-99.0.
+- Profile, 13 rows at 2048 with full fp8 experts: 7.59 ms a step: experts 2.71 ms, attention ~3.0 ms
+  (attention_tkg 1.88, custom-call 0.63, attn_hwdge 0.33, block 0.15), collectives 0.80 ms.
 - Profile, 1 row at 2048 (shipped): 3.59 ms a step (server 3.37 ms at 297 tok/s): experts (moe_lowc_t1) 1.05 ms,
   attention 0.96 ms (attention_tkg 0.76, block 0.15, paged 0.06), collectives 0.72-0.79 ms (98 a step),
   semaphores 0.21 ms, output projection 0.12, QKV 0.11; compute 2.21, DMA issue 0.38, exposed wait 0.21 ms.
