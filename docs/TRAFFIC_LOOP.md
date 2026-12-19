@@ -494,8 +494,12 @@ compile. SGLANG_NEURON_SAMPLED_DECODE_O2 (fork branch q3vl-sampled-o2 1a583c3): 
 - Refuted: the NKI LM head for the sampled modes (QWEN3_VL_LM_HEAD_LOGITS=1, lm_head_greedy's weight stream storing the
   bf16 logits, fork branch q3vl-topk-pool e05b702): no gain over -O2 alone, and it changes 3 of 4 seeded answers and
   the greedy image answer (its accumulation order rounds some logits differently). Not merged.
-- In work: the filter pool size (SGLANG_NEURON_TOPK_POOL, q3vl-topk-pool), tested alone at -O1; a 32-token pool
-  changes draws for top_p-only or top_k > 32 requests whenever the nucleus passes 32 tokens, so it is measured on the
-  traffic prompts first (scripts/sglang_traffic_bench.py --nucleus). Within one run, a seeded repeat of the first
-  request does not match its first answer, while all runs agree with each other; the likely cause is the prefix
-  cache (the image gates show cached against cold differing too), checked next with the cache flushed first.
+- Refuted: a 32-token filter pool (SGLANG_NEURON_TOPK_POOL=32, fork branch q3vl-topk-pool e05b702, alone at -O1;
+  q3vl-trf-td on -137 next to its control ta2): 239.9 / 134.4 / 97.8 against 250.7 / 131.6 / 97.3, so 4% slower at 1
+  stream and within 2% elsewhere; seeded answers identical. Not merged. The nucleus it would cut is small on this
+  traffic anyway (q3vl-trf-tn, 8 greedy requests, 3200 positions, top 256 logprobs, T 0.7, top_p 0.8): median 1
+  token, p99 3, max 26; 0.03% of positions pass 20 tokens, none pass 32.
+- The within-run seeded repeat mismatch is the prefix cache: after POST /flush_cache the same seeded request gives
+  its first answer again (identical=True, q3vl-trf-tn); the cached prefill differs from the cold one, as the image
+  gates' cached-against-cold lines show for greedy too.
+- Teacher control at -O1 on topk_topp (q3vl-trf-tt0): 409/417, summed CE 0.770; -O2 411/417, summed CE 0.766.
