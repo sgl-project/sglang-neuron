@@ -1263,6 +1263,12 @@ class NeuronModelRuntime:
         bitmask = getattr(md, "grammar_bitmask", None)
         host = (torch.ones(rows, width, dtype=torch.uint8) if bitmask is None
                 else sampling.grammar_shard_mask(bitmask, rows, self.model_tp_rank * width, width))
+        if bitmask is not None and self.model_tp_rank == 0:
+            self._grammar_logged = getattr(self, "_grammar_logged", 0) + 1
+            if self._grammar_logged <= 40 or self._grammar_logged % 500 == 0:
+                logger.info("[neuron] grammar mask step %d (%s): rows %d, allowed per row in rank 0's shard %s",
+                            self._grammar_logged, "prefill" if md.is_prefill else "decode", rows,
+                            host.sum(dim=1).tolist())
         if md.is_prefill:
             return upload(host, dev)
         return self._staged("sampling_vocab_mask", host, dev)
