@@ -306,6 +306,39 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   attributed.
 - Refuted: the prefill expert all-reduce split into 2 or 4 row blocks (SGLANG_NEURON_PREFILL_AR_PIECES): first
   token 69-73 / 77 / 83 ms and decode unchanged at every load.
+- Measured (host trace of q3vl-trf-mix, plugin 4490e1b, `--stagger --mixed`): one 522-token moderation prefill
+  stalls the running chat decode batch 44.5 ms (p50, 32 cases at 6 in flight and 39 at 13). A normal decode step
+  is 5.8 ms at 5 rows and 7.5 ms at 12, so the stall costs 6-8 decode steps. Of the 44.5 ms, 42.2 ms is the first
+  decode launch after the prefill, which blocks on the host until the device finishes the prefill. The device runs
+  one program at a time, so the stall is device time, not host time. A 1222-token chat prefill stalls decode
+  58.5 ms.
+- Prefill time does not depend on fill. The first-decode block, which is the prefill's device time plus ~1-2 ms,
+  reads ~38.7 ms after a 70-token prompt (512 graph), ~42 ms after 522 tokens (1024 graph) and ~57 ms after
+  1222 tokens (2048 graph). That is ~33-35 ms of fixed cost plus ~10-15 ms per 1024 tokens.
+- Fixed work in one prefill call on the shipped path (EP prefill, QWEN3_VL_PREFILL_SP=1, 48 layers):
+  - Collectives: 2 all-gathers and 2 reduce-scatters a layer, plus one final all-gather, so 193 calls. Each moves
+    T x 2048 bf16 (4 MB at 1024 tokens). At the decode per-call floor (98 calls in 0.72-0.79 ms, ~7.7 us each)
+    that is ~1.5 ms. At the 2048 profile's bandwidth (7.2 ms for 8 MB a call), it is ~3.6 ms more at 1024 tokens.
+    Collectives therefore explain about 5 ms of the ~35 ms fixed cost. With the semaphore waits they explain at
+    most ~10 ms.
+  - Weights read: 8 local experts a layer in bf16 (~3.6 GB a rank in all) plus attention (~0.2 GB). About 3 ms at
+    ~1.2 TB/s a rank. At 522 tokens every local expert gets ~30 tokens, so the hybrid kernel's skip of empty
+    blocks saves nothing.
+  - Compute: ~6 TFLOP at 1024 tokens over 16 ranks, under 1 ms. The image splice (one-hot [T, 257] matmul against
+    resident zero rows) and the LM head on one row are negligible.
+  - Host: launch ~5 ms (submit 3.2-3.5 ms), which overlaps the device. Ceiling for the 1024 graph: ~4-5 ms against
+    ~40 ms measured.
+- Hypothesis (to test on the 1024 / 2048 device profile, q3vl-trf-pfprof): the ~33 ms fixed cost sits mostly
+  outside the instruction stream (the ~20 ms unattributed at 2048), in per-layer semaphore waits (rank skew under
+  expert parallelism), or both. It is not in bytes, FLOPs or collective bandwidth. Kill criteria:
+  - If the 1024 graph's profiled execution is within 5 ms of its serving time and semaphores plus collectives are
+    under 8 ms, the fixed cost is in the kernels; then rank the kernels instead.
+  - If the profiled 1024 execution is ~15-20 ms while serving reads ~38 ms, the gap is outside the stream; then
+    attribute it from the system trace (input copies, program switch, launch).
+- Planned fix, chosen by the profile:
+  - Skew-bound: run the 512 / 1024 prefill graphs' experts tensor-parallel, which is balanced across ranks by
+    construction. A new opt-in flag would select this.
+  - Outside the stream: remove the per-call input staging or the program-switch cost behind a new opt-in flag.
 
 
 ### 2026-12-19: gate/up fp8 ships; prefill chunk, table switch and attention options refuted
