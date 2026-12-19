@@ -31,6 +31,7 @@ them, and each core stores its half of H. With one program (LNC1) the core does 
 """
 
 import os
+import sys
 
 import nki
 import nki.isa as nisa
@@ -73,6 +74,14 @@ LAST = int(os.environ.get("QWEN3_VL_LOWC_LAST", "4"))
 _OQ = os.environ.get("QWEN3_VL_LOWC_OQ", "p")
 OVAT = int(os.environ.get("QWEN3_VL_LOWC_OVAT", "0"))
 _OMS = os.environ.get("QWEN3_VL_LOWC_OMS", "gpsimd")
+# fp8 experts (the kernel called with fp8_gu_scale / fp8_dn_scale, sglang_model's QWEN3_VL_MOE_LOWC_FP8): w_all holds
+# float8_e4m3fn values, gate/up = fp8 * fp8_gu_scale and down = fp8 * fp8_dn_scale (one power of two per layer and
+# region, the same on every rank: trace-time constants). QWEN3_VL_MOE_LOWC_FP8_DOUBLE_ROW=1: x^T is cast to fp8 as well
+# (clamped to +-448, no scale) and gate/up runs in the Tensor Engine's fp8 double-row mode (256 H a matmul); that mode
+# takes no column tiling, so each slot column tile's matmul writes all 128 PSUM partitions from a stationary whose
+# other column tiles are zero. Down keeps the bf16 h stationary with the fp8 weights moving (mixed, normal mode).
+FP8_DOUBLE_ROW = os.environ.get("QWEN3_VL_MOE_LOWC_FP8_DOUBLE_ROW", "0") == "1"
+FP8_MAX = 448.0
 
 
 def tile_slots(T):
@@ -103,6 +112,61 @@ def pack_expert_weights(gate_up, down):
     dn[:, :I] = down[:, :, : H // 2]
     dn[:, I : 2 * I] = down[:, :, H // 2 :]
     return torch.cat([gu, dn], dim=2).contiguous()
+
+
+def _pow2_scale(amax: float) -> float:
+    """The smallest power of two s with amax / s <= 448 (a power of two: the TP group's max is an exact rescale)."""
+    import math
+
+    if amax <= 0.0:
+        return 1.0
+    return 2.0 ** math.ceil(math.log2(amax / FP8_MAX))
+
+
+def quantize_packed_fp8(packed, gu_cols: int, scales=None):
+    """pack_expert_weights' [E, 128, WC] tensor -> (float8_e4m3fn copy, (gate/up scale, down scale)): columns
+    [0, gu_cols) divided by the gate/up scale, the rest by the down scale, rounded to nearest e4m3fn. ``scales``: the
+    two scales to use (else the power of two above amax / 448 of each region of this tensor)."""
+    import torch
+
+    w = packed.float()
+    regions = (w[..., :gu_cols], w[..., gu_cols:])
+    if scales is None:
+        scales = tuple(_pow2_scale(float(r.abs().amax())) for r in regions)
+    q = torch.empty(w.shape, dtype=torch.float8_e4m3fn)
+    q[..., :gu_cols] = (regions[0] / scales[0]).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
+    q[..., gu_cols:] = (regions[1] / scales[1]).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
+    return q.contiguous(), (float(scales[0]), float(scales[1]))
+
+
+def requantize_packed_fp8(q, gu_cols: int, local, group):
+    """An e4m3fn tensor quantized at the ``local`` scales -> the same at the (larger or equal) ``group`` scales. Both
+    are powers of two, so the rescale is exact except for values it moves below e4m3fn's smallest normal."""
+    import torch
+
+    w = q.float()
+    out = torch.empty(w.shape, dtype=torch.float8_e4m3fn)
+    out[..., :gu_cols] = (w[..., :gu_cols] * (local[0] / group[0])).to(torch.float8_e4m3fn)
+    out[..., gu_cols:] = (w[..., gu_cols:] * (local[1] / group[1])).to(torch.float8_e4m3fn)
+    return out.contiguous()
+
+
+def fp8_aff_factor(fp8_gu_scale: float, fp8_dn_scale: float, silu_exp: bool) -> float:
+    """The constant the slot affinities carry with fp8 weights: h = silu(s_gu g) * (s_gu u) * aff, then down = (fp8 *
+    s_dn): s_gu * s_dn on the affinities, the gate's s_gu inside the silu (the activation's scale). SILU_EXP computes
+    sigmoid(s_gu g) * g, which lacks one more s_gu."""
+    return fp8_gu_scale * fp8_dn_scale * (fp8_gu_scale if silu_exp else 1.0)
+
+
+def fp8_stationary_x(xT, H1, T2, dtype):
+    """x^T [128, H1, T2] -> the fp8 double-row stationaries [128, 4, H1, 128]: column tile c holds x^T at columns
+    32c .. 32c + T2 (clamped to +-448), zeros elsewhere, so each column tile's matmul writes its own partition group."""
+    xq = nl.ndarray((P, CT, H1, P), dtype=dtype, buffer=nl.sbuf)
+    nisa.memset(xq, 0.0, engine=nisa.engine.gpsimd)
+    nisa.tensor_scalar(dst=xq.ap(pattern=[[CT * H1 * P, P], [H1 * P + CW, CT], [P, H1], [1, T2]], offset=0),
+                       data=xT.ap(pattern=[[H1 * T2, P], [0, CT], [T2, H1], [1, T2]], offset=0), op0=nl.minimum,
+                       operand0=FP8_MAX, op1=nl.maximum, operand1=-FP8_MAX)
+    return xq
 
 
 def capacity(T, E, nc):
@@ -201,7 +265,7 @@ def route_consts(T, E, NS, nc, s):
     return c
 
 
-def route_slots(lg, c, T, E, NS):
+def route_slots(lg, c, T, E, NS, aff_scale=None):
     """Router logits lg [T, E] (PSUM) -> exactly top-8 (ties to the lower id), the picked experts compacted; core s of
     nc takes compacted positions s, s + nc, ... Returns ids [2, NS] int32 (row 0: unused slots expert 0, for the first
     fill of each weight buffer; row 1: unused slots E, out of range, their loads skipped) and the renormalised slot
@@ -253,14 +317,19 @@ def route_slots(lg, c, T, E, NS):
                            msl.ap(pattern=[[NS, E], [CT, NS4]], offset=cc), tile_position=(0, CW * cc),
                            tile_size=(P, CW))
     affs = nl.ndarray((P, 2, NS4), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=affs, src=ps_a)
+    if aff_scale is None:
+        nisa.tensor_copy(dst=affs, src=ps_a)
+    else:
+        # fp8 weights: their scales ride on the affinities (fp8_aff_factor)
+        nisa.tensor_scalar(dst=affs, data=ps_a, op0=nl.multiply, operand0=aff_scale)
     return ids, affs
 
 
 @nki.jit
-def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6):
+def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn_scale=None):
     """x [T, H] bf16 (pre-norm), gamma [1, H], router_w [H, E] bf16, w_all [E, 128, H / 128 * 2I + H / 2] bf16
-    (pack_expert_weights of the served gate_up / down). Returns the fp32 partial [T, H]."""
+    (pack_expert_weights of the served gate_up / down), or float8_e4m3fn (quantize_packed_fp8) with its two scales as
+    fp8_gu_scale / fp8_dn_scale. Returns the fp32 partial [T, H]."""
     T, H = x.shape
     E = router_w.shape[1]
     H1 = H // P
@@ -279,6 +348,13 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6):
     TJ = -(-max(ns for _, ns in main + ovf) // CT)  # slot columns per PE column tile
     kernel_assert(H == CT * OCH and all(k0 % CT == 0 for k0, _ in main + ovf), "need H == 2048, tiles 4-aligned")
     NS = E // nc
+    FP8 = fp8_gu_scale is not None
+    DR = FP8 and FP8_DOUBLE_ROW
+    if FP8:
+        kernel_assert(fp8_dn_scale is not None, "fp8 experts need both scales")
+        kernel_assert(not DR or H1 % 2 == 0, "fp8 double-row gate/up pairs the H tiles")
+        print(f"MOE_LOWC trace: T={T} fp8=1 double_row={int(DR)} gu_scale={fp8_gu_scale} dn_scale={fp8_dn_scale}",
+              file=sys.stderr, flush=True)
 
     # NBUF main weight buffers (main tile t in buffer t % NBUF) and one overflow buffer, cleared once (its loads are
     # usually skipped); one packed [128, WC] row set a slot, one DMA an expert
@@ -315,7 +391,9 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6):
     nisa.nc_matmul(ps_lg, cs["ones1"], cs["nud"], accumulate=False)
     for h1 in range(H1):
         nisa.nc_matmul(ps_lg, xT[:, h1, 0:T], rw[:, h1, :], accumulate=True)
-    ids, affs = route_slots(ps_lg, cs, T, E, NS)
+    ids, affs = route_slots(ps_lg, cs, T, E, NS,
+                            aff_scale=fp8_aff_factor(fp8_gu_scale, fp8_dn_scale, SILU_EXP) if FP8 else None)
+    xq = fp8_stationary_x(xT, H1, 2 * T, w_all.dtype) if DR else None
     tb = {"ids": ids, "affs": affs}
     # overflow tile i follows main tile OVAT + i; two overflow buffers (alternating) when two overflow tiles are
     # adjacent in that order, else one
@@ -347,6 +425,18 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6):
     # partitions 32c .. 32c + 2T (the tokens twice), the four column tiles side by side, so the elementwise ops run on
     # all 128 partitions (four slots at once) and nothing is summed across partitions.
     def gate_up(wb, ns, ps):
+        if DR:
+            # H tiles 2i, 2i + 1 in one matmul (rows W apart in a slot's packed row, a multiple of 32), no column
+            # tiling: column tile c's stationary is zero outside columns 32c .. 32c + 2T, so its slots land on
+            # partitions 32c .. 32c + 2T as in the bf16 layout and add zeros elsewhere
+            for i in range(H1 // 2):
+                for c in range(min(CT, ns)):
+                    nj = len(range(c, ns, CT))
+                    nisa.nc_matmul(ps[:, 0 : nj * W], xq[:, c, 2 * i : 2 * i + 2, :],
+                                   wb.ap(pattern=[[wb.shape[1] * WC, P], [W, 2], [CT * WC, nj], [1, W]],
+                                         offset=c * WC + 2 * i * W),
+                                   perf_mode=nisa.matmul_perf_mode.double_row, accumulate=(i > 0 or c > 0))
+            return
         for h1 in range(H1):
             for c in range(min(CT, ns)):
                 nj = len(range(c, ns, CT))
@@ -364,10 +454,12 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6):
         if SILU_EXP:
             # silu(g) = g / (1 + exp(-g)) on the exp table the attention softmax and the router already hold: no
             # Scalar activation-table switch between them and this layer's silu
-            nisa.activation(dst=sg, op=nl.exp, data=gate, scale=-1.0)
+            nisa.activation(dst=sg, op=nl.exp, data=gate, scale=-fp8_gu_scale if FP8 else -1.0)
             nisa.tensor_scalar(dst=sg, data=sg, op0=nl.add, operand0=1.0)
             nisa.reciprocal(dst=sg, data=sg)
             nisa.tensor_tensor(dst=sg, data1=sg, data2=gate, op=nl.multiply)
+        elif FP8:
+            nisa.activation(dst=sg, op=nl.silu, data=gate, scale=fp8_gu_scale)
         else:
             nisa.activation(dst=sg, op=nl.silu, data=gate)
         nisa.tensor_tensor(dst=sg, data1=sg, data2=ps.ap(pattern=[[TJ * W, P], [W, nj], [1, I]], offset=I),

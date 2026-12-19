@@ -75,6 +75,14 @@ LOWC_MIN_ENV = "QWEN3_VL_MOE_LOWC_MIN_TOKENS"
 LOWC_MAX_ENV = "QWEN3_VL_MOE_LOWC_MAX_TOKENS"
 # opt-in on top of it: the 1-token bucket runs moe_lowc_t1 (same weights; laid out for one token)
 LOWC_T1_ENV = "QWEN3_VL_MOE_LOWC_T1"
+# opt-in on top of it: the decode's packed experts as float8_e4m3fn (half the bytes), one power-of-two scale per layer
+# for gate/up and one for down, the max over the TP group (trace-time constants, the same on every rank); the gate/up
+# scale goes into the silu, the rest rides on the routing weights. Changes the model's numbers. The packed fp8 copy
+# replaces the bf16 one (the prefill reads neither) unless QWEN3_VL_MOE_LOWC_FP8_MIN_T (default 1) leaves a lowc bucket
+# below it on bf16, which then keeps both copies. QWEN3_VL_MOE_LOWC_FP8_DOUBLE_ROW=1 (read by the kernels): gate/up
+# in the Tensor Engine's fp8 double-row mode, x cast to fp8.
+LOWC_FP8_ENV = "QWEN3_VL_MOE_LOWC_FP8"
+LOWC_FP8_MIN_T_ENV = "QWEN3_VL_MOE_LOWC_FP8_MIN_T"
 
 
 # QWEN3_VL_VISION_TP=<n>: the vision tower runs tensor-parallel over groups of n consecutive ranks (n = 4: the four
@@ -144,14 +152,30 @@ class FusedExpertsMoE(SparseMoE):
         set_weight_loader(self.down_weight, SafetensorsWeightLoader(transform=down))
         # both graphs declare the packed copy (they share one device copy of the weights); only the decode reads it
         self.lowc = os.environ.get(FUSED_ENV, "0") == "1" and os.environ.get(LOWC_ENV, "0") == "1"
+        self.lowc_fp8 = self.lowc and os.environ.get(LOWC_FP8_ENV, "0") == "1"
         if self.lowc:
-            from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import pack_expert_weights
+            from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import pack_expert_weights, quantize_packed_fp8
 
             _, hidden, _, _ = self.gate_up_weight.shape
             width = hidden // 128 * 2 * rows + hidden // 2
-            self.lowc_weight = nn.Parameter(torch.empty(local, 128, width, dtype=self.gate_up_weight.dtype))
-            set_weight_loader(self.lowc_weight, SafetensorsWeightLoader(
-                transform=lambda sl, rank: pack_expert_weights(gate_up([sl[0]], rank), down([sl[1]], rank))))
+            # the bf16 copy only when some lowc bucket runs on it (below QWEN3_VL_MOE_LOWC_FP8_MIN_T rows)
+            fp8_min = int(os.environ.get(LOWC_FP8_MIN_T_ENV, "1"))
+            if not self.lowc_fp8 or fp8_min > int(os.environ.get(LOWC_MIN_ENV, "8")):
+                self.lowc_weight = nn.Parameter(torch.empty(local, 128, width, dtype=self.gate_up_weight.dtype))
+                set_weight_loader(self.lowc_weight, SafetensorsWeightLoader(
+                    transform=lambda sl, rank: pack_expert_weights(gate_up([sl[0]], rank), down([sl[1]], rank))))
+            if self.lowc_fp8:
+                self.lowc_fp8_gu_cols = hidden // 128 * 2 * rows
+
+                def packed_fp8(sl, rank):
+                    # this rank's scales; load_weights raises them to the TP group's max (finalize_lowc_fp8)
+                    q, self.lowc_fp8_local = quantize_packed_fp8(
+                        pack_expert_weights(gate_up([sl[0]], rank), down([sl[1]], rank)), self.lowc_fp8_gu_cols)
+                    return q
+
+                self.lowc_weight_fp8 = nn.Parameter(torch.empty(local, 128, width, dtype=torch.float8_e4m3fn),
+                                                    requires_grad=False)
+                set_weight_loader(self.lowc_weight_fp8, SafetensorsWeightLoader(transform=packed_fp8))
         self.ep_prefill = os.environ.get(EP_PREFILL_ENV, "0") == "1"
         if self.ep_prefill:
             self._init_ep_prefill(hidden=self.gate_up_weight.shape[1], intermediate=intermediate)
@@ -205,6 +229,14 @@ class FusedExpertsMoE(SparseMoE):
     def router_logits(self, x):
         return x @ self.router_weight if self.router_t else super().router_logits(x)
 
+    def lowc_inputs(self, rows: int):
+        """(packed expert weights, fp8 scale kwargs) the lowc kernels take in a decode graph of ``rows`` rows: the fp8
+        copy (QWEN3_VL_MOE_LOWC_FP8) from QWEN3_VL_MOE_LOWC_FP8_MIN_T rows, else the bf16 one."""
+        if self.lowc_fp8 and rows >= int(os.environ.get(LOWC_FP8_MIN_T_ENV, "1")):
+            gu, dn = self.lowc_fp8_scales
+            return self.lowc_weight_fp8, {"fp8_gu_scale": gu, "fp8_dn_scale": dn}
+        return self.lowc_weight, {}
+
     def forward(self, x, real=None):
         if self.prefill and self.ep_prefill:
             return self._ep_prefill_forward(x, real)
@@ -226,7 +258,9 @@ class FusedExpertsMoE(SparseMoE):
             f"{dst}.gate_up_weight": [f"{src}.mlp.experts.gate_up_proj"],
             f"{dst}.down_weight": f"{src}.mlp.experts.down_proj",
             **({f"{dst}.lowc_weight": [f"{src}.mlp.experts.gate_up_proj", f"{src}.mlp.experts.down_proj"]}
-               if self.lowc else {}),
+               if hasattr(self, "lowc_weight") else {}),
+            **({f"{dst}.lowc_weight_fp8": [f"{src}.mlp.experts.gate_up_proj", f"{src}.mlp.experts.down_proj"]}
+               if self.lowc_fp8 else {}),
             **({f"{dst}.gate_up_ep": [f"{src}.mlp.experts.gate_up_proj"],
                 f"{dst}.down_ep": f"{src}.mlp.experts.down_proj"} if self.ep_prefill else {}),
         }
@@ -268,14 +302,15 @@ class FusedBlockMoE(FusedExpertsMoE):
         from sglang_neuron.models.qwen3_vl_moe.moe_lowc_t1 import ar_enabled
 
         kernel = wrap_nki(moe_lowc_t1)[get_logical_nc_config()]
-        args = (x, self.norm.weight.reshape(1, -1), self.router_weight, self.lowc_weight)
+        weight, fp8 = self.lowc_inputs(x.shape[0])
+        args = (x, self.norm.weight.reshape(1, -1), self.router_weight, weight)
         if ar_enabled() and get_logical_nc_config() == 2 and self.attn_tp_group.world_size > 1:
             from sglang_neuron.backend import stack
 
             # the kernel also all-reduces over the TP group and adds the residual: (None, the layer's output)
             mesh = tuple(tuple(r for r in cell) for cell in stack.resolve_full_mesh(self.attn_tp_group))
-            return None, kernel(*args, eps=self.norm.eps, h=h, ar_mesh=mesh)
-        out, xs = kernel(*args, eps=self.norm.eps, h=h)
+            return None, kernel(*args, eps=self.norm.eps, h=h, ar_mesh=mesh, **fp8)
+        out, xs = kernel(*args, eps=self.norm.eps, h=h, **fp8)
         red = neuron_collectives.all_reduce(self.attn_tp_group, out.to(x.dtype))
         if red.shape[0] == 2 * x.shape[0]:  # QWEN3_VL_MOE_T1_NOX: one row a core
             red = red[0:1] + red[1:2]
@@ -296,8 +331,9 @@ class FusedBlockMoE(FusedExpertsMoE):
             if x.shape[0] == 1 and os.environ.get(LOWC_T1_ENV, "0") == "1":
                 from sglang_neuron.models.qwen3_vl_moe.moe_lowc_t1 import moe_lowc_t1 as kernel
             # the bucket is static per graph: this branch is chosen when the graph is traced
+            weight, fp8 = self.lowc_inputs(x.shape[0])
             out = wrap_nki(kernel)[get_logical_nc_config()](
-                x, self.norm.weight.reshape(1, -1), self.router_weight, self.lowc_weight, eps=self.norm.eps)
+                x, self.norm.weight.reshape(1, -1), self.router_weight, weight, eps=self.norm.eps, **fp8)
             out = out.to(x.dtype)
             if out.shape[0] == 2 * x.shape[0]:  # QWEN3_VL_MOE_T1_NOX: one row a core, summed after the all-reduce
                 red = neuron_collectives.all_reduce(self.attn_tp_group, out)
@@ -556,6 +592,52 @@ class Qwen3VLRuntime(NeuronModelRuntime):
                 self.sgl_model.vision.install_early()
 
 
+def finalize_lowc_fp8(graphs: dict) -> None:
+    """QWEN3_VL_MOE_LOWC_FP8: each layer's two fp8 scales become the max over the attention TP group (one all-reduce of
+    every layer's), so every rank traces the same constants; a rank whose own scale was smaller rescales its fp8 copy
+    (powers of two: exact except where values drop below e4m3fn's smallest normal). The graphs of one host share the
+    copy; every one of their MoE modules gets the scales."""
+    import logging
+
+    import torch.distributed as dist
+
+    from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import requantize_packed_fp8
+
+    by_name = {}
+    for graph in graphs.values():
+        for name, module in graph.named_modules():
+            if isinstance(module, FusedExpertsMoE) and module.lowc_fp8:
+                by_name.setdefault(name, []).append(module)
+    if not by_name:
+        raise ValueError(f"{LOWC_FP8_ENV}=1 needs the lowc decode ({FUSED_ENV}=1, {LOWC_ENV}=1)")
+    names = sorted(by_name)  # the same order on every rank
+    local = []
+    for name in names:
+        found = [m.lowc_fp8_local for m in by_name[name] if hasattr(m, "lowc_fp8_local")]
+        if not found:
+            raise RuntimeError(f"{LOWC_FP8_ENV}: no fp8 scales were made for {name} (its packed copy did not load)")
+        local.append(found[0])
+    scales = torch.tensor(local, dtype=torch.float64)
+    group = by_name[names[0]][0].attn_tp_group
+    if dist.is_initialized() and group.world_size > 1:
+        dist.all_reduce(scales, op=dist.ReduceOp.MAX, group=group.cpu_group)
+    rescaled = 0
+    for name, mine, (gu, dn) in zip(names, local, scales.tolist()):
+        modules = by_name[name]
+        if (gu, dn) != tuple(mine):
+            p = modules[0].lowc_weight_fp8
+            q = requantize_packed_fp8(p.detach().to("cpu"), modules[0].lowc_fp8_gu_cols, mine, (gu, dn))
+            new = nn.Parameter(q.to(p.device), requires_grad=False)
+            for m in modules:
+                m._parameters["lowc_weight_fp8"] = new
+            rescaled += 1
+        for m in modules:
+            m.lowc_fp8_scales = (gu, dn)
+    logging.getLogger(__name__).info("%s=1: fp8 packed experts in %d MoE layers (%d rescaled to the TP group's "
+                                     "scales), first layer's scales %s", LOWC_FP8_ENV, len(names), rescaled,
+                                     scales[0].tolist())
+
+
 class Qwen3VLMoeForConditionalGeneration(Qwen3MoeForCausalLM):
     name = "Qwen3-VL-MoE"
 
@@ -580,6 +662,8 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3MoeForCausalLM):
 
     def load_weights(self, weights):
         super().load_weights(weights)
+        if os.environ.get(LOWC_FP8_ENV, "0") == "1":
+            finalize_lowc_fp8(self.model_graphs)
         if self.vision is not None:
             from sglang_neuron.model_executor.runtime_init import neuron_device
 

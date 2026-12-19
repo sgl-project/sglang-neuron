@@ -27,6 +27,7 @@ the sendrecv (its latency, not its size: 2 rows and 34 rows cost the same) and ~
 """
 
 import os
+import sys
 
 import nki
 import nki.isa as nisa
@@ -35,6 +36,8 @@ import nki.language as nl
 
 from nkilib.core.utils.kernel_assert import kernel_assert
 from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
+
+from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import FP8_DOUBLE_ROW, fp8_aff_factor, fp8_stationary_x
 
 P = 128
 TOPK = 8
@@ -113,9 +116,11 @@ def _wdma(dst, src, q):
 
 
 @nki.jit
-def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None):
+def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None, fp8_gu_scale=None, fp8_dn_scale=None):
     """x [1, H] bf16 (pre-norm), gamma [1, H], router_w [H, E] bf16, w_all [E, 128, H / 128 * 2I + H / 2] bf16
-    (pack_expert_weights). Returns the fp32 partial [1, H] (x's dtype with QWEN3_VL_MOE_T1_OUT_BF16=1 at LNC2). With
+    (pack_expert_weights), or float8_e4m3fn with its two scales (as moe_lowc_bf16; QWEN3_VL_MOE_LOWC_FP8_DOUBLE_ROW
+    also runs gate/up in the fp8 double-row mode). Returns the fp32 partial [1, H] (x's dtype with
+    QWEN3_VL_MOE_T1_OUT_BF16=1 at LNC2). With
     ``h`` [1, H] (resid_enabled): the block's input is x + h, and the kernel returns (partial, x + h). With ``ar_mesh``
     (ar_enabled; every TP group's ranks as a tuple of tuples, since a ReplicaGroup cannot cross into the trace): the
     layer's output, x (+ h) + the block output all-reduced over the group, in x's dtype."""
@@ -132,6 +137,13 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None):
     kernel_assert(not AR or (nc == 2 and OUT16 and XMODE == "q4"), "the in-kernel all-reduce needs LNC2, q4, OUT_BF16")
     NSL = TOPK // nc  # slots of this core
     NJ = -(-NSL // 4)  # slot columns per PE column tile
+    FP8 = fp8_gu_scale is not None
+    DR = FP8 and FP8_DOUBLE_ROW
+    if FP8:
+        kernel_assert(fp8_dn_scale is not None, "fp8 experts need both scales")
+        kernel_assert(not DR or H1 % 2 == 0, "fp8 double-row gate/up pairs the H tiles")
+        print(f"MOE_LOWC_T1 trace: fp8=1 double_row={int(DR)} gu_scale={fp8_gu_scale} dn_scale={fp8_dn_scale}",
+              file=sys.stderr, flush=True)
 
     # loads: x and gamma as [16, 128] rows (h = h1 * 128 + p after the transpose), the router weights
     x16 = nl.ndarray((H1, P), dtype=x.dtype, buffer=nl.sbuf)
@@ -321,18 +333,35 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None):
         for j in range(NJ):
             nisa.nc_matmul(ps_a[:, j, a : a + 1], arow[a][:, j, :], onef)
     affs = nl.ndarray((P, NJ, 2), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=affs, src=ps_a, engine=nisa.engine.vector)
+    if FP8:
+        # the weights' scales ride on the affinities (fp8_aff_factor; the silu takes the gate's)
+        nisa.tensor_scalar(dst=affs, data=ps_a, op0=nl.multiply,
+                           operand0=fp8_aff_factor(fp8_gu_scale, fp8_dn_scale, False), engine=nisa.engine.vector)
+    else:
+        nisa.tensor_copy(dst=affs, src=ps_a, engine=nisa.engine.vector)
 
     # gate/up: slot k in column tile k % 4, columns (k // 4) * W; each slot's 16 matmuls together (it lands whole)
     ps_g = nl.ndarray((P, NJ * W), dtype=nl.float32, buffer=nl.psum)
-    for k in range(NSL):
+    if DR:
+        # fp8 double-row: H tiles 2i, 2i + 1 a matmul, no column tiling (moe_lowc_bf16's zero-padded stationaries:
+        # slot k lands on partitions 32c, 32c + 1 and adds zeros to the other slots' rows)
+        xq = fp8_stationary_x(xn, H1, 2, w_all.dtype)
+        GW = wgu.shape[2]
+    for k in range(NSL if DR else 0):
+        c, j = k % 4, k // 4
+        for i in range(H1 // 2):
+            nisa.nc_matmul(ps_g[:, j * W : (j + 1) * W], xq[:, c, 2 * i : 2 * i + 2, :],
+                           wgu.ap(pattern=[[NSL * GW, P], [W, 2], [1, W]], offset=k * GW + 2 * i * W),
+                           perf_mode=nisa.matmul_perf_mode.double_row, accumulate=(i > 0 or c > 0))
+    for k in range(0 if DR else NSL):
         c, j = k % 4, k // 4
         for h1 in range(H1):
             nisa.nc_matmul(ps_g[CW * c : CW * c + 2, j * W : (j + 1) * W], xn[:, h1, :], wgu[:, k, h1 * W : (h1 + 1) * W],
                            tile_position=(0, CW * c), tile_size=(P, CW), accumulate=(h1 > 0))
     # h2[32c + a, j, a * I : (a + 1) * I] = silu(g) * u * aff (rows 32c and 32c + 1 hold the token), else 0
     sg = nl.ndarray((P, NJ, I), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.activation(dst=sg, op=nl.silu, data=ps_g.ap(pattern=[[NJ * W, P], [W, NJ], [1, I]], offset=0))
+    nisa.activation(dst=sg, op=nl.silu, data=ps_g.ap(pattern=[[NJ * W, P], [W, NJ], [1, I]], offset=0),
+                    **({"scale": fp8_gu_scale} if FP8 else {}))
     nisa.tensor_tensor(dst=sg, data1=sg, data2=ps_g.ap(pattern=[[NJ * W, P], [W, NJ], [1, I]], offset=I),
                        op=nl.multiply)
     h2 = nl.ndarray((P, NJ, W), dtype=nl.bfloat16, buffer=nl.sbuf)
