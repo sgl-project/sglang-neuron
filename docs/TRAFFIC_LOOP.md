@@ -48,12 +48,14 @@ is about 23 s (fine at 6). Their three asks, with status:
      held to the schema.
    - Speed, 32k, topk_topp server, greedy forced tool calls (scripts/sglang_grammar_bench.py, ~1.2k in, up to 400 out):
 
-     | Streams | device mask, overlap on | device mask, overlap off | host sampler | plain chat, same server |
-     |---|---|---|---|---|
-     | 1 | 156 tok/s, 142 ms first token | 130, 156 ms | 115, 176 ms | 250, 74 ms |
-     | 6 | 90-91, 191 ms | 84, 204 ms | 69, 216 ms | 131.7, 74 ms |
-     | 13 | 71, 211 ms | 63, 224 ms | crashes (below) | 97.1, 77 ms |
+     | Streams | device mask (vision d63478f) | before early inputs | overlap off | host sampler | plain chat, same server |
+     |---|---|---|---|---|---|
+     | 1 | 175.6 tok/s, 133 ms first token | 157-161, 138-142 ms | 130, 156 ms | 115, 176 ms | 249-250, 70-74 ms |
+     | 6 | 102.5, 179 ms | 89-91.5, 191 ms | 84, 204 ms | 69, 216 ms | 131.2-131.7, 74 ms |
+     | 13 | 76.4, 198 ms | 71-74.4, 200-211 ms | 63, 224 ms | crashes (below) | 97.0-97.1, 77 ms |
 
+     The first column is the shipped path: early-built decode inputs, on with the flag
+     (SGLANG_NEURON_DEVICE_GRAMMAR_EARLY_INPUTS=0 turns them off), q3vl-trf-gearly.
      No errors in any run. Plain chat with the flag on equals topk_topp without it (q3vl-trf-gsplov: 246.6 / 131.4 /
      97.1): the mask costs nothing with overlap on. Overlap off costs plain chat 46 / 35 / 26% (q3vl-trf-gsplno:
      134.2 / 85.5 / 71.8).
@@ -72,7 +74,7 @@ is about 23 s (fine at 6). Their three asks, with status:
      build the step's inputs at its forward, overlapped, and fill and upload only the mask at the launch.
      Result: greedy forced tool calls 175.6 / 102.5 / 76.4 tok/s at 1 / 6 / 13 streams, first token 133 / 179 / 198
      ms, against 157-161 / 89-91.5 / 71-74.4 on merged vision (two runs); 13/13 constrained answers token-identical to
-     the host sampler; no errors. A win, on branch q3vl-grammar-early-inputs (not yet on vision).
+     the host sampler; no errors. A win, merged to vision (d63478f), on by default under the flag.
    - Host sampler at 32k with a 13-row decode graph crashes in warmup: NRT 1004, a sequencer fatal on every core at
      the first run of the 13-row, 32k-context graph, on two nodes (-59, -9), on plain vision f29b4e1 and on the
      grammar branch. Batch sizes up to 7 warm clean. The customer reported 13-stream host numbers, so their host
