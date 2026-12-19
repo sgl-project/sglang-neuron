@@ -89,6 +89,12 @@ is about 23 s (fine at 6). Their three asks, with status:
      pool costs more than it saves on 1-13 rows, with 16 ranks each running one). Packed words unpacked in the graph
      (SGLANG_NEURON_DEVICE_GRAMMAR_PACKED=1): 174.9 / 103.0 / 76.9, within noise. Plain chat at 13 streams 96.5-97.2
      in all four; all four token-identical to the host sampler on 13/13.
+   - Offline cap for a speculative launch on the previous step's mask (xgrammar 0.2.7 replay of the 7 schema-held
+     answers, re-tokenized: 4 json_schema, 3 strict tool-call arguments; 2961 steps): the next mask equals the current
+     one at 87.7% of steps (inside strings). A batch can launch early only if every row's mask is unchanged: 87.7% at
+     1 row, 45.6% at 6, 18.3% at 13. Upper bound, if a miss costs only today's grammar step: 238 / 111 / 80 tok/s at 1
+     / 6 / 13 streams against 175 / 98 / 77. If a miss also wastes the speculative step, 13 streams gets slower. Worth
+     building only for small batches, or with per-row acceptance.
    - Host sampler at 32k with a 13-row decode graph crashes in warmup: NRT 1004, a sequencer fatal on every core at
      the first run of the 13-row, 32k-context graph, on two nodes (-59, -9), on plain vision f29b4e1 and on the
      grammar branch. Batch sizes up to 7 warm clean. The customer reported 13-stream host numbers, so their host
