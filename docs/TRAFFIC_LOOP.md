@@ -577,3 +577,10 @@ running, 20 us is semaphore waits only and 6 us has no instruction at all. Seria
   wait for the data.
 - The pre-transposed K refutation (2-3 us a layer) was measured at 2 and 6 rows on the tensor-engine transpose path.
   It does not cover 13 rows, where K takes the DMA transpose.
+- Inconclusive: the 13-row attention with its K transposes dropped (test-only switch QWEN3_VL_MOE_ATTN_ABL_NOKT,
+  fork branch q3vl-attn-kabl edcc03c, wrong output by design; `scripts/pq_attn.py`, q3vl-trf-kabl13, one device on
+  a shared node). One layer: control 155.9 us (spread 35.3), K transposes dropped 157.4 us (spread 34.6), second
+  control 157.3 us; no gain visible, but the spread is larger than the 12-27 us the profile charges to K. The
+  8-layer run without K transposes crashed with an NRT execution error (its garbage keys are the likely cause),
+  so the per-layer slope (control 68.5 / 70.1 us) has no ablated twin. Next: a 2- or 4-layer ablation with K
+  filled by a valid stand-in that reads the same bytes, before building a pre-transposed K cache.
