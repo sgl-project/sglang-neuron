@@ -4,6 +4,7 @@ graphs (both on an aggregated server), follows each with the device sampler unle
 forward or the host samples, and loads their weights. A model's host names itself and builds its graphs."""
 
 import logging
+import os
 import shlex
 from types import MappingProxyType
 from typing import Iterable, Mapping, Tuple
@@ -19,6 +20,17 @@ from sglang_neuron.parallel.state import initialize_neuron_parallel_state
 
 logger = logging.getLogger(__name__)
 
+
+
+
+def sampling_decode_o2() -> bool:
+    """SGLANG_NEURON_SAMPLED_DECODE_O2: whether a decode that traces the device sampler's top-k (topk_topp, or top
+    logprobs) compiles at -O2. Default on under topk_topp (gated: same seeded draws, teacher-forced gate unchanged),
+    off for top logprobs on the other modes; 0 or 1 sets it for both."""
+    raw = os.environ.get("SGLANG_NEURON_SAMPLED_DECODE_O2")
+    if raw is None:
+        return sampling.sampler_mode() == "topk_topp"
+    return raw == "1"
 
 class ModelHost(NeuronModel):
     """``name`` names the model in messages; ``build_graph(phase, config)`` builds one role graph on the host."""
@@ -101,7 +113,10 @@ class ModelHost(NeuronModel):
     def neuron_compiler_args(self, phase: str, default_args: list[str]) -> list[str]:
         """The decode compiles at -O2, without the modular-flow threshold, unless it traces the device sampler's top-k
         (top logprobs, or topk_topp), which -O2 miscompiles; a router's top-k is unaffected. Prefill keeps defaults."""
-        if phase != "decode" or sampling.MAX_TOP_LOGPROBS > 0 or sampling.sampler_mode() == "topk_topp":
+        # SGLANG_NEURON_SAMPLED_DECODE_O2 (default 1 under topk_topp, 0 otherwise): -O2 for those decodes too. Their
+        # top-k now runs in NKI kernels (sampling_topk), which the XLA optimization level does not compile; 0 keeps -O1
+        if phase != "decode" or ((sampling.MAX_TOP_LOGPROBS > 0 or sampling.sampler_mode() == "topk_topp")
+                                 and not sampling_decode_o2()):
             return default_args
         prefix = "--internal-hlo2tensorizer-options="
         args = []

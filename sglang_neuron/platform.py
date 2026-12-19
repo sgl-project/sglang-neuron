@@ -480,6 +480,8 @@ def _check_plugin_env(server_args) -> None:
     env_registry.refuse_unknown()
     # before sampling, whose import reads it with a bare int()
     env_registry.non_negative_int("SGLANG_NEURON_MAX_TOP_LOGPROBS")
+    if os.environ.get("SGLANG_NEURON_SAMPLED_DECODE_O2") is not None:
+        env_registry.zero_or_one("SGLANG_NEURON_SAMPLED_DECODE_O2")
     from sglang_neuron import envs, sampling
     from sglang_neuron.distributed import pp_boundary_dump
     from sglang_neuron.model_executor import host_trace, profiling
