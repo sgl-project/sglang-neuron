@@ -1711,9 +1711,9 @@ class NeuronModelRuntime:
         """A decode forward. On a PP stage ``pp_proxy`` is the previous stage's step descriptor and batch fingerprint
         (None on the first stage), and a non-last stage returns its boundary's descriptor."""
         if self._grammar_defers(fb, pp_proxy):
-            if os.environ.get("SGLANG_NEURON_DEVICE_GRAMMAR_EARLY_INPUTS", "0") != "1":
+            if os.environ.get("SGLANG_NEURON_DEVICE_GRAMMAR_EARLY_INPUTS", "1") == "0":
                 return self._deferred(md.batch_size, lambda: self._run_decode_now(fb, md, bucket, context, pp_proxy))
-            # SGLANG_NEURON_DEVICE_GRAMMAR_EARLY_INPUTS: the step's inputs are built now, while the device runs the
+            # on by default (SGLANG_NEURON_DEVICE_GRAMMAR_EARLY_INPUTS=0 turns it off): the step's inputs are built now, while the device runs the
             # previous step; only the mask (which follows the previous token) is filled and uploaded at the launch
             token_ids = fb.input_ids.to("cpu")[: md.num_tokens]
             md.grammar_placeholder = True
