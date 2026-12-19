@@ -192,6 +192,19 @@ def configure_worker(local_rank: int) -> torch.device:
     _launch_core_list = server_cores()  # before this process's list is narrowed to its core
     limit_worker_threads()
     os.environ["NEURON_RT_VISIBLE_CORES"] = str(core)
+    # SGLANG_NEURON_PROFILE_CORE=<core>[,...] (with PROFILE_DIR): the runtime's system trace on those cores' workers
+    # only (each worker its own directory; the runtime reads these at init, before torch_neuronx loads).
+    profiled = os.environ.get("SGLANG_NEURON_PROFILE_CORE")
+    if profiled is not None:
+        if str(core) in profiled.split(","):
+            out = os.path.join(os.environ.get("PROFILE_DIR", "/tmp/ntff"), f"core{core}")
+            os.makedirs(out, exist_ok=True)
+            os.environ.update(NEURON_RT_INSPECT_ENABLE="1", NEURON_RT_INSPECT_OUTPUT_DIR=out,
+                              NEURON_RT_INSPECT_SYSTEM_PROFILE="1",
+                              NEURON_RT_INSPECT_DEVICE_PROFILE=os.environ.get("PROFILE_DEVICE", "0"))
+        else:
+            for key in [k for k in os.environ if k.startswith("NEURON_RT_INSPECT")]:
+                del os.environ[key]
     # Imported for its side effects too: the ShardIndexInjection opt-out
     # (TORCH_NEURONX_VOCAB_SHARDING_SPMD_DISABLE) must be set before the first compile.
     from sglang_neuron.diffusion import neuron_api
