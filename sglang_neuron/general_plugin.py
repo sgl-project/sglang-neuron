@@ -844,6 +844,14 @@ def _sample_on_device(original_fn, self, logits_output, forward_batch, *args, **
     (neuron_pending_sample) the hook returns only its tokens and records the requested top-logprob counts on it."""
     import torch
 
+    deferred = getattr(logits_output, "neuron_deferred", None)
+    if deferred is not None:
+        # SGLANG_NEURON_DEVICE_GRAMMAR under overlap: the step launches now, after the previous result was processed
+        # (graph_runner._grammar_defers); its result becomes this one, which the scheduler holds
+        logits_output.neuron_deferred = None
+        launched = deferred()
+        for name, value in vars(launched).items():
+            setattr(logits_output, name, value)
     ns = getattr(logits_output, "neuron_sample", None)
     if ns is None:
         return original_fn(self, logits_output, forward_batch, *args, **kwargs)

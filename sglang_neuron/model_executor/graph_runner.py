@@ -1273,6 +1273,26 @@ class NeuronModelRuntime:
             return upload(host, dev)
         return self._staged("sampling_vocab_mask", host, dev)
 
+    def _grammar_defers(self, fb, pp_proxy=None) -> bool:
+        """SGLANG_NEURON_DEVICE_GRAMMAR under the overlap schedule: a batch with a grammar row launches at its sample.
+        SGLang's worker then delays that sample (TpModelWorker.forward_batch_generation's delay_sample_func, taken for
+        a batch whose sampling_info carries grammars) until the previous batch's result is processed, so the grammars
+        have accepted the previous step's tokens when the step's mask is filled. Batches without a grammar launch at
+        their forward, overlapped as before."""
+        if not (self._device_grammar and self.async_execution) or pp_proxy is not None:
+            return False
+        if getattr(self, "pp_active", False):
+            return False
+        return getattr(getattr(fb, "sampling_info", None), "grammars", None) is not None
+
+    @staticmethod
+    def _deferred(rows: int, launch) -> LogitsProcessorOutput:
+        """A step whose launch waits for its sample (``_grammar_defers``): general_plugin's sample hook calls
+        ``neuron_deferred`` and takes the launched step's result into this one."""
+        res = LogitsProcessorOutput(next_token_logits=torch.zeros((rows, 0), dtype=torch.float32), hidden_states=None)
+        res.neuron_deferred = launch
+        return res
+
     def _note_grammar(self, fb, md) -> None:
         """SGLANG_NEURON_DEVICE_GRAMMAR: the batch's grammar bitmask on md (None: no row has a grammar), filled as
         SGLang's SamplingBatchInfo.update_regex_vocab_mask fills it, on the host."""
@@ -1464,6 +1484,11 @@ class NeuronModelRuntime:
         """One request's prefill forward. On a PP stage ``pp_proxy`` is the previous stage's step descriptor and batch
         fingerprint (None on the first stage), and a non-last stage returns its boundary's descriptor."""
         bucket = bucket or self.buckets.prefill_bucket(md.num_tokens)
+        if self._grammar_defers(fb, pp_proxy):
+            return self._deferred(1, lambda: self._run_prefill_now(fb, md, bucket, pp_proxy))
+        return self._run_prefill_now(fb, md, bucket, pp_proxy)
+
+    def _run_prefill_now(self, fb, md, bucket, pp_proxy=None):
         token_ids = fb.input_ids.to("cpu")[: md.num_tokens]
         self._note_grammar(fb, md)
         if not getattr(self, "pp_active", False):
@@ -1682,6 +1707,11 @@ class NeuronModelRuntime:
                    context: Optional[int] = None, pp_proxy=None) -> LogitsProcessorOutput:
         """A decode forward. On a PP stage ``pp_proxy`` is the previous stage's step descriptor and batch fingerprint
         (None on the first stage), and a non-last stage returns its boundary's descriptor."""
+        if self._grammar_defers(fb, pp_proxy):
+            return self._deferred(md.batch_size, lambda: self._run_decode_now(fb, md, bucket, context, pp_proxy))
+        return self._run_decode_now(fb, md, bucket, context, pp_proxy)
+
+    def _run_decode_now(self, fb, md, bucket, context=None, pp_proxy=None):
         token_ids = fb.input_ids.to("cpu")[: md.num_tokens]
         self._note_grammar(fb, md)
         if getattr(self, "pp_active", False):

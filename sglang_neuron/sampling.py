@@ -67,7 +67,8 @@ def device_grammar() -> bool:
     """SGLANG_NEURON_DEVICE_GRAMMAR=1: the device sampler serves constrained requests (json_schema, regex, ebnf,
     structural_tag, so forced tool calls). SGLang's grammar backend fills each step's token bitmask on the host, the
     runtime uploads each rank's vocabulary shard of it with the step's inputs, and the sampler masks the logits it
-    reduces. Needs --disable-overlap-schedule: a step's mask follows the previous step's token."""
+    reduces. A step's mask follows the previous step's token: under the overlap schedule a batch with a grammar row
+    launches at its sample, which SGLang delays until the previous result is processed; other batches stay overlapped."""
     return os.environ.get("SGLANG_NEURON_DEVICE_GRAMMAR", "0") == "1"
 
 

@@ -553,9 +553,11 @@ def check_host_sampler(server_args, megakernel=None, spec=None) -> None:
     from sglang_neuron.sglang_patches import source_guard
 
     if sampling.device_grammar() and sampling.sampler_mode() != sampling.HOST_SAMPLER:
-        if not getattr(server_args, "disable_overlap_schedule", False):
-            raise ValueError("SGLANG_NEURON_DEVICE_GRAMMAR=1: a step's grammar mask follows the previous step's token, "
-                             "so the launch runs without async execution; launch with --disable-overlap-schedule")
+        # under the overlap schedule a batch with a grammar row launches at its delayed sample
+        # (graph_runner._grammar_defers); the others stay overlapped
+        if getattr(server_args, "enable_speculative_decoding", False) or getattr(server_args, "speculative_algorithm",
+                                                                                  None):
+            raise ValueError("SGLANG_NEURON_DEVICE_GRAMMAR=1 is not served with speculative decoding")
         return
     if sampling.sampler_mode() != sampling.HOST_SAMPLER:
         return
