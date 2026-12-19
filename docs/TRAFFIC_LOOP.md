@@ -29,35 +29,40 @@ The customer tested fork commit 92b5dac (TP16, 4 trn3 chips): greedy and topk_to
 and some use json_schema. Only the host sampler accepts grammars: about 95 tok/s, and at 13 streams first token p50
 is about 23 s (fine at 6). Their three asks, with status:
 
-1. **Constrained decoding on the device sampler** (tool_call, json_schema). In work on fork branch
-   q3vl-device-grammar, behind SGLANG_NEURON_DEVICE_GRAMMAR=1. Each step the host fills SGLang's xgrammar bitmask
-   for the batch (as SamplingBatchInfo.update_regex_vocab_mask does), each rank unpacks its 9496-token vocabulary
-   shard to a uint8 mask, uploads it with the step's inputs (staged: reused while unchanged), and the sampler sets
-   disallowed logits to -inf before greedy or the topk_topp pool. The fused greedy LM head is off under the flag (it
-   returns no full shard to mask). SGLang's grammar backend stays on (the plugin set it to none for device
-   samplers).
-   - Mask correct (q3vl-trf-gdev2, overlap off, topk_topp server, greedy requests): an enum probe the model would
-     not follow unprompted answers {"animal": "quokka", "legs": 4}; 4/4 json_schema answers parse and match the
-     schema; rank 0's log shows 1-105 allowed tokens a step in its shard on every constrained request.
-   - Gate passed: greedy answers token-identical to the host sampler (q3vl-trf-ghost, plain vision, batch sizes up to
-     7) on all 9 requests: the enum probe, 4 json_schema answers (491-548 tokens), 4 forced tool calls (17-372).
-   - Forced tool calls without `strict: true` are not held to the argument schema: SGLang's qwen structural tag
-     includes the parameter schema only for strict tools (OpenAI semantics), so `{}` arguments or "score": "3" are
-     legal there. A strict-tool check is in scripts/sglang_grammar_bench.py (qwen3-vl branch q3vl-device-grammar).
-   - Speed, overlap off, forced tool calls (greedy / topk_topp): 1 stream 130 / 117 tok/s at 156-174 ms first token,
-     6 streams 84 / 93 at 190-204 ms, 13 streams 63 / 58-64 at 215-230 ms, no errors (customer's host sampler: 95
-     tok/s, 23 s first token at 13 streams).
-   - The slowdown is the overlap schedule, not the mask. Plain chat on the same server: 114 / 72 / 70 tok/s at 1 / 6
-     / 13 streams; topk_topp with overlap on and no mask (q3vl-trf-gsplov): 246.6 / 131.4 / 97.1 (greedy default 306
-     / 154 / 108). Overlap off without the mask (q3vl-trf-gsplno) is running.
-   - Next (in test, q3vl-trf-gover): the mask under the overlap schedule. A batch with a grammar row launches at
-     its sample, which SGLang's worker already delays (delay_sample_func) until the previous result is processed, so
-     the grammar has accepted the previous token; batches without a grammar stay overlapped. Gate: greedy tokens
-     equal to the overlap-off mask run and to the host sampler.
+1. **Constrained decoding on the device sampler** (tool_call, json_schema). Done, on vision behind
+   SGLANG_NEURON_DEVICE_GRAMMAR=1 (default off), with SGLANG_NEURON_SAMPLER=topk_topp (or greedy) and the overlap
+   schedule on (no --disable-overlap-schedule). Each step the host fills SGLang's xgrammar bitmask for the batch (as
+   SamplingBatchInfo.update_regex_vocab_mask does); each rank unpacks its 9496-token vocabulary shard to a uint8 mask,
+   uploads it with the step's inputs (reused while unchanged), and the sampler sets disallowed logits to -inf before
+   greedy or the topk_topp pool. SGLang's grammar backend stays on (the plugin set it to none for device samplers).
+   Under the overlap schedule a batch with a grammar row launches at its sample, which SGLang's worker already delays
+   (delay_sample_func) until the previous result is processed, so the grammar has accepted the previous token; a batch
+   without a grammar row launches at its forward, overlapped as before. The fused greedy LM head is off under the flag.
+   - Gate: greedy answers token-identical to the host sampler (q3vl-trf-ghost, plain vision, batch sizes up to 7) on
+     13/13 constrained requests: an enum probe the model would not follow unprompted ({"animal": "quokka", "legs":
+     4}), 4 json_schema answers (491-548 tokens), 4 forced tool calls (17-372), 4 strict forced tool calls (277-800).
+     Same with overlap off (q3vl-trf-gdev2) and on (q3vl-trf-gover).
+   - Arguments are checked against the tool's schema only for `strict: true` tools: SGLang's qwen structural tag
+     includes the parameter schema only for strict tools (OpenAI semantics). Without strict, the call's format is
+     enforced but `{}` arguments or "score": "3" are legal (same on the host sampler). json_schema responses are always
+     held to the schema.
+   - Speed, 32k, topk_topp server, greedy forced tool calls (scripts/sglang_grammar_bench.py, ~1.2k in, up to 400 out):
+
+     | Streams | device mask, overlap on | device mask, overlap off | host sampler | plain chat, same server |
+     |---|---|---|---|---|
+     | 1 | 156 tok/s, 142 ms first token | 130, 156 ms | 115, 176 ms | 250, 74 ms |
+     | 6 | 90-91, 191 ms | 84, 204 ms | 69, 216 ms | 131.7, 74 ms |
+     | 13 | 71, 211 ms | 63, 224 ms | crashes (below) | 97.1, 77 ms |
+
+     No errors in any run. Plain chat with the flag on equals topk_topp without it (q3vl-trf-gsplov: 246.6 / 131.4 /
+     97.1): the mask costs nothing with overlap on. Overlap off costs plain chat 46 / 35 / 26% (q3vl-trf-gsplno:
+     134.2 / 85.5 / 71.8).
+   - Remaining gap: a grammar step cannot overlap the next (token back, grammar accept, mask fill, upload, launch):
+     6.4 ms a step at 1 stream against 4.0 ms for plain chat. Being measured.
    - Host sampler at 32k with a 13-row decode graph crashes in warmup: NRT 1004, a sequencer fatal on every core at
-     the first run of the 13-row, 32k-context graph, on two nodes (-59, -9) and on plain vision (f29b4e1) as well as
-     the grammar branch. The host-sampler baseline therefore runs batch sizes up to 7 (q3vl-trf-ghost). The customer
-     reported 13-stream host numbers, so their host graph set differs (older head 92b5dac or fewer decode graphs).
+     the first run of the 13-row, 32k-context graph, on two nodes (-59, -9), on plain vision f29b4e1 and on the
+     grammar branch. Batch sizes up to 7 warm clean. The customer reported 13-stream host numbers, so their host
+     graph set differs (older head 92b5dac or fewer decode graphs).
 2. **Smaller decode buckets at 32k.** Supported: SGLANG_NEURON_DECODE_CONTEXT_LADDER=2048,4096 with
    `--cuda-graph-bs-decode "1 2 3 4 6 7 13"`. It replaces the shorter contexts; SGLANG_NEURON_DECODE_CONTEXTS adds
    graphs, and the extra graphs crash warmup (NRT 1004), which is what the customer hit. All the 32k numbers here run
