@@ -181,6 +181,16 @@ class BucketConfig:
         tile = _lnc_degree() * P_MAX
         max_model_len = _round_up(max_model_len, tile)
         contexts = sorted({_round_up(max_model_len // q, tile) for q in ((4, 2, 1) if decode_context_ladder else (1,))})
+        # opt-in: the decode contexts below the whole one replaced by a comma list (token counts, each rounded up to
+        # whole tiles); the whole context keeps its graph. Swaps a shorter rung in rather than adding one: Qwen3-VL-MoE at
+        # 32k with a 2048 or 4096 rung added died warming its 17th decode graph (sequencer BAD_OPCODE)
+        ladder = [int(c) for c in os.environ.get(DECODE_CONTEXT_LADDER_ENV, "").split(",") if c.strip()]
+        if ladder:
+            contexts = sorted({_round_up(c, tile) for c in ladder if 0 < c < max_model_len} | {max_model_len})
+        # opt-in: more decode contexts (comma list of token counts, each rounded up to whole tiles), so a row runs a graph
+        # nearer its length; the decode attention reads the whole context of its graph
+        extra = [int(c) for c in os.environ.get(DECODE_CONTEXTS_ENV, "").split(",") if c.strip()]
+        contexts = sorted(set(contexts) | {_round_up(c, tile) for c in extra if 0 < c < max_model_len})
         if kv_shards > 1:
             from sglang_neuron.distributed.decode_context_parallel import decode_context
 
@@ -255,12 +265,31 @@ def decode_batch_buckets(listed, max_running_requests: int) -> List[int]:
     return sorted({int(b) for b in listed or () if 0 < int(b) <= max_running_requests} | {max_running_requests})
 
 
-def check_prefill_tiles(token_buckets) -> None:
-    """The plugin's segmented prefill kernel takes the prefill token bucket as its KV segment tile, and it compiles
-    silently and generates garbage on a tile it does not support: refuse such a bucket before compiling."""
+PREFILL_KV_TILE_ENV = "SGLANG_NEURON_PREFILL_KV_TILE"
+DECODE_CONTEXTS_ENV = "SGLANG_NEURON_DECODE_CONTEXTS"
+DECODE_CONTEXT_LADDER_ENV = "SGLANG_NEURON_DECODE_CONTEXT_LADDER"
+
+
+def prefill_kv_tile(bucket: int) -> int:
+    """The segmented prefill kernel's prior-KV segment tile for a prefill token bucket: the bucket itself, or, for a
+    bucket that is not a supported tile, SGLANG_NEURON_PREFILL_KV_TILE (opt-in, a supported tile dividing the bucket,
+    e.g. 512 for a 1536 bucket). The kernel sizes the active segment by the query rows, not the tile, so rows and tile
+    may differ; a supported bucket keeps itself as its tile, so its graph is unchanged with the variable set."""
     from sglang_neuron.utils.bucket_utils import SUPPORTED_KV_SEGMENT_SIZES
 
-    bad = sorted({tb for tb in token_buckets if tb not in SUPPORTED_KV_SEGMENT_SIZES})
+    tile = int(os.environ.get(PREFILL_KV_TILE_ENV, "0") or 0)
+    if tile and bucket not in SUPPORTED_KV_SEGMENT_SIZES and bucket % tile == 0:
+        return tile
+    return bucket
+
+
+def check_prefill_tiles(token_buckets) -> None:
+    """The plugin's segmented prefill kernel takes the prefill token bucket (or prefill_kv_tile's tile) as its KV
+    segment tile, and it compiles silently and generates garbage on a tile it does not support: refuse such a bucket
+    before compiling."""
+    from sglang_neuron.utils.bucket_utils import SUPPORTED_KV_SEGMENT_SIZES
+
+    bad = sorted({tb for tb in token_buckets if prefill_kv_tile(tb) not in SUPPORTED_KV_SEGMENT_SIZES})
     if bad:
         raise ValueError(
             f"prefill token bucket(s) {bad} are not supported KV segment tiles {sorted(SUPPORTED_KV_SEGMENT_SIZES)}: "
@@ -635,6 +664,11 @@ class NeuronModelRuntime:
         customize = getattr(self.sgl_model, "neuron_compiler_args", None)
         if customize is not None:
             compiler_args = customize(self.graphs, compiler_args)
+        # opt-in: extra neuronx-cc arguments for this family (e.g. a tensorizer option), part of the NEFF cache key
+        extra = os.environ.get(f"SGLANG_NEURON_CC_EXTRA_{str(self.graphs).upper()}", "")
+        if extra:
+            import shlex
+            compiler_args = list(compiler_args) + shlex.split(extra)
         return {"compiler_args": compiler_args}
 
     def build_compiled(self):
@@ -647,6 +681,11 @@ class NeuronModelRuntime:
         # server, an aggregated one too: its calls differ between steps only in tensors (what the direct submit, which
         # takes tensor guards only, relies on)
         declared_direct = self.graphs == "decode" and getattr(self, "megakernel_direct_submit", False)
+        # SGLANG_NEURON_DECODE_DIRECT_SUBMIT=1: any decode graph family takes the direct submit too. Its calls differ
+        # between steps only in tensors (the step's ids, positions, slots, tables, sampling rows); its other arguments
+        # are each decode shape's constants
+        declared_direct = declared_direct or (self.graphs == "decode"
+                                              and os.environ.get("SGLANG_NEURON_DECODE_DIRECT_SUBMIT", "0") == "1")
         if self.disaggregated_decode or declared_direct:
             # Every step re-evaluates dynamo's guards over a kwargs tree with one metadata dict per layer. A decode
             # role's calls differ between steps only in tensors, so keeping the tensor guards loses no check that
@@ -678,11 +717,13 @@ class NeuronModelRuntime:
         # a megakernel's decode program that declares it hands its steps straight to the bound executor, past the
         # layers above it that only cost host time on a graph of warmed shapes (backend.direct_submit)
         self.direct_submit = None
-        if not cpu_mode and self.graphs == "decode" and getattr(self, "megakernel_direct_submit", False):
+        if not cpu_mode and declared_direct:
             from sglang_neuron.backend import direct_submit
 
             self.direct_submit = direct_submit.for_runtime(
-                self.execution_model, guard_filter_fn=guard_filter_fn, shapes=shapes, name="megakernel decode graph")
+                self.execution_model, guard_filter_fn=guard_filter_fn, shapes=shapes,
+                name="megakernel decode graph" if getattr(self, "megakernel_direct_submit", False) else "decode graph",
+                key=direct_submit.shape_and_table_key)
         # a direct step's execution is a model execution of the program-switch fence like a compiled call's (a direct
         # step calls no compiled graph, so it enters the fence's model call itself): on an aggregated server a prefill
         # after direct decode steps must still meet the ranks at the switch
@@ -1045,7 +1086,7 @@ class NeuronModelRuntime:
             if self.kv_cp_size > 1:
                 # this rank's own tokens of every page, as its compacted kernel slots
                 slot_mapping = self._cp_rank_slots(slot_mapping)
-            kv_segment = T  # the fixed segment tile, equal to the bucket
+            kv_segment = prefill_kv_tile(T)  # the fixed segment tile: the bucket, or SGLANG_NEURON_PREFILL_KV_TILE
             sampling_positions = torch.tensor([n - 1], dtype=torch.long)
             padded_reqs = 1
             max_query_len = T
@@ -1100,7 +1141,13 @@ class NeuronModelRuntime:
             if md.is_prefill:
                 window_hosts.append(hybrid_swa.window_blocks(self.window_pool, block_table, self.block_size))
         dcp_keys = [] if bounds is None else [key for key in bounds if key[0] != "start_blocks"]
-        uploaded = upload_many(hosts + window_hosts + [bounds[key] for key in dcp_keys], dev)
+        # a subclass's own per-step host inputs of a decode (decode_extra_hosts), in the same upload
+        extra = self.decode_extra_hosts(md, bucket, n) if not md.is_prefill else {}
+        extra_d = None
+        uploaded = upload_many(hosts + window_hosts + [bounds[key] for key in dcp_keys] + list(extra.values()), dev)
+        if extra:
+            extra_d = dict(zip(extra, uploaded[len(uploaded) - len(extra):]))
+            uploaded = uploaded[:len(uploaded) - len(extra)]
         dcp_d = dict(zip(dcp_keys, uploaded[len(hosts) + len(window_hosts):]))
         window_d = uploaded[len(hosts):len(hosts) + len(window_hosts)]
         uploaded = uploaded[:len(hosts)]
@@ -1180,7 +1227,14 @@ class NeuronModelRuntime:
 
         if self.sampler_mode in DRAWING_MODES:
             out.update(self._sampling_inputs(md, n, padded_reqs, temperatures, seeds, dev, filters))
+        if extra_d:  # last, where a subclass adding its own upload puts them: the same argument order
+            out.update(extra_d)
         return out
+
+    def decode_extra_hosts(self, md, bucket: int, n: int) -> dict:
+        """A subclass's per-step decode inputs as host tensors (graph argument name -> tensor), uploaded with the
+        step's own inputs in one upload_many; none here."""
+        return {}
 
     def _sampling_inputs(self, md, n: int, rows: int, temperatures, seeds, dev, filters=None) -> dict:
         """Per-row inputs of the sampled device modes, padded to the graph's rows.
@@ -1248,7 +1302,8 @@ class NeuronModelRuntime:
         """The serving device-profile window (SGLANG_NEURON_PROFILE_SERVE_*) a decode dispatch counts against, or None.
         Every decode dispatch counts, an idle DP rank's dummy and a non-last PP stage's too: the window's entry and exit
         are barriers every rank of the (stage's) TP group must reach on the same step."""
-        if phase != "decode" or not self._profile_serve:
+        # SGLANG_NEURON_PROFILE_SERVE_PHASE=prefill counts prefill dispatches instead (every rank runs each prefill)
+        if phase != os.environ.get("SGLANG_NEURON_PROFILE_SERVE_PHASE", "decode") or not self._profile_serve:
             return None
         if not hasattr(self, "_serving_capture"):
             from sglang_neuron.model_executor.profiling import ServingCapture, serve_label

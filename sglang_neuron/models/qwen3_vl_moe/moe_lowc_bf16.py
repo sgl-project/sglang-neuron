@@ -1,0 +1,538 @@
+"""Decode MoE block for Qwen3-VL-30B-A3B at low token counts (T = 1..16), one TP16 rank, bf16.
+
+Same contract as the served nkilib moe_block_tkg call (selective.fused_moe_block): RMSNorm(x) with gamma, softmax
+router over E = 128 experts, exactly top-8 (ties to the lower expert id), renormalised, then the routed experts. Out:
+the fp32 partial [T, H] this rank adds to the layer's TP all-reduce.
+
+The served kernel loops over tokens: every token loads its 8 experts and runs its own small matmuls, so an expert two
+tokens picked is loaded twice. Here:
+
+  1. norm (applied after the PE transposes x, in the feature-major layout), router and top-8 in-kernel; the experts any
+     token picked are compacted into slots (prefix sum on the PE); core s of the LNC2 pair takes positions s, s+2, ...
+  2. each distinct expert is one DMA of its packed weights (pack_expert_weights: gate_up rows, then the down rows of
+     both H halves stacked on 2I = 96 partitions), applied once to all T tokens (affinity 0 for tokens that did not
+     pick it);
+  3. gate/up with x^T stationary (the tokens twice, 2T columns), slot k of a tile in PE column tile k % 4, so the four
+     column tiles run side by side and each slot's sum over H stays in one partition group; h = silu(g) * u * aff on
+     all 128 partitions at once, written so the transpose gives a block-diagonal [96, 2T] stationary: one 512-column
+     matmul runs both H halves of the down projection. Every tile's down output accumulates in one PSUM bank;
+  4. tiles: the expected number of slots (uniformly random routing) in tiles of 8, four weight buffers in flight, the
+     next tile's gate/up issued before this tile's down; then a static path up to the worst case (min(E, 8T) experts):
+     overflow tiles of 4 slots with their own buffer and load queue (GpSimd), placed between the first main tiles.
+     Their loads are skipped unless routing is that wide; their compute (~2-3 us a tile) overlaps the weight stream.
+
+Measured at T = 13 on one trn3 logical core (scripts/moe_decode_bench.py in the qwen3-vl repo, 16 chained layers):
+~79 us a layer against ~152 us for the served kernel; the per-core timeline is ~20 us to the first weight DMA (of which
+~6 us is the kernel's start), ~45 us of weight DMA at ~530 GB/s (25 MB a core, the padding included), then the last
+tiles' compute and the cross-core sum and store (~15 us).
+
+LNC2: the two physical cores split the slots, each produces a full [T, H] partial; one sendrecv of half the rows sums
+them, and each core stores its half of H. With one program (LNC1) the core does every slot.
+"""
+
+import os
+import sys
+
+import nki
+import nki.isa as nisa
+import nki.language as nl
+
+# QWEN3_VL_MOE_LOWC_SILU_EXP=1: silu from exp (read at trace time)
+SILU_EXP = os.environ.get("QWEN3_VL_MOE_LOWC_SILU_EXP", "0") == "1"
+# QWEN3_VL_MOE_LOWC_RSQRT_POOL=1: the norm's rsqrt as a GpSimd tensor_scalar, off the Scalar activation tables
+RSQRT_POOL = os.environ.get("QWEN3_VL_MOE_LOWC_RSQRT_POOL", "0") == "1"
+# QWEN3_VL_MOE_LOWC_OUT_BF16=1: the kernel returns x's dtype (rounded on Vector), not fp32
+OUT_BF16 = os.environ.get("QWEN3_VL_MOE_LOWC_OUT_BF16", "0") == "1"
+
+from nkilib.core.utils.kernel_assert import kernel_assert
+from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
+
+P = 128
+TOPK = 8
+CW = 32  # PE column tile width (T <= 32)
+CT = P // CW  # column tiles
+HP = P // 2
+# Main weight buffers (QWEN3_VL_LOWC_NBUF, default 4): main tile t + NBUF - 1's loads go out before tile t's compute.
+NBUF = int(os.environ.get("QWEN3_VL_LOWC_NBUF", "4"))
+OCH = 512  # down output columns per matmul / PSUM tile
+
+# Slots per main tile (QWEN3_VL_LOWC_TS, default 4 for T <= 2, else 8; a multiple of 4).
+_TS = os.environ.get("QWEN3_VL_LOWC_TS", "")
+# Issue queue of slot k's weight DMA: QWEN3_VL_LOWC_QMAP[k % len] (default s), s = Sync, a = Scalar (both hardware
+# DGE), p = GpSimd (software DGE). Each runtime-indexed DMA costs its issuing engine ~1 us (register load, address
+# math, trigger); Sync does nothing else, while an issue on Scalar waits in line with its activations.
+_QMAP = os.environ.get("QWEN3_VL_LOWC_QMAP", "s")
+_QNAME = {"s": "sp", "a": "act", "p": "pool"}
+# Slots per overflow tile (QWEN3_VL_LOWC_TSO, default 4): the tiles past the expected count, up to the worst case.
+TSO = int(os.environ.get("QWEN3_VL_LOWC_TSO", "4"))
+# Last main tile split into tiles of QWEN3_VL_LOWC_LAST slots (default 4; 0: no split): less compute after the last
+# load lands.
+LAST = int(os.environ.get("QWEN3_VL_LOWC_LAST", "4"))
+# Overflow tiles: queue of their loads (QWEN3_VL_LOWC_OQ: p = GpSimd, default; s / a), the main tile the first one
+# follows (QWEN3_VL_LOWC_OVAT, default 0; then every other position), the engine that clears their buffer once
+# (QWEN3_VL_LOWC_OMS: gpsimd | vector | scalar).
+_OQ = os.environ.get("QWEN3_VL_LOWC_OQ", "p")
+OVAT = int(os.environ.get("QWEN3_VL_LOWC_OVAT", "0"))
+_OMS = os.environ.get("QWEN3_VL_LOWC_OMS", "gpsimd")
+# fp8 experts (the kernel called with fp8_gu_scale / fp8_dn_scale, sglang_model's QWEN3_VL_MOE_LOWC_FP8): w_all holds
+# float8_e4m3fn values, gate/up = fp8 * fp8_gu_scale and down = fp8 * fp8_dn_scale (one power of two per layer and
+# region, the same on every rank: trace-time constants). QWEN3_VL_MOE_LOWC_FP8_DOUBLE_ROW=1: x^T is cast to fp8 as well
+# (clamped to +-448, no scale) and gate/up runs in the Tensor Engine's fp8 double-row mode (256 H a matmul); that mode
+# takes no column tiling, so each slot column tile's matmul writes all 128 PSUM partitions from a stationary whose
+# other column tiles are zero. Down keeps the bf16 h stationary with the fp8 weights moving (mixed, normal mode).
+FP8_DOUBLE_ROW = os.environ.get("QWEN3_VL_MOE_LOWC_FP8_DOUBLE_ROW", "0") == "1"
+FP8_MAX = 448.0
+
+
+def tile_slots(T):
+    if _TS:
+        return int(_TS)
+    return 4 if T <= 2 else 8
+
+
+def _wdma(dst, src, q):
+    """Runtime-indexed weight DMA; unused slots carry an out-of-range expert id and are skipped."""
+    if q == "pool":
+        nisa.dma_copy(dst=dst, src=src, dge_mode=nisa.dge_mode.swdge, oob_mode=nisa.oob_mode.skip)
+    else:
+        eng = nisa.engine.sync if q == "sp" else nisa.engine.scalar
+        nisa.dma_copy(dst=dst, src=src, dge_mode=nisa.dge_mode.hwdge, engine=eng, oob_mode=nisa.oob_mode.skip)
+
+
+def pack_expert_weights(gate_up, down):
+    """Served layouts gate_up [E, H, 2, I], down [E, I, H] (torch) -> the packed [E, 128, H / 128 * 2I + H / 2] this
+    kernel loads with one DMA an expert. Partition p holds gate_up rows h = h1 * 128 + p (h1 = 0 .. H1-1, gate | up
+    each), then the down columns: rows p < I carry down[e, p, :H/2], rows I <= p < 2I carry down[e, p - I, H/2:], the
+    rest zeros (~8% more bytes than the two served tensors)."""
+    import torch
+
+    E, H, _, I = gate_up.shape
+    gu = gate_up.reshape(E, H // P, P, 2 * I).permute(0, 2, 1, 3).reshape(E, P, (H // P) * 2 * I)
+    dn = torch.zeros(E, P, H // 2, dtype=down.dtype, device=down.device)
+    dn[:, :I] = down[:, :, : H // 2]
+    dn[:, I : 2 * I] = down[:, :, H // 2 :]
+    return torch.cat([gu, dn], dim=2).contiguous()
+
+
+def _pow2_scale(amax: float) -> float:
+    """The smallest power of two s with amax / s <= 448 (a power of two: the TP group's max is an exact rescale)."""
+    import math
+
+    if amax <= 0.0:
+        return 1.0
+    return 2.0 ** math.ceil(math.log2(amax / FP8_MAX))
+
+
+def quantize_packed_fp8(packed, gu_cols: int, scales=None):
+    """pack_expert_weights' [E, 128, WC] tensor -> (float8_e4m3fn copy, (gate/up scale, down scale)): columns
+    [0, gu_cols) divided by the gate/up scale, the rest by the down scale, rounded to nearest e4m3fn. ``scales``: the
+    two scales to use (else the power of two above amax / 448 of each region of this tensor)."""
+    import torch
+
+    w = packed.float()
+    regions = (w[..., :gu_cols], w[..., gu_cols:])
+    if scales is None:
+        scales = tuple(_pow2_scale(float(r.abs().amax())) for r in regions)
+    q = torch.empty(w.shape, dtype=torch.float8_e4m3fn)
+    q[..., :gu_cols] = (regions[0] / scales[0]).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
+    q[..., gu_cols:] = (regions[1] / scales[1]).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
+    return q.contiguous(), (float(scales[0]), float(scales[1]))
+
+
+def requantize_packed_fp8(q, gu_cols: int, local, group):
+    """An e4m3fn tensor quantized at the ``local`` scales -> the same at the (larger or equal) ``group`` scales. Both
+    are powers of two, so the rescale is exact except for values it moves below e4m3fn's smallest normal."""
+    import torch
+
+    w = q.float()
+    out = torch.empty(w.shape, dtype=torch.float8_e4m3fn)
+    out[..., :gu_cols] = (w[..., :gu_cols] * (local[0] / group[0])).to(torch.float8_e4m3fn)
+    out[..., gu_cols:] = (w[..., gu_cols:] * (local[1] / group[1])).to(torch.float8_e4m3fn)
+    return out.contiguous()
+
+
+def fp8_aff_factor(fp8_gu_scale: float, fp8_dn_scale: float, silu_exp: bool) -> float:
+    """The constant the slot affinities carry with fp8 weights: h = silu(s_gu g) * (s_gu u) * aff, then down = (fp8 *
+    s_dn): s_gu * s_dn on the affinities, the gate's s_gu inside the silu (the activation's scale). SILU_EXP computes
+    sigmoid(s_gu g) * g, which lacks one more s_gu."""
+    return fp8_gu_scale * fp8_dn_scale * (fp8_gu_scale if silu_exp else 1.0)
+
+
+def fp8_stationary_x(xT, H1, T2, dtype):
+    """x^T [128, H1, T2] -> the fp8 double-row stationaries [128, 4, H1, 128]: column tile c holds x^T at columns
+    32c .. 32c + T2 (clamped to +-448), zeros elsewhere, so each column tile's matmul writes its own partition group."""
+    xq = nl.ndarray((P, CT, H1, P), dtype=dtype, buffer=nl.sbuf)
+    nisa.memset(xq, 0.0, engine=nisa.engine.gpsimd)
+    nisa.tensor_scalar(dst=xq.ap(pattern=[[CT * H1 * P, P], [H1 * P + CW, CT], [P, H1], [1, T2]], offset=0),
+                       data=xT.ap(pattern=[[H1 * T2, P], [0, CT], [T2, H1], [1, T2]], offset=0), op0=nl.minimum,
+                       operand0=FP8_MAX, op1=nl.maximum, operand1=-FP8_MAX)
+    return xq
+
+
+def capacity(T, E, nc):
+    """Worst-case slots of core 0 (the larger share): min(E, 8T) distinct experts, positions 0, nc, 2nc, ..."""
+    return -(-min(E, TOPK * T) // nc)
+
+
+def tile_plan(T, E, nc, TS):
+    """(main, overflow): (first slot, slots) of the unrolled tiles. Main: the expected count (static_tiles) in tiles of
+    TS, the last one split into tiles of LAST (less compute left after the last load lands). Overflow: tiles of TSO up
+    to the worst case; their loads are skipped unless routing is that wide, their compute always runs (between main
+    tiles, where the PE has slack). QWEN3_VL_LOWC_CAP (measurement only) caps the slots, dropping experts past it."""
+    cap = int(os.environ.get("QWEN3_VL_LOWC_CAP", capacity(T, E, nc)))
+    U = min(-(-cap // TS), static_tiles(T, E, nc, TS))
+    main = []
+    for t in range(U):
+        k0, ns = t * TS, min(TS, cap - t * TS)
+        step = LAST if t == U - 1 and LAST else ns
+        main += [(k, min(step, k0 + ns - k)) for k in range(k0, k0 + ns, step)]
+    k = U * TS
+    ovf = []
+    while k < cap:
+        ovf.append((k, min(TSO, cap - k)))
+        k += TSO
+    return main, ovf
+
+
+def static_tiles(T, E, nc, TS):
+    """Unrolled tiles a core runs: QWEN3_VL_LOWC_STATIC, else enough for the expected number of distinct experts at
+    uniformly random routing, E (1 - (1 - 8/E)^T), split over the nc cores."""
+    if os.environ.get("QWEN3_VL_LOWC_STATIC"):
+        return int(os.environ["QWEN3_VL_LOWC_STATIC"])
+    n = E * (1.0 - (1.0 - TOPK / E) ** T) / nc
+    return max(1, -(-int(n + 0.999) // TS))
+
+
+def rstd_rows(x_sb, T, H, eps):
+    """rsqrt(mean(x^2) + eps) of every token, as a row on all 128 partitions: [128, T] fp32 in PSUM (the [T, 128]
+    broadcast transposed on the PE, bit-exact), in SBUF."""
+    # sum of squares: half the columns on Scalar, half on Vector
+    Hh = H // 2
+    sq = nl.ndarray((T, Hh), dtype=nl.float32, buffer=nl.sbuf)
+    ss = nl.ndarray((T, 2), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.activation_reduce(dst=sq, op=nl.square, data=x_sb[:, 0:Hh], reduce_op=nl.add, reduce_res=ss[:, 0:1])
+    sq2 = nl.ndarray((T, Hh), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.scalar_tensor_tensor(dst=sq2, data=x_sb[:, Hh:H], op0=nl.multiply, operand0=1.0, op1=nl.multiply,
+                              operand1=x_sb[:, Hh:H], reduce_op=nl.add, reduce_res=ss[:, 1:2])
+    ssq = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_reduce(dst=ssq, op=nl.add, data=ss, axis=1)
+    rstd = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=rstd, data=ssq, op0=nl.multiply, operand0=1.0 / H, op1=nl.add, operand1=float(eps))
+    if RSQRT_POOL:
+        # on GpSimd: no Scalar activation-table switch from the attention's exp to rsqrt and back to the router's exp
+        nisa.tensor_scalar(dst=rstd, data=rstd, op0=nl.rsqrt, operand0=0.0, engine=nisa.engine.gpsimd)
+    else:
+        nisa.activation(dst=rstd, op=nl.rsqrt, data=rstd)
+    rb = nl.ndarray((T, P), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(rb, 1.0, engine=nisa.engine.vector)
+    nisa.tensor_scalar(dst=rb, data=rb, op0=nl.multiply, operand0=rstd)
+    rT = nl.ndarray((P, T), dtype=nl.float32, buffer=nl.psum)
+    nisa.nc_transpose(dst=rT, data=rb)
+    r_sb = nl.ndarray((P, T), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=r_sb, src=rT, engine=nisa.engine.scalar)
+    return r_sb
+
+
+def route_consts(T, E, NS, nc, s):
+    """Routing / compaction constants (no inputs: scheduled off the critical path)."""
+    c = {}
+    i = nl.ndarray((1, E), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.iota(i, pattern=[[1, E]], offset=0, channel_multiplier=0)
+    c["nud"] = nl.ndarray((1, E), dtype=nl.bfloat16, buffer=nl.sbuf)  # -e * 2^-22: ties go to the lower id
+    nisa.tensor_scalar(dst=c["nud"], data=i[0:1], op0=nl.multiply, operand0=-(2.0**-22))
+    c["ones1"] = nl.ndarray((1, T), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.memset(c["ones1"], 1.0)
+    c["selT2"] = nl.ndarray((E, 2, 2 * T), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(c["selT2"], 0.0)
+    c["onesT"] = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(c["onesT"], 1.0)
+    tri_i = nl.ndarray((E, E), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.iota(tri_i, pattern=[[1, E]], offset=0, channel_multiplier=-1)  # f - p
+    c["tri"] = nl.ndarray((E, E), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=c["tri"], data=tri_i, op0=nl.greater, operand0=0)  # tri[l', l] = l' < l
+    kk_i = nl.ndarray((E, NS), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.iota(kk_i, pattern=[[nc, NS]], offset=s, channel_multiplier=0)  # this core's positions s, s + nc, ...
+    c["kk"] = nl.ndarray((E, NS), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=c["kk"], src=kk_i)
+    l2_i = nl.ndarray((E, 2), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.iota(l2_i, pattern=[[-E, 2]], offset=0, channel_multiplier=1)  # [l, l - E]
+    c["l2"] = nl.ndarray((E, 2), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=c["l2"], src=l2_i)
+    b_i = nl.ndarray((2, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.iota(b_i, pattern=[[0, 1]], offset=0, channel_multiplier=E)  # [0, E]
+    c["badd"] = nl.ndarray((2, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=c["badd"], src=b_i)
+    return c
+
+
+def route_slots(lg, c, T, E, NS, aff_scale=None):
+    """Router logits lg [T, E] (PSUM) -> exactly top-8 (ties to the lower id), the picked experts compacted; core s of
+    nc takes compacted positions s, s + nc, ... Returns ids [2, NS] int32 (row 0: unused slots expert 0, for the first
+    fill of each weight buffer; row 1: unused slots E, out of range, their loads skipped) and the renormalised slot
+    affinities [128, 2, NS / 4] (see below). The id path runs on the 0/1 pick mask; the affinities follow off that
+    path."""
+    pt = lg  # the logits with the tie nudge (accumulated on the PE)
+    top8 = nl.ndarray((T, 8), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.max8(dst=top8, src=pt)
+    msk = nl.ndarray((T, E), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=msk, data=pt, op0=nl.greater_equal, operand0=top8[:, TOPK - 1 : TOPK])
+    # picks per expert on the PE -> active mask, exclusive prefix (compacted position), one-hot slot matrix
+    ps_cnt = nl.ndarray((E, 1), dtype=nl.float32, buffer=nl.psum)
+    nisa.nc_matmul(ps_cnt, msk, c["onesT"])
+    act = nl.ndarray((E, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=act, data=ps_cnt, op0=nl.greater, operand0=0.0)
+    ps_pos = nl.ndarray((E, 1), dtype=nl.float32, buffer=nl.psum)
+    nisa.nc_matmul(ps_pos, c["tri"], act)
+    msl = nl.ndarray((E, NS), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=msl, data=c["kk"], op0=nl.equal, operand0=ps_pos, op1=nl.multiply, operand1=act)
+    # ids: sum_l msl[l, j] * [l, l - E] + [0, E]
+    ps_id = nl.ndarray((2, NS), dtype=nl.float32, buffer=nl.psum)
+    nisa.nc_matmul(ps_id, c["l2"], msl)
+    ids = nl.ndarray((2, NS), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=ids, data=ps_id, op0=nl.add, operand0=c["badd"])
+    # affinities: exp(lg - max) on the picks, renormalised (the softmax denominator cancels)
+    nmx = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=nmx, data=top8[:, 0:1], op0=nl.multiply, operand0=-1.0)
+    ex = nl.ndarray((T, E), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.activation(dst=ex, op=nl.exp, data=lg, bias=nmx)
+    sel = nl.ndarray((T, E), dtype=nl.float32, buffer=nl.sbuf)
+    ksum = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.scalar_tensor_tensor(dst=sel, data=msk, op0=nl.multiply, operand0=1.0, op1=nl.multiply, operand1=ex,
+                              reduce_op=nl.add, reduce_res=ksum)
+    rk = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.reciprocal(dst=rk, data=ksum)
+    nisa.tensor_scalar(dst=sel, data=sel, op0=nl.multiply, operand0=rk)
+    tp = nl.ndarray((E, T), dtype=nl.float32, buffer=nl.psum)
+    nisa.nc_transpose(dst=tp, data=sel)
+    selT = c["selT2"]  # [E, 2, 2T]: [sel^T | 0] and [0 | sel^T]
+    nisa.tensor_copy(dst=selT.ap(pattern=[[4 * T, E], [3 * T, 2], [1, T]], offset=0),
+                     src=tp.ap(pattern=[[T, E], [0, 2], [1, T]], offset=0))
+    # slot 4m + cc's affinities, layout of the gate/up output: [32cc + r, a, m] = aff of token r - aT for
+    # aT <= r < aT + T, else 0 (a = 0: the rows that feed the first down half, a = 1: the second)
+    NS4 = NS // CT
+    ps_a = nl.ndarray((P, 2, NS4), dtype=nl.float32, buffer=nl.psum)
+    for cc in range(CT):
+        for a in range(2):
+            nisa.nc_matmul(ps_a[CW * cc : CW * cc + 2 * T, a, :], selT[:, a, :],
+                           msl.ap(pattern=[[NS, E], [CT, NS4]], offset=cc), tile_position=(0, CW * cc),
+                           tile_size=(P, CW))
+    affs = nl.ndarray((P, 2, NS4), dtype=nl.float32, buffer=nl.sbuf)
+    if aff_scale is None:
+        nisa.tensor_copy(dst=affs, src=ps_a)
+    else:
+        # fp8 weights: their scales ride on the affinities (fp8_aff_factor)
+        nisa.tensor_scalar(dst=affs, data=ps_a, op0=nl.multiply, operand0=aff_scale)
+    return ids, affs
+
+
+@nki.jit
+def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn_scale=None):
+    """x [T, H] bf16 (pre-norm), gamma [1, H], router_w [H, E] bf16, w_all [E, 128, H / 128 * 2I + H / 2] bf16
+    (pack_expert_weights of the served gate_up / down), or float8_e4m3fn (quantize_packed_fp8) with its two scales as
+    fp8_gu_scale / fp8_dn_scale. Returns the fp32 partial [T, H]."""
+    T, H = x.shape
+    E = router_w.shape[1]
+    H1 = H // P
+    GU = w_all.shape[2] - H // 2  # gate/up columns of a packed row
+    W = GU // H1
+    I = W // 2
+    WC = GU + H // 2
+    kernel_assert(T <= CW // 2 and E == P and w_all.shape[1] == P and GU == H1 * W and W <= P,
+                  f"need T <= 16, E == 128, 2I <= 128 (T={T}, E={E}, I={I})")
+    _, nc, s = get_verified_program_sharding_info("moe_lowc_bf16", (0, 1))
+    TS = tile_slots(T)
+    TPAD = (T + 15) // 16 * 16
+    main, ovf = tile_plan(T, E, nc, TS)
+    NRAW = sum(ns for _, ns in main[:NBUF])  # the first fill of each main weight buffer
+    TMAX = max(ns for _, ns in main)
+    TJ = -(-max(ns for _, ns in main + ovf) // CT)  # slot columns per PE column tile
+    kernel_assert(H == CT * OCH and all(k0 % CT == 0 for k0, _ in main + ovf), "need H == 2048, tiles 4-aligned")
+    NS = E // nc
+    FP8 = fp8_gu_scale is not None
+    DR = FP8 and FP8_DOUBLE_ROW
+    if FP8:
+        kernel_assert(fp8_dn_scale is not None, "fp8 experts need both scales")
+        kernel_assert(not DR or H1 % 2 == 0, "fp8 double-row gate/up pairs the H tiles")
+        print(f"MOE_LOWC trace: T={T} fp8=1 double_row={int(DR)} gu_scale={fp8_gu_scale} dn_scale={fp8_dn_scale}",
+              file=sys.stderr, flush=True)
+
+    # NBUF main weight buffers (main tile t in buffer t % NBUF) and one overflow buffer, cleared once (its loads are
+    # usually skipped); one packed [128, WC] row set a slot, one DMA an expert
+    bufs = [nl.ndarray((P, TMAX, WC), dtype=w_all.dtype, buffer=nl.sbuf) for _ in range(NBUF)]
+    rw = nl.ndarray((P, H1, E), dtype=router_w.dtype, buffer=nl.sbuf)  # rw[p, h1] = router_w[h1 * 128 + p]
+    nisa.dma_copy(dst=rw, src=router_w.ap(pattern=[[E, P], [P * E, H1], [1, E]], offset=0),
+                  dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+    cs = route_consts(T, E, NS, nc, s)
+
+    # norm, feature-major x^T [128, H1, T] (h = h1 * 128 + p, the weights' row order), router logits
+    x_sb = nl.ndarray((T, H), dtype=x.dtype, buffer=nl.sbuf)
+    nisa.dma_copy(dst=x_sb, src=x, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+    g16 = nl.ndarray((H1, P), dtype=gamma.dtype, buffer=nl.sbuf)  # gamma as H1 rows of 128
+    nisa.dma_copy(dst=g16, src=gamma.reshape((H1, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
+    tpg = nl.ndarray((P, H1), dtype=gamma.dtype, buffer=nl.psum)
+    nisa.nc_transpose(dst=tpg, data=g16)
+    gT = nl.ndarray((P, H1), dtype=gamma.dtype, buffer=nl.sbuf)  # gT[p, h1] = gamma[h1 * 128 + p]
+    nisa.tensor_copy(dst=gT, src=tpg)
+    # x^T first (exact bf16 transposes, not waiting for the norm), then bf16((x * rstd) * gamma) in that layout, the
+    # tokens twice: [128, H1, 2T]. Router and experts both read bf16(normed x), as the HF model does. (Routing from
+    # bf16(x * gamma) with the norm scale applied inside the softmax moved the affinities by ~4e-3 rel-RMS.)
+    tpx = nl.ndarray((P, H1, TPAD), dtype=nl.bfloat16, buffer=nl.psum)
+    for h1 in range(H1):
+        nisa.nc_transpose(dst=tpx[:, h1, 0:T], data=x_sb[:, h1 * P : (h1 + 1) * P])
+    rT = rstd_rows(x_sb, T, H, eps)
+    xr = nl.ndarray((P, H1, T), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=xr, data1=tpx[:, :, 0:T], data2=rT.ap(pattern=[[T, P], [0, H1], [1, T]], offset=0),
+                       op=nl.multiply)
+    xT = nl.ndarray((P, H1, 2 * T), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=xT.ap(pattern=[[H1 * 2 * T, P], [2 * T, H1], [T, 2], [1, T]], offset=0),
+                       data1=xr.ap(pattern=[[H1 * T, P], [T, H1], [0, 2], [1, T]], offset=0),
+                       data2=gT.ap(pattern=[[H1, P], [1, H1], [0, 2], [0, T]], offset=0), op=nl.multiply)
+    ps_lg = nl.ndarray((T, E), dtype=nl.float32, buffer=nl.psum)
+    nisa.nc_matmul(ps_lg, cs["ones1"], cs["nud"], accumulate=False)
+    for h1 in range(H1):
+        nisa.nc_matmul(ps_lg, xT[:, h1, 0:T], rw[:, h1, :], accumulate=True)
+    ids, affs = route_slots(ps_lg, cs, T, E, NS,
+                            aff_scale=fp8_aff_factor(fp8_gu_scale, fp8_dn_scale, SILU_EXP) if FP8 else None)
+    xq = fp8_stationary_x(xT, H1, 2 * T, w_all.dtype) if DR else None
+    tb = {"ids": ids, "affs": affs}
+    # overflow tile i follows main tile OVAT + i; two overflow buffers (alternating) when two overflow tiles are
+    # adjacent in that order, else one
+    order = [("m", t) for t in range(len(main))]
+    for i in range(len(ovf)):
+        order.insert(min(OVAT + 1 + 2 * i, len(order)), ("o", i))
+    NOB = 2 if any(order[i][0] == order[i + 1][0] == "o" for i in range(len(order) - 1)) else 1
+    obufs = []
+    for _ in range(NOB if ovf else 0):  # (after the routing in program order: off its path)
+        obufs.append(nl.ndarray((P, max(ns for _, ns in ovf), WC), dtype=w_all.dtype, buffer=nl.sbuf))
+        nisa.memset(obufs[-1], 0.0, engine=getattr(nisa.engine, _OMS))
+
+    # the down output of every tile accumulates in one PSUM bank, [32q + aT + t, j] = token t, column
+    # 1024a + 512(q % 2) + j: PE column tile q takes the slots of parity q // 2, 512 columns of both down halves
+    acc = nl.ndarray((P, OCH), dtype=nl.float32, buffer=nl.psum)
+    nisa.memset(acc, 0.0, engine=nisa.engine.vector)
+    ps_g = [nl.ndarray((P, TJ * W), dtype=nl.float32, buffer=nl.psum) for _ in range(2)]
+    ps_t = [nl.ndarray((W, TJ, P), dtype=nl.bfloat16, buffer=nl.psum) for _ in range(2)]
+    NS4 = NS // CT
+
+    def issue(wb, k0, ns, qmap=_QMAP):
+        for k in range(ns):
+            r = nisa.register_alloc()
+            row = 0 if k0 + k < NRAW else 1
+            nisa.register_load(r, tb["ids"][row : row + 1, k0 + k : k0 + k + 1])
+            _wdma(wb[:, k, :], w_all.select(dim=0, index=r), _QNAME[qmap[k % len(qmap)]])
+
+    # Slot k of a tile sits in PE column tile c = k % 4 (column j = k // 4): gate/up accumulates every H tile into
+    # partitions 32c .. 32c + 2T (the tokens twice), the four column tiles side by side, so the elementwise ops run on
+    # all 128 partitions (four slots at once) and nothing is summed across partitions.
+    def gate_up(wb, ns, ps):
+        if DR:
+            # H tiles 2i, 2i + 1 in one matmul (rows W apart in a slot's packed row, a multiple of 32), no column
+            # tiling: column tile c's stationary is zero outside columns 32c .. 32c + 2T, so its slots land on
+            # partitions 32c .. 32c + 2T as in the bf16 layout and add zeros elsewhere
+            for i in range(H1 // 2):
+                for c in range(min(CT, ns)):
+                    nj = len(range(c, ns, CT))
+                    nisa.nc_matmul(ps[:, 0 : nj * W], xq[:, c, 2 * i : 2 * i + 2, :],
+                                   wb.ap(pattern=[[wb.shape[1] * WC, P], [W, 2], [CT * WC, nj], [1, W]],
+                                         offset=c * WC + 2 * i * W),
+                                   perf_mode=nisa.matmul_perf_mode.double_row, accumulate=(i > 0 or c > 0))
+            return
+        for h1 in range(H1):
+            for c in range(min(CT, ns)):
+                nj = len(range(c, ns, CT))
+                nisa.nc_matmul(ps[CW * c : CW * c + 2 * T, 0 : nj * W], xT[:, h1, :],
+                               wb.ap(pattern=[[wb.shape[1] * WC, P], [CT * WC, nj], [1, W]], offset=c * WC + h1 * W),
+                               tile_position=(0, CW * c), tile_size=(P, CW), accumulate=(h1 > 0))
+
+    def down(wb, k0, ns, ps, pt):
+        nj = -(-ns // CT)
+        # h = silu(g) * u * aff [128, j, 2I] bf16: row 32c + t (t < T) has h of token t at columns 0:I, row
+        # 32c + T + t at columns I:2I, zeros elsewhere, so the transposed rows 32c .. 32c + 2T are a block-diagonal
+        # stationary [2I, 2T] and one matmul runs both down halves (rows 0:I and I:2I of the packed weights)
+        sg = nl.ndarray((P, nj, I), dtype=nl.float32, buffer=nl.sbuf)
+        gate = ps.ap(pattern=[[TJ * W, P], [W, nj], [1, I]], offset=0)
+        if SILU_EXP:
+            # silu(g) = g / (1 + exp(-g)) on the exp table the attention softmax and the router already hold: no
+            # Scalar activation-table switch between them and this layer's silu
+            nisa.activation(dst=sg, op=nl.exp, data=gate, scale=-fp8_gu_scale if FP8 else -1.0)
+            nisa.tensor_scalar(dst=sg, data=sg, op0=nl.add, operand0=1.0)
+            nisa.reciprocal(dst=sg, data=sg)
+            nisa.tensor_tensor(dst=sg, data1=sg, data2=gate, op=nl.multiply)
+        elif FP8:
+            nisa.activation(dst=sg, op=nl.silu, data=gate, scale=fp8_gu_scale)
+        else:
+            nisa.activation(dst=sg, op=nl.silu, data=gate)
+        nisa.tensor_tensor(dst=sg, data1=sg, data2=ps.ap(pattern=[[TJ * W, P], [W, nj], [1, I]], offset=I),
+                           op=nl.multiply)
+        h2 = nl.ndarray((P, nj, W), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=h2.ap(pattern=[[nj * W, P], [W, nj], [I, 2], [1, I]], offset=0),
+                           data1=sg.ap(pattern=[[nj * I, P], [I, nj], [0, 2], [1, I]], offset=0),
+                           data2=tb["affs"].ap(pattern=[[2 * NS4, P], [1, nj], [NS4, 2], [0, I]], offset=k0 // CT),
+                           op=nl.multiply)
+        for j in range(nj):
+            nisa.nc_transpose(dst=pt[:, j, :], data=h2[:, j, :])
+        hT = nl.ndarray((W, nj, P), dtype=nl.bfloat16, buffer=nl.sbuf)  # hT[r, j, 32c + t]
+        nisa.tensor_copy(dst=hT, src=pt[:, 0:nj, :])
+        for k in range(ns):
+            c, j = k % CT, k // CT
+            for b in range(2):
+                q = 2 * (k % 2) + b
+                col = GU + b * OCH
+                nisa.nc_matmul(acc[CW * q : CW * q + 2 * T], hT[:, j, CW * c : CW * c + 2 * T],
+                               wb[0:W, k, col : col + OCH], tile_position=(0, CW * q), tile_size=(P, CW),
+                               accumulate=True)
+
+    # every tile unrolled. Main tile t + NBUF - 1's loads go out (into another buffer) before main tile t's compute;
+    # overflow tile i's loads (on their own queue) go out after overflow tile i - NOB's compute. PE order: the next
+    # tile's gate/up before this tile's transposes and down, so the PE works while Scalar / Vector make h.
+    for t in range(min(len(main), NBUF - 1)):
+        issue(bufs[t % NBUF], *main[t])
+    for t in range(min(len(ovf), NOB)):
+        issue(obufs[t], *ovf[t], qmap=_OQ)
+
+    def tile(i):
+        kind, t = order[i]
+        return (bufs[t % NBUF], *main[t]) if kind == "m" else (obufs[t % NOB], *ovf[t])
+
+    gate_up(tile(0)[0], tile(0)[2], ps_g[0])
+    for i, (kind, t) in enumerate(order):
+        if kind == "m" and t + NBUF - 1 < len(main):
+            issue(bufs[(t + NBUF - 1) % NBUF], *main[t + NBUF - 1])
+        if i + 1 < len(order):
+            nb, _, nns = tile(i + 1)
+            gate_up(nb, nns, ps_g[(i + 1) % 2])
+        wb, k0, ns = tile(i)
+        down(wb, k0, ns, ps_g[i % 2], ps_t[i % 2])
+        if kind == "o" and t + NOB < len(ovf):
+            issue(obufs[t % NOB], *ovf[t + NOB], qmap=_OQ)
+
+    out = nl.ndarray((T, H), dtype=x.dtype if OUT_BF16 else nl.float32, buffer=nl.shared_hbm)
+    # the two slot parities: rows 64 .. 128 moved onto 0 .. 64 and added -> [32b + aT + t, j] = token t, column
+    # 1024a + 512b + j
+    hi = nl.ndarray((HP, OCH), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=hi, src=acc[HP:P], engine=nisa.engine.scalar)
+    accs = nl.ndarray((HP, OCH), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=accs, data1=acc[0:HP], data2=hi, op=nl.add)
+
+    def store(a):
+        src = accs
+        if OUT_BF16:
+            # the output in x's dtype here (the graph's separate fp32 -> bf16 convert and its gap gone)
+            # the whole tile in one copy (a 1-partition access must start at a 32-aligned row)
+            src = nl.ndarray((HP, OCH), dtype=x.dtype, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=src, src=accs, engine=nisa.engine.vector)
+        for b in range(2):
+            r = CW * b + a * T
+            nisa.dma_copy(dst=out[:, (2 * a + b) * OCH : (2 * a + b + 1) * OCH], src=src[r : r + T],
+                          dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+
+    if nc == 1:
+        store(0)
+        store(1)
+        return out
+    # LNC2: core s keeps down half s and adds the other core's partial of it
+    recv = nl.ndarray((HP, OCH), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.sendrecv(src=accs[0:HP], dst=recv, send_to_rank=1 - s, recv_from_rank=1 - s, pipe_id=0)
+    nisa.tensor_tensor(dst=accs, data1=accs, data2=recv, op=nl.add)  # (both halves: ops start at 32-aligned rows)
+    store(s)
+    return out

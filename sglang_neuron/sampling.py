@@ -221,15 +221,24 @@ def greedy_sharded_logits(logits, group, rank, vocabulary_size, top_logprobs=MAX
     """
     if vocabulary_size >= 2**24:
         raise ValueError("Packed float32 token IDs require a vocabulary smaller than 2**24")
-    if not 0 <= top_logprobs <= logits.shape[-1]:
-        raise ValueError("top_logprobs must fit in a local vocabulary shard")
-    width = logits.shape[-1]
-    ids = torch.arange(width, dtype=torch.int64, device=logits.device) + rank.to(torch.int64) * width
-    logits = logits.float().masked_fill(ids.unsqueeze(0) >= vocabulary_size, float("-inf"))
-    value, local_id = _first_max(logits)
-    token = local_id + rank.to(torch.int64) * width
-    lse = torch.logsumexp(logits, dim=-1, keepdim=True)
-    payload = [value, token.float(), lse]
+    if logits.shape[-1] == 3 and top_logprobs == 0 and os.environ.get("QWEN3_VL_LM_HEAD_GREEDY", "0") == "1":
+        if os.environ.get("QWEN3_VL_LM_HEAD_TAIL", "0") == "1":
+            return _lm_head_tail_pick(logits, group, vocabulary_size)
+        # the decode LM-head kernel's [B, 3]: (max, its index in the shard, logsumexp) of this rank's shard
+        width = -(-vocabulary_size // group.world_size)
+        token = logits[:, 1:2] + (rank.to(torch.int64) * width).float()
+        payload = [logits[:, 0:1], token, logits[:, 2:3]]
+        logits = logits[:, 0:1]
+    else:
+        if not 0 <= top_logprobs <= logits.shape[-1]:
+            raise ValueError("top_logprobs must fit in a local vocabulary shard")
+        width = logits.shape[-1]
+        ids = torch.arange(width, dtype=torch.int64, device=logits.device) + rank.to(torch.int64) * width
+        logits = logits.float().masked_fill(ids.unsqueeze(0) >= vocabulary_size, float("-inf"))
+        value, local_id = _first_max(logits)
+        token = local_id + rank.to(torch.int64) * width
+        lse = torch.logsumexp(logits, dim=-1, keepdim=True)
+        payload = [value, token.float(), lse]
     if top_logprobs:
         top_vals, top_ids = _exact_topk(logits, top_logprobs, dim=-1)
         payload.extend([top_vals, (top_ids + rank.to(torch.int64) * width).float()])
@@ -248,6 +257,19 @@ def greedy_sharded_logits(logits, group, rank, vocabulary_size, top_logprobs=MAX
         result["top_vals"] = top_vals - global_lse.unsqueeze(-1)
         result["top_ids"] = all_ids.gather(1, order).to(torch.int32)
     return result
+
+
+def _lm_head_tail_pick(payload, group, vocabulary_size):
+    """QWEN3_VL_LM_HEAD_TAIL: the decode LM-head kernel's [B, 3] already holds (max, global token id, logsumexp), so
+    it is gathered as it is, along dim 0 (no transposes), and greedy_pick takes the winner as _shard_winner does
+    (ties: the smallest id) and its logprob (max - logsumexp over the ranks) in one kernel."""
+    from sglang_neuron.backend.stack import wrap_nki
+    from sglang_neuron.models.qwen3_vl_moe import lm_head_greedy as lhg
+    from sglang_neuron.utils.hardware_config import get_logical_nc_config
+
+    gathered = neuron_collectives.all_gather(group, payload.reshape(1, -1), dim=0)  # [world, B * 3]
+    token_ids, logprobs = wrap_nki(lhg.greedy_pick)[get_logical_nc_config()](gathered, last_id=vocabulary_size - 1)
+    return {"token_ids": token_ids, "logprobs": logprobs}
 
 
 def sampled_positions(positions: torch.Tensor, sampling_positions: torch.Tensor) -> torch.Tensor:

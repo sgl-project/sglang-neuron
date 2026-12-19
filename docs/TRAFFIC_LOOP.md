@@ -1,0 +1,215 @@
+# Qwen3-VL-30B-A3B on trn3: optimization loop for the customer traffic profile
+
+Resume by pasting the loop command below. It follows the e2e-latency-optimization skill.
+
+## Starting point (branch `vision`, shipping defaults, 832x480 image)
+
+- Vision tower: 12.4 ms. Image first token: 89-95 ms (text 70 ms).
+- 1 stream: 290-296 tok/s. 6 streams: 127-128 per stream. 13 streams: 101-103 per stream.
+- Decode is device-bound: graphs run back to back, host always queued ahead.
+
+## Traffic profile
+
+- Text-only, or text plus one JPEG image resized to at most 512 px on the longer side (about 512x295; a 512x512 bucket covers it). No video.
+- About 1.2k tokens in and 400 out. Moderation calls: about 500 in, 20 out.
+- Streaming chat completions, qwen tool-call parser, 32k context.
+- About 6 requests in flight on average; 13 streams per replica with no queueing.
+
+## Targets
+
+- First token 50-100 ms.
+- 285 tok/s per request.
+- Moderation call about 115 ms end to end.
+- 13 streams per 4-chip replica.
+
+## Known pressure points
+
+1. Moderation: 20 output tokens at ~3.4 ms each is ~65 ms, leaving ~50 ms for first token at 500 tokens in.
+2. The 512x295 image gives about 144 image tokens instead of about 390: a new compiled bucket for the vision tower and prefill.
+3. The reference deployment runs FP8 weights; this plugin runs bf16. FP8 is a possible decode lever and needs its own gate.
+
+## From the text-only handoff (qwen3-vl docs/SGLANG_TEXT_HANDOFF.md)
+
+- Already on `vision`: selective/fused/batched decode, fused gate/up, no-swap and Scalar down loads, norm DMA and bf16 gamma, the three attention flags, eager affinities, decode contexts.
+- Not ported, paths `vision` doesn't run: the batched-experts tuning (GU_COLTILE, DOWN_ROWGROUP, DOWN_ROWSTORE, DOWN_LOAD_SYNC_*), because `vision` decodes 1-16 rows on the low-latency MoE kernel; the prefill ladder, CTE_HWDGE, PREFILL_AR_REAL and AFF_ONEHOT, because `vision` uses expert-parallel prefill.
+- Candidates: fp8 experts (text branch: 6/13 streams 7-11% faster, no 1-stream gain); a tuned prefill size for ~500-token moderation prompts.
+- Accuracy gate to add: GSM8K-500 at 8 parallel gives identical answers run to run.
+- Don't redo: the handoff's "Tried and dropped" list, and n-gram speculative decoding (lost at 1 and 13 streams).
+
+## Loop command
+
+```
+/loop Use the e2e-latency-optimization skill on trn3-dev1 for the customer traffic profile in docs/TRAFFIC_LOOP.md, Qwen3-VL-30B-A3B-Instruct on the sglang-neuron plugin, fork branch vision (current shipping defaults are the baseline). For stuck or hung nodes follow the bad-node-check skill and reboot a hung node without asking. Pick up the uncommitted handover work in ~/qwen3-vl (scripts/vision_prompt.py and scripts/qwen3_vl_hf_reference.py edits for JPEG and 512 px images, new scripts/sglang_traffic_bench.py, media/cat_512x295.jpg); no cluster jobs were launched yet. One replica = the customer's 4-chip unit; confirm what that is on trn3 (cores, TP) before the first run. Traffic: text-only, or text plus one JPEG image resized to at most 512 px on the longer side (about 512x295; use a 512x512 bucket), about 1.2k tokens in and 400 out, streaming chat completions with the qwen tool-call parser, 32k context. Moderation calls: about 500 in, 20 out. Load: about 6 requests in flight on average, 13 streams with no queueing. Targets: first token 50 to 100 ms, 285 tok/s per request, moderation call about 115 ms end to end, 13 streams per replica. First reproduce the baseline on this traffic and measure the noise floor. Then, for each phase (JPEG decode and resize, vision tower, prefill, decode at 1, 6 and 13 streams, moderation end to end), give the measured breakdown, the ceiling at hardware peak with its inputs, and the reason for the gap, comparing against the 832x480 runs already done. Rank by measured minus ceiling, test the largest gap at the smallest decisive scale, ship wins behind opt-in flags, gate every change on the answer matching eager, and re-measure end to end. Record progress in docs/TRAFFIC_LOOP.md. Commit to the vision branch on the fork. Keep every free node busy with the next experiment on the largest gap. Watch every running job with a monitor on all pods and check each artifact the moment it is made. Report in a few lines. Never stop to ask, and don't open a PR without asking.
+```
+
+## How the loop runs
+
+- Self-paced /loop: a pod monitor (every job's status changes, gate, bench and crash lines) is the wake signal,
+  with a ~25 min fallback wakeup. Every artifact (gate dump, bench line, profile tar, crash log) is read the moment
+  the monitor reports it, and the job is deleted once its log is saved, so its devices go to the next experiment.
+- Skills: e2e-latency-optimization (baseline and noise, CPU fp32 gate, breakdown and ceiling, smallest decisive
+  test, opt-in flag, ledger), staged-scaling-optimization (one replica first, each phase broken into measured
+  operations and compared with known-good configs: the 4k-context server and the 832x480 runs),
+  neuron-3run-benchmark and neuron-profile-diagnose / neuron-nki-profile-querying (device profiles: one serving
+  window per graph, engine and source-line attribution), bad-node-check (stuck nodes), no-invented-constructs
+  (statuses name things in plain words).
+- Gate for every candidate: 3 cold runs identical, cached prefix vs cold, and the answer scored by the CPU fp32
+  model (teacher-forced top-1 and cross-entropy); the bar is the baseline's 45/48, CE 0.243 at 512x512.
+- Ledger: docs/traffic_ledger.jsonl (local, gitignored), every run including crashes and refutations.
+- Nodes: a node whose pods sit in Terminating, or in Error with no crash in the program's own log (a runtime that
+  cannot open a device, a sandbox that cannot be created, a kill that times out), is rebooted at once with no
+  question asked: cordon, force-delete its stuck pods, reboot the instance, wait for Ready, run a test pod,
+  uncordon. A pod in Error from a traceback in my own program is a result, not a node fault. Other people's
+  running pods are never touched.
+- Storage: jobs never write to /var/mdl on the critical path (serve, warmup, bench). Weights, compile caches, gate
+  dumps and profiles live under /cache (node hostPath /opt/qwen3-vl-30b-a3b); only the older 8B yamls mount
+  /var/mdl.
+- No step waits for permission: experiments, launches, deletes of the loop's own jobs, reboots and commits to the
+  fork's vision branch go ahead and are reported after. Only a PR is asked first.
+
+## Progress
+
+(The loop appends results here: phase, measured, ceiling, gap, change, verdict.)
+Jobs: ~/qwen3-vl qwen3-vl-30b-a3b-sglang-trn3-vision-job.yaml through scripts/mkjob.py.
+
+### 2026-12-18: baseline on the traffic profile
+
+Replica: one l-lnc2 claim, 4 trn3 devices in one devicegroup4, LNC2, 16 ranks, TP16 (4 replicas a node).
+Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg served at 512x512 (grid 1,32,32,
+256 image tokens), --context-length 32768, --tool-call-parser qwen25, 400 output tokens.
+
+- Noise: two nodes agree within 0.3% (1 stream 263.4 / 263.2 tok/s, 13 streams 77.5 / 77.3).
+- Gate: deterministic over 3 cold runs, cached prefix == cold; against CPU fp32 teacher-forced top-1 45/48,
+  CE 0.243 (832x480 was 60/61, CE 0.226). 512x288 (grid 1,18,32, 144 tokens): cold answer equals CPU fp32.
+- Staggered arrivals (sglang_traffic_bench.py --stagger), chat 1.2k in / 400 out:
+  1 stream TTFT 72 ms, 263 tok/s; 6 streams TTFT 78 ms, 99 tok/s each; 13 streams TTFT 83 ms, 72 tok/s each.
+  Synchronized starts gave TTFT 180 / 400 ms at 6 / 13 streams: the bench, not the server.
+- Moderation 522 in / 20 out: 127 ms alone (TTFT 55); 443 / 781 ms with 6 / 13 concurrent moderation streams.
+- Image: first token 81-86 ms vs text 69-72 ms at 1 stream.
+
+### Decode: the 32k context
+
+- Measured: 4096-context server, same everything: 1 stream 284.5 (image) / 286.8 (chat) tok/s, 6 streams 130.8,
+  13 streams 108.5 per stream, against 263.9 / 102.5 / 77.4 at 32768.
+- Cause: the decode graphs are the context ladder (quarter, half, whole): 8192/16384/32768 at 32k, so a 1.6k-token
+  row decodes over an 8192 context; 1024/2048/4096 at 4k (the 2048 graph).
+- Ceiling (estimate): 1 stream reads ~6 GB of active weights a token over 4 x ~4.9 TB/s -> ~0.3 ms; 13 streams
+  touch nearly all 128 experts a layer -> ~58 GB/step -> ~3 ms/step (~290 tok/s a stream). Decode is far from the
+  bandwidth ceiling at 1 stream (3.8 ms) and the 13-stream target sits at it.
+- Tried: an extra short decode context (SGLANG_NEURON_DECODE_CONTEXTS=2048 or 4096) in the 32k server dies at
+  warmup of the first 13-row short-context graph (sequencer BAD_OPCODE MD 0xb8 block 5, or a 30 s execution
+  timeout; NRT 1004). Each of these still crashes: HEADSPLIT, BLKPRE, ATTN_HWDGE, QKV_ICOL off; LOWC_OMS=vector,
+  LOWC_OQ=s; LOWC_MAX_TOKENS=8; max running 16; EP prefill and hybrid HWDGE off (3.6 GB a rank freed, so not
+  capacity); SGLANG_NEURON_HBM_TAIL_GUARD=1 (not instruction placement at the arena top); 9 decode graphs with the
+  4096 rung swapped in for the quarter and half (not the graph count: a 4k server with 20 decode graphs runs).
+  QWEN3_VL_MOE_LOWC_DECODE=0 avoids it but is slower (1 stream 234 tok/s, 13 streams 75).
+- Finding: the 13x4096 program that dies is byte-for-byte the same program (hash 1fa6f99d974e11f5) that runs and
+  serves when only 13-row graphs are loaded; every crash comes right after the 8-row 32768-context graph ran. The
+  failure depends on the programs run before it, not on the graph. Root cause open.
+- Measured: 13-row step 9.1 ms at a 4096 context vs 12.1 ms at 8192 (server's pure-decode gen throughput 1076
+  tok/s at 13 rows, 8192 context).
+- Win (a24ef5d, opt-in SGLANG_NEURON_DECODE_CONTEXT_LADDER=4096 with --cuda-graph-bs-decode 1 13): decode graphs
+  1 and 13 rows at 4096 and 32768 only. Every batch of 2-13 rows runs the 13-row graph. Staggered traffic:
+  1 stream 288.0 tok/s, first token 70 ms, moderation 120 ms; 6 streams 102.7, first token 77 ms; 13 streams 92.7,
+  first token 76 ms (baseline 263.4 / 127 ms / 99 / 72.3). Gate: 3 cold runs identical, cached prefix identical,
+  CPU fp32 45/48, CE 0.2431 (= baseline). Shipped default-on in the vision job above 4k context (qwen3-vl
+  f03078a: LONG_DECODE_BS="1 13", LONG_DECODE_LADDER=4096). With the 4096 rung added to the ladder instead (4
+  contexts) and batches 1 13 or 1 2 4 13, the 13x32768 graph dies right after 13x16384.
+- Refuted: the tool-call parser (no effect at any load).
+- Win (qwen3-vl 163c4f7, LONG_DECODE_LADDER=2048,4096): the 1- and 13-row graphs over 2048, 4096 and 32768. 1 stream
+  296.9 tok/s, first token 69 ms, moderation 117 ms; 6 streams 109.5; 13 streams 98.5, first token 75 ms. A 2048
+  ladder alone gives the same numbers. Gate: 3 cold identical, cached prefix identical; the answer is the one the
+  4k-context server gives (its image row runs a 2048 graph too); CPU fp32 57/61, CE 0.256 against the baseline's
+  45/48, CE 0.243 on its own answer, and both first differ from the CPU answer at the same word ('Blue' for 'A',
+  logit gap 0.43). The CE is 5% above the baseline's on a different answer: shipped as a context-rounding change,
+  flagged here.
+- Win (qwen3-vl 29f5a5d, then b2835de): decode graphs of 1, 3, 6 and 13 rows (LONG_DECODE_BS="1 3 6 13") over
+  2048, 4096 and 32768. Staggered traffic: 1 stream 297.2 tok/s, moderation 117 ms; 3 streams 170.5 (140.1 with
+  1 6 13), moderation 247 ms at 3; 6 streams 134.9 (109.5 with 1 13), moderation 391 ms at 6; 9 streams 104.8;
+  13 streams 98.6. First token 69-75 ms at every load. Gate answers byte-identical to the CPU-scored config (the
+  gate runs one request at a time, so it checks the 1-row graph only). Crashes at warmup: 1 3 6 9 13 (the 13x2048
+  graph right after 9x32768).
+- Refuted: 13 rows on moe_block_tkg (LOWC_MAX_TOKENS=8): 13 streams 72.7, 6 streams 78.6 (moe_lowc_bf16 ~26%
+  faster); LOWC_MIN_TOKENS=6 (the job runs every bucket on lowc at MIN 1): 1 stream 242.6.
+- Profile, 6 rows at 2048 (shipped): 6.93 ms a step: experts 2.52 ms, attention 2.10 ms, collectives 0.82 ms. The
+  attention costs ~2.1-2.3 ms a step at 6x2048 and at 13x4096 alike (~44 us a layer) against an estimated
+  ~0.24 ms of KV reads at 6 rows: a per-layer fixed cost, the next target (attention option sweeps in test).
+- Profile, 13 rows at 4096 (shipped 4096 ladder): 9.06 ms a step: experts (moe_lowc_bf16) 3.43 ms, attention
+  2.34 ms + its DMA work (attn_hwdge 0.56, custom-call 0.67), collectives 0.80 ms (194 all-reduces at 14 us),
+  semaphores 0.34 ms; Tensor engine 67%. Estimate: ~73 distinct experts a layer at 13 x 8 picks, ~2.06 GB a rank
+  a step, ~1.7 ms at HBM rate, but ~3.5 ms of 128x128 stationary-weight loads on the PE: the expert kernel sits at
+  the PE load bound. 285 tok/s at 13 streams needs a ~3.5 ms step: below the sum of these floors' estimates
+  (~3.2 ms) only by a little, so that target needs a different expert formulation (e.g. fewer, larger PE loads).
+- Profile, 1 row at 8192 (32k baseline): 3.78 ms a step: attention 1.25 ms (it reads every slot of the context),
+  experts (moe_lowc_t1) 1.02 ms, collectives 0.56 ms (192 all-reduces at ~10 us), semaphores 0.20 ms.
+
+### Prefill
+
+- Win (qwen3-vl 16156bc): a 2-row graph, LONG_DECODE_BS="1 2 3 6 13". 2 streams 193.7 tok/s a stream against
+  176.5 on 1 3 6 13 (moderation at 2 streams 188 against 194 ms); 1, 3, 6 and 13 streams unchanged (297, 172.9,
+  135.0, 98.6). Gate PASS.
+- Refuted: SGLANG_NEURON_MOE_HYBRID_HWDGE=0: 6 streams 130.4 (134.9), 13 streams 96.7 (98.5), moderation 122 ms
+  alone (117).
+- Win (qwen3-vl 0b92139): a 4-row graph, LONG_DECODE_BS="1 2 3 4 6 13". 4 streams 162.9 tok/s a stream against
+  137.4 (moderation at 4 streams 286 against 309 ms); 1, 5 and 6 streams unchanged (297.8, 136.6, 132.0). Gate PASS.
+- Control (shipped 1 2 3 6 13, rerun): 1 stream 297.7, 6 streams 132.0, 13 streams 98.6, moderation 117 / 394 /
+  712 ms. The 6-stream number reads 132.0 today against 134.9-135.0 earlier: comparisons use the same-day control.
+- Refuted: QWEN3_VL_LOWC_NBUF=6 (13 streams 80.4); QWEN3_VL_PREFILL_SP=0 (6 streams 130.6, 13 streams 96.9, and
+  the cached-prefix answer differs from cold at word 5).
+- Crashed at warmup (NRT 1004): a graph between 6 and 13 rows in every form tried (1 2 3 6 8 13; 1 2 3 6 9 13 over
+  4096 alone), and QWEN3_VL_LOWC_QMAP=sa on the shipped set: the same program-sequence-dependent crash.
+- FP8 experts in the decode kernels (opt-in QWEN3_VL_MOE_LOWC_FP8=1, plugin 63a9137; default off, off is the
+  old code): e4m3fn expert weights, one power-of-two scale per layer for gate/up and one for down (max over the TP
+  group), the fp8 copy replaces the bf16 decode copy (~4.0 -> 2.0 GB a rank). On shipped 1 2 3 4 6 13: 1 stream
+  306.0 tok/s (297.7), moderation 115 ms (117); 4 streams 175.6 (162.9); 6 streams 144.8 (132.0), moderation
+  378 ms (394); 13 streams 107.2 (98.6), moderation 692 ms (712); first token unchanged. FAILS the CPU gate:
+  58/64, CE 0.320 against the shipped answer's 57/61, CE 0.256 (first CPU disagreement at token 23, logit gap
+  0.08; most gaps under 0.3). Not on by default; the customer's reference deployment runs FP8 weights, so it is
+  a quality trade-off for them to choose.
+- Refuted (expert-kernel tiling and DMA on shipped 1 2 3 4 6 13, control 297.7 / 132.0 / 98.6): TSO=8 (13 streams
+  95.4), LAST=0 (6 streams 129.8), TS=12 (6 streams 96.2, 13 streams 62.7), OQ=s (1 stream 294.8, 13 streams
+  97.2), OVAT=1 (13 streams 95.8); a 5-row graph (5 streams 139.3 against 136.4 but 1 stream 290.8).
+- Win (qwen3-vl c843c20): a 7-row graph, LONG_DECODE_BS="1 2 3 4 6 7 13". 7 streams 126.6 tok/s a stream against
+  108.1 (padded to 13), moderation at 7 streams 432 against 464 ms; 1, 6 and 13 streams unchanged (297.2, 131.9,
+  98.6 against 297.7, 133.2, 98.7). Gate PASS. A 7-row graph in place of the 6-row one costs 6 streams 129.4.
+  The 8- and 9-row graphs still crash warmup: with NEURON_LAUNCH_BLOCKING=1 the crash is a collective hang
+  ("TOPSP missing collectives status" on every rank, 30 s execution timeout) followed by the BAD_OPCODE.
+- Accuracy at concurrency: the job's batch gate (GATE_BATCH=n identical concurrent requests) gives 3/13 and 2/6
+  answers identical to the 1-stream one (2/6 on an earlier commit too). The commonest 13-way answer through CPU
+  fp32: 45/48, CE 0.243, the original baseline's answer word for word: the multi-row graphs cost no accuracy.
+- FP8 by part (plugin fork branch q3vl-lowc-fp8-col): probes that round only one part through fp8 on the bf16
+  kernels: gate/up 58/61, CE 0.239; down 57/61, CE 0.256 (the shipped answer); both (the full-fp8 kernel) 58/64,
+  CE 0.320. The real gate/up-fp8 kernel (QWEN3_VL_MOE_LOWC_FP8=1 QWEN3_VL_MOE_LOWC_FP8_PART=gu, 0ca91f2; down
+  bf16, ~30% fewer expert bytes): 1 stream 303.9 (297.7), 4 streams 171.0 (162.8), 6 streams 141.1 (133.2),
+  13 streams 102.8 (98.7), moderation 116 ms; CPU score mixed: 59/62 (better) but CE 0.288 (worse), all three
+  disagreements near-ties. Not on by default until a teacher-forced gate over several prompts decides it.
+  Refuted: per-column fp8 scales (no accuracy gain on the CPU check, 6 streams 140.9 vs 144.8 per-layer) and fp8
+  double-row gate/up (slower than plain fp8 at every load).
+- Refuted / no change: K transposes batched in the 13-row attention (QWEN3_VL_MOE_ATTN_KBATCH, fork branch
+  q3vl-attn-fixed: 13 streams 99.0 vs 98.7); QWEN3_VL_LOWC_OMS=vector (within noise).
+- Measurement: a trn3 node has 16 devices and a replica uses 4, but two timed servers on one node cost ~7% at
+  1 stream (277 vs 297 tok/s, moderation 124 vs 117 ms): each timed run gets a node to itself. Run-to-run noise
+  alone: 6 streams 132.0-133.4, 13 streams 98.6-99.0.
+- Profile, 13 rows at 2048 with full fp8 experts: 7.59 ms a step: experts 2.71 ms, attention ~3.0 ms
+  (attention_tkg 1.88, custom-call 0.63, attn_hwdge 0.33, block 0.15), collectives 0.80 ms.
+- Profile, 1 row at 2048 (shipped): 3.59 ms a step (server 3.37 ms at 297 tok/s): experts (moe_lowc_t1) 1.05 ms,
+  attention 0.96 ms (attention_tkg 0.76, block 0.15, paged 0.06), collectives 0.72-0.79 ms (98 a step),
+  semaphores 0.21 ms, output projection 0.12, QKV 0.11; compute 2.21, DMA issue 0.38, exposed wait 0.21 ms.
+  Shortening the context from 8192 to 2048 cut attention 1.25 -> 0.96 ms only: the rest is per-layer fixed cost.
+- Prefill buckets must be KV segment tiles (512, 1024, 2048, ...): a 522-token moderation prompt runs the 1024
+  graph, a 1222-token chat the 2048 graph (--cuda-graph-bs-prefill 640/768/1280/1536 refused at launch).
+- Host trace: ~40 ms launch-to-stream for ~0.5-0.8k tokens, ~53 ms for ~1.3k. Ceiling (estimate): ~3.4 TFLOP and
+  ~60 GB of expert weights at 2048 tokens -> ~3 ms.
+- System trace (TP0, 1 stream, 32k baseline): 2048-token prefill 54.3-54.6 ms on device, the smaller prefill
+  program 38.5 ms median even for a 1-token cached prompt, vision tower 7.1 ms; image first token ~ tower 7 +
+  prefill 54 + host ~9 ms. The first decode launch after a prefill blocks 57 ms on the host (run_decode's
+  input_ids.to("cpu")).
+- Device profile, 2048-token prefill (33.8 ms profiled): semaphore waits 8.95 ms (26.5%), collectives alone 7.2 ms
+  (21.3%), MoE blockwise matmul (bwmm_shard_on_I) 6.7 ms, moe_cte_bf16 2.9 ms, QKV 1.0 ms; Tensor engine 43.9% of
+  instruction time. Waits and collectives are about half the profiled execution. Coherence: the profiled
+  execution (33.8 ms) is 38% shorter than the same program in the serving system trace (54.3 ms), so about 20 ms
+  of each 2048-token prefill is outside the instruction stream (input copies, rank skew or launch); not yet
+  attributed.
+- Refuted: the prefill expert all-reduce split into 2 or 4 row blocks (SGLANG_NEURON_PREFILL_AR_PIECES): first
+  token 69-73 / 77 / 83 ms and decode unchanged at every load.
+

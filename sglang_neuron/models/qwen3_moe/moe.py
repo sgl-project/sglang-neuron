@@ -55,10 +55,13 @@ class SparseMoE(nn.Module):
             return torch.zeros((1, 1), dtype=torch.int32, device=self.gate_up_weight.device)
         return self.ep_group.rank_in_group_tensor.reshape(1, 1).to(torch.int32)
 
+    def router_logits(self, x):
+        return x @ self.router_weight.t()
+
     def forward(self, x, real=None):
         """The block's output for x [T, H]. ``real`` [T] bool marks a prefill chunk's real tokens: moe_cte maps
         only those (ops/moe/moe_cte_bf16.moe_experts_blockwise). The decode ignores it."""
-        probs = F.softmax((x @ self.router_weight.t()).float(), dim=-1)
+        probs = F.softmax(self.router_logits(x).float(), dim=-1)
         weights, experts = torch.topk(probs, self.top_k, dim=-1)
         if self.norm_topk_prob:
             weights = weights / weights.sum(dim=-1, keepdim=True)

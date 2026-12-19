@@ -1,0 +1,682 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen3VLMoeForConditionalGeneration (Qwen3-VL-30B-A3B), text only: the host builds Qwen3-MoE's graphs
+(models/qwen3_moe) over the checkpoint's language model and reads none of the vision tower's weights, so a launch takes
+--language-model-only, which makes SGLang refuse image and video input.
+
+The language model is Qwen3-MoE's: the same layers, GQA with the QK norm, a softmax top-k router over SiLU experts.
+Two things differ in the checkpoint:
+- its keys sit under ``model.language_model.`` (``lm_head.weight`` stays at the top);
+- each layer stores its experts fused: ``mlp.experts.gate_up_proj`` [E, H, 2I] (gate columns first) and
+  ``mlp.experts.down_proj`` [E, I, H], against Qwen3-MoE's per-expert ``[I, H]`` / ``[H, I]`` linears.
+The RoPE is an interleaved M-RoPE; for text the three position ids are equal, so it is plain RoPE at rope_theta.
+
+Image input (a launch without --language-model-only): SGLang's Qwen3-VL processor turns each image into patches and
+its prompt's image tokens into hash pad values, and computes the 3-axis M-RoPE positions. Here a vision graph of its
+own (vision.py) turns the image into its token rows and three deepstack features; the prefill graph embeds the chunk's
+text tokens, takes the image rows at the image tokens, rotates by the M-RoPE positions, and adds deepstack feature i
+after decoder layer i (i < 3), as SGLang's Qwen3-VL-MoE does. A decode rotates each row by its position plus the
+request's M-RoPE delta (equal on the three axes, so plain RoPE at the shifted position) and keeps the KV positions."""
+
+import copy
+import os
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from sglang_neuron.model_executor.graph_runner import NeuronModelRuntime
+from sglang_neuron.models.qwen3_moe.moe import SparseMoE
+from sglang_neuron.models.qwen3_moe.sglang_model import Qwen3MoeForCausalLM, Qwen3MoeGraph, qwen3_moe_config
+from sglang_neuron.models.transformer.config import DTYPE, TransformerConfig
+from sglang_neuron.models.transformer.model import RotaryEmbedding, TransformerForCausalLM
+from sglang_neuron.parallel import groups
+from sglang_neuron.parallel.state import STATE
+from sglang_neuron.utils.weight_loader import SafetensorsWeightLoader, set_weight_loader
+
+ARCHITECTURE = "Qwen3VLMoeForConditionalGeneration"
+SRC = "model.language_model."
+
+
+def decoder_config(config):
+    """The language model's config the runtime reads (layers, heads, experts): a Hugging Face config's text_config,
+    carrying the checkpoint path the host loads from and the dtype; a flat config as it is."""
+    text = getattr(config, "text_config", None)
+    if text is None:
+        return config
+    text = copy.copy(text)
+    text._name_or_path = getattr(config, "_name_or_path", "") or getattr(text, "_name_or_path", "")
+    for name in ("dtype", "torch_dtype"):
+        if getattr(text, name, None) is None and getattr(config, name, None) is not None:
+            setattr(text, name, getattr(config, name))
+    # the top level carries the checkpoint's value; text_config's is the class default (True), not the checkpoint's
+    text.tie_word_embeddings = bool(getattr(config, "tie_word_embeddings", False))
+    return text
+
+
+def _checkpoint_key(key: str) -> str:
+    return SRC + key[len("model."):] if key.startswith("model.") else key
+
+
+# opt-in: decode experts in moe_tkg's selective mode (models/qwen3_vl_moe/selective.py); needs --ep-size 1
+SELECTIVE_ENV = "QWEN3_VL_MOE_SELECTIVE_DECODE"
+# opt-in on top of it: the decode's post-attention RMSNorm, router and routed experts in one moe_block_tkg call
+FUSED_ENV = "QWEN3_VL_MOE_FUSED_DECODE"
+# opt-in: the prefill runs whole experts, 128 / TP of them per rank, with the hybrid kernel's loop over only the blocks
+# the routing filled (ops/moe/moe_cte_bf16.moe_experts_hybrid), from a second copy of the experts in that layout
+# (+1/TP of the experts' bytes per rank); the decode keeps its TP-sharded experts
+EP_PREFILL_ENV = "QWEN3_VL_MOE_EP_PREFILL"
+# opt-in on top of the fused decode: decode buckets of QWEN3_VL_MOE_LOWC_MIN_TOKENS (default 8) to 16 tokens run
+# moe_lowc_bf16 (each distinct expert loaded once for all tokens) instead of moe_block_tkg, from a packed copy of the
+# decode experts (+1.08x their bytes per rank); smaller buckets keep moe_block_tkg
+LOWC_ENV = "QWEN3_VL_MOE_LOWC_DECODE"
+LOWC_MIN_ENV = "QWEN3_VL_MOE_LOWC_MIN_TOKENS"
+# QWEN3_VL_MOE_LOWC_MAX_TOKENS (default 16): the largest decode bucket that runs moe_lowc_bf16; larger buckets keep
+# moe_block_tkg (e.g. 8: a 13-row bucket on moe_block_tkg, the 1- to 8-row buckets on moe_lowc)
+LOWC_MAX_ENV = "QWEN3_VL_MOE_LOWC_MAX_TOKENS"
+# opt-in on top of it: the 1-token bucket runs moe_lowc_t1 (same weights; laid out for one token)
+LOWC_T1_ENV = "QWEN3_VL_MOE_LOWC_T1"
+# opt-in on top of it: the decode's packed experts as float8_e4m3fn (half the bytes), one power-of-two scale per layer
+# for gate/up and one for down, the max over the TP group (trace-time constants, the same on every rank); the gate/up
+# scale goes into the silu, the rest rides on the routing weights. Changes the model's numbers. The packed fp8 copy
+# replaces the bf16 one (the prefill reads neither) unless QWEN3_VL_MOE_LOWC_FP8_MIN_T (default 1) leaves a lowc bucket
+# below it on bf16, which then keeps both copies. QWEN3_VL_MOE_LOWC_FP8_DOUBLE_ROW=1 (read by the kernels): gate/up
+# in the Tensor Engine's fp8 double-row mode, x cast to fp8.
+LOWC_FP8_ENV = "QWEN3_VL_MOE_LOWC_FP8"
+LOWC_FP8_MIN_T_ENV = "QWEN3_VL_MOE_LOWC_FP8_MIN_T"
+
+
+# QWEN3_VL_VISION_TP=<n>: the vision tower runs tensor-parallel over groups of n consecutive ranks (n = 4: the four
+# logical cores of one trn3 device, so the tower's all-reduces stay on the device), each group computing the image
+# whole; unset: over the whole attention TP group
+VISION_TP_ENV = "QWEN3_VL_VISION_TP"
+# QWEN3_VL_SPLICE_MATMUL=0: the prefill takes its image rows by index_select (the gather) instead of a one-hot matmul
+SPLICE_MATMUL_ENV = "QWEN3_VL_SPLICE_MATMUL"
+# QWEN3_VL_PREFILL_NORM_RES=1: the image prefill's norms and residual adds in nkilib's rmsnorm_residual_prefill (one
+# rounding of the norm instead of two; not bit-identical)
+NORM_RES_ENV = "QWEN3_VL_PREFILL_NORM_RES"
+# QWEN3_VL_PREFILL_SP=1: the image prefill's residual stream row-sharded over the attention TP group: each attention
+# and MoE all-reduce becomes a reduce-scatter, the norms and residual adds run on this rank's rows, and an all-gather
+# hands the normed rows to the next attention or MoE (the same bytes as the all-reduce; the sums can round in another
+# order, so not bit-identical)
+PREFILL_SP_ENV = "QWEN3_VL_PREFILL_SP"
+
+
+def vision_group(full):
+    import torch.distributed as dist
+
+    n = int(os.environ.get(VISION_TP_ENV, "0") or 0)
+    if not n or not dist.is_initialized():
+        return full
+    ranks = dist.get_process_group_ranks(full)
+    if n >= len(ranks) or len(ranks) % n:
+        raise ValueError(f"{VISION_TP_ENV}={n} must divide the attention TP size {len(ranks)} and be smaller")
+    mine = None
+    for g in range(len(ranks) // n):
+        # every rank creates every group, in the same order
+        pg = dist.new_group(ranks=ranks[g * n:(g + 1) * n])
+        if dist.get_rank() in ranks[g * n:(g + 1) * n]:
+            mine = pg
+    return mine
+
+
+class FusedExpertsMoE(SparseMoE):
+    """Qwen3-MoE's block, its expert weights read from the fused checkpoint tensors; with QWEN3_VL_MOE_SELECTIVE_DECODE=1
+    the decode reads only each token's top-k experts."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.selective = os.environ.get(SELECTIVE_ENV, "0") == "1" and not self.prefill
+        if self.selective and STATE.ep_degree != 1:
+            raise ValueError(f"{SELECTIVE_ENV}=1 reads experts by their global index, so every expert must be local: "
+                             f"launch with --ep-size 1 (got {STATE.ep_degree})")
+        local, _, _, rows = self.gate_up_weight.shape
+        expert_tp = self.attn_tp_group.world_size // STATE.ep_degree
+        if self.ep_group is None:
+            expert_tp_rank = self.attn_tp_group.rank_in_group
+        else:
+            expert_tp_rank = groups.get_neuron_ep_tp_group().rank_in_group if expert_tp > 1 else 0
+        lo, intermediate = self.local_experts.start, rows * expert_tp
+        cols = slice(expert_tp_rank * rows, (expert_tp_rank + 1) * rows)
+        up = slice(intermediate + cols.start, intermediate + cols.stop)
+        experts = slice(lo, lo + local)
+
+        def gate_up(slices: list, rank: int):
+            # [E, H, 2I] -> this rank's experts and rows: [E_local, H, 2, I / expert_tp]
+            return torch.stack([slices[0][experts, :, cols], slices[0][experts, :, up]], dim=2)
+
+        def down(slices: list, rank: int):
+            # [E, I, H] -> [E_local, I / expert_tp, H]
+            return slices[0][experts, cols, :]
+
+        set_weight_loader(self.gate_up_weight, SafetensorsWeightLoader(transform=gate_up))
+        set_weight_loader(self.down_weight, SafetensorsWeightLoader(transform=down))
+        # both graphs declare the packed copy (they share one device copy of the weights); only the decode reads it
+        self.lowc = os.environ.get(FUSED_ENV, "0") == "1" and os.environ.get(LOWC_ENV, "0") == "1"
+        self.lowc_fp8 = self.lowc and os.environ.get(LOWC_FP8_ENV, "0") == "1"
+        if self.lowc:
+            from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import pack_expert_weights, quantize_packed_fp8
+
+            _, hidden, _, _ = self.gate_up_weight.shape
+            width = hidden // 128 * 2 * rows + hidden // 2
+            # the bf16 copy only when some lowc bucket runs on it (below QWEN3_VL_MOE_LOWC_FP8_MIN_T rows)
+            fp8_min = int(os.environ.get(LOWC_FP8_MIN_T_ENV, "1"))
+            if not self.lowc_fp8 or fp8_min > int(os.environ.get(LOWC_MIN_ENV, "8")):
+                self.lowc_weight = nn.Parameter(torch.empty(local, 128, width, dtype=self.gate_up_weight.dtype))
+                set_weight_loader(self.lowc_weight, SafetensorsWeightLoader(
+                    transform=lambda sl, rank: pack_expert_weights(gate_up([sl[0]], rank), down([sl[1]], rank))))
+            if self.lowc_fp8:
+                self.lowc_fp8_gu_cols = hidden // 128 * 2 * rows
+
+                def packed_fp8(sl, rank):
+                    # this rank's scales; load_weights raises them to the TP group's max (finalize_lowc_fp8)
+                    q, self.lowc_fp8_local = quantize_packed_fp8(
+                        pack_expert_weights(gate_up([sl[0]], rank), down([sl[1]], rank)), self.lowc_fp8_gu_cols)
+                    return q
+
+                self.lowc_weight_fp8 = nn.Parameter(torch.empty(local, 128, width, dtype=torch.float8_e4m3fn),
+                                                    requires_grad=False)
+                set_weight_loader(self.lowc_weight_fp8, SafetensorsWeightLoader(transform=packed_fp8))
+        self.ep_prefill = os.environ.get(EP_PREFILL_ENV, "0") == "1"
+        if self.ep_prefill:
+            self._init_ep_prefill(hidden=self.gate_up_weight.shape[1], intermediate=intermediate)
+        self.router_t = os.environ.get(FUSED_ENV, "0") == "1"
+        if self.router_t:
+            # the fused decode kernel takes the router as [H, E]: store it so in both graphs (they share one device
+            # copy), instead of transposing it on every decode step
+            e, h = self.router_weight.shape
+            self.router_weight = nn.Parameter(torch.empty(h, e, dtype=self.router_weight.dtype))
+            set_weight_loader(self.router_weight, SafetensorsWeightLoader(transform=lambda s, rank: s[0][:].t().contiguous()))
+
+    def _init_ep_prefill(self, *, hidden: int, intermediate: int) -> None:
+        """The prefill's experts: rank r of the attention TP holds experts [r * E / TP, (r + 1) * E / TP) whole.
+        Both graphs declare them, so the decode shares the prefill's device copy (models.host.share_weights)."""
+        tp = self.attn_tp_group.world_size
+        if STATE.ep_degree != 1 or self.num_experts % tp:
+            raise ValueError(f"{EP_PREFILL_ENV}=1 splits the {self.num_experts} experts over the attention TP of {tp} "
+                             f"and needs --ep-size 1 (got {STATE.ep_degree})")
+        self.ep_local = self.num_experts // tp
+        lo = self.attn_tp_group.rank_in_group * self.ep_local
+        mine = slice(lo, lo + self.ep_local)
+        self.gate_up_ep = nn.Parameter(torch.empty(self.ep_local, hidden, 2, intermediate, dtype=DTYPE))
+        self.down_ep = nn.Parameter(torch.empty(self.ep_local, intermediate, hidden, dtype=DTYPE))
+        # [E, H, 2I] -> [E / TP, H, 2, I]; [E, I, H] -> [E / TP, I, H]
+        set_weight_loader(self.gate_up_ep, SafetensorsWeightLoader(transform=lambda sl, rank: torch.stack(
+            [sl[0][mine, :, :intermediate], sl[0][mine, :, intermediate:]], dim=2)))
+        set_weight_loader(self.down_ep, SafetensorsWeightLoader(transform=lambda sl, rank: sl[0][mine]))
+
+    def _ep_prefill_forward(self, x, real):
+        from sglang_neuron.ops.moe.moe_cte_bf16 import moe_experts_hybrid
+        from sglang_neuron.parallel import collectives as neuron_collectives
+
+        probs = F.softmax(self.router_logits(x).float(), dim=-1)
+        weights, experts = torch.topk(probs, self.top_k, dim=-1)
+        if self.norm_topk_prob:
+            weights = weights / weights.sum(dim=-1, keepdim=True)
+        # this rank's experts, offset by the rank tensor so that every rank traces one graph
+        local = (torch.arange(self.ep_local, device=x.device, dtype=torch.int32)
+                 + self.attn_tp_group.rank_in_group_tensor.reshape(1).to(torch.int32) * self.ep_local)
+        # [T, ep_local] affinities of this rank's experts by compare and multiply: a scatter into [T, E] lowers to
+        # per-element indirect DMAs (~200 us a layer at 2048 tokens). Exact: one top-k slot at most matches an expert
+        hit = experts.to(torch.int32).unsqueeze(-1) == local.view(1, 1, -1)  # [T, K, ep_local]
+        affinities = (hit.to(torch.float32) * weights.to(x.dtype).float().unsqueeze(-1)).sum(dim=1)
+        if real is None:
+            real = torch.ones(x.shape[0], dtype=torch.bool, device=x.device)
+        out = moe_experts_hybrid(x, gate_up=self.gate_up_ep, down=self.down_ep,
+                                 affinities=affinities, top_k=self.top_k, padding_mask=real)
+        return neuron_collectives.all_reduce_split(self.attn_tp_group, out,
+                                                   int(os.environ.get("SGLANG_NEURON_PREFILL_AR_PIECES", "1")))
+
+    def router_logits(self, x):
+        return x @ self.router_weight if self.router_t else super().router_logits(x)
+
+    def lowc_inputs(self, rows: int):
+        """(packed expert weights, fp8 scale kwargs) the lowc kernels take in a decode graph of ``rows`` rows: the fp8
+        copy (QWEN3_VL_MOE_LOWC_FP8) from QWEN3_VL_MOE_LOWC_FP8_MIN_T rows, else the bf16 one."""
+        if self.lowc_fp8 and rows >= int(os.environ.get(LOWC_FP8_MIN_T_ENV, "1")):
+            gu, dn = self.lowc_fp8_scales
+            return self.lowc_weight_fp8, {"fp8_gu_scale": gu, "fp8_dn_scale": dn}
+        return self.lowc_weight, {}
+
+    def forward(self, x, real=None):
+        if self.prefill and self.ep_prefill:
+            return self._ep_prefill_forward(x, real)
+        if not self.selective:
+            return super().forward(x, real=real)
+        from sglang_neuron.models.qwen3_vl_moe import selective
+        from sglang_neuron.models.qwen3_moe import moe as qmoe
+
+        real_kernel = qmoe.moe_experts
+        qmoe.moe_experts = selective.selective_moe_experts
+        try:
+            return super().forward(x, real=real)
+        finally:
+            qmoe.moe_experts = real_kernel
+
+    def weight_mappings(self, src: str, dst: str) -> dict:
+        return {
+            f"{dst}.router_weight": f"{src}.mlp.gate.weight",
+            f"{dst}.gate_up_weight": [f"{src}.mlp.experts.gate_up_proj"],
+            f"{dst}.down_weight": f"{src}.mlp.experts.down_proj",
+            **({f"{dst}.lowc_weight": [f"{src}.mlp.experts.gate_up_proj", f"{src}.mlp.experts.down_proj"]}
+               if hasattr(self, "lowc_weight") else {}),
+            **({f"{dst}.lowc_weight_fp8": [f"{src}.mlp.experts.gate_up_proj", f"{src}.mlp.experts.down_proj"]}
+               if self.lowc_fp8 else {}),
+            **({f"{dst}.gate_up_ep": [f"{src}.mlp.experts.gate_up_proj"],
+                f"{dst}.down_ep": f"{src}.mlp.experts.down_proj"} if self.ep_prefill else {}),
+        }
+
+
+class _NormedInput(nn.Module):
+    """Stands in for a decode layer's post-attention RMSNorm when the fused MoE kernel applies it: passes x on and
+    keeps the norm's weight, so the checkpoint mapping and the kernel's gamma both find it."""
+
+    def __init__(self, norm: nn.Module):
+        super().__init__()
+        self.weight = norm.weight
+        self.eps = getattr(norm, "eps", None) or getattr(norm, "variance_epsilon", 1e-6)
+
+    def forward(self, x):
+        return x
+
+
+class FusedBlockMoE(FusedExpertsMoE):
+    """Decode only: the layer's post-attention norm, router and routed experts in one kernel."""
+
+    norm: _NormedInput = None
+
+    def fuses_residual(self, x) -> bool:
+        """Whether this (traced) bucket's kernel also does the layer's residual add (QWEN3_VL_MOE_T1_RESID=1)."""
+        from sglang_neuron.models.qwen3_vl_moe.moe_lowc_t1 import resid_enabled
+
+        return (resid_enabled() and self.lowc and x.shape[0] == 1 and os.environ.get(LOWC_T1_ENV, "0") == "1"
+                and int(os.environ.get(LOWC_MIN_ENV, "8")) <= 1 and self.top_k == 8 and self.norm_topk_prob)
+
+    def residual_forward(self, x, h):
+        """(all-reduced block output, x + h): the kernel adds the residual h itself (fuses_residual). With
+        QWEN3_VL_MOE_T1_AR=1 at LNC2: (None, the layer's output), the kernel doing the all-reduce and the add too."""
+        from sglang_neuron.backend.stack import wrap_nki
+        from sglang_neuron.models.qwen3_vl_moe.moe_lowc_t1 import moe_lowc_t1
+        from sglang_neuron.parallel import collectives as neuron_collectives
+        from sglang_neuron.utils.hardware_config import get_logical_nc_config
+
+        from sglang_neuron.models.qwen3_vl_moe.moe_lowc_t1 import ar_enabled
+
+        kernel = wrap_nki(moe_lowc_t1)[get_logical_nc_config()]
+        weight, fp8 = self.lowc_inputs(x.shape[0])
+        args = (x, self.norm.weight.reshape(1, -1), self.router_weight, weight)
+        if ar_enabled() and get_logical_nc_config() == 2 and self.attn_tp_group.world_size > 1:
+            from sglang_neuron.backend import stack
+
+            # the kernel also all-reduces over the TP group and adds the residual: (None, the layer's output)
+            mesh = tuple(tuple(r for r in cell) for cell in stack.resolve_full_mesh(self.attn_tp_group))
+            return None, kernel(*args, eps=self.norm.eps, h=h, ar_mesh=mesh, **fp8)
+        out, xs = kernel(*args, eps=self.norm.eps, h=h, **fp8)
+        red = neuron_collectives.all_reduce(self.attn_tp_group, out.to(x.dtype))
+        if red.shape[0] == 2 * x.shape[0]:  # QWEN3_VL_MOE_T1_NOX: one row a core
+            red = red[0:1] + red[1:2]
+        return red, xs
+
+    def forward(self, x, real=None):
+        from sglang_neuron.models.qwen3_vl_moe import selective
+        from sglang_neuron.parallel import collectives as neuron_collectives
+
+        if self.lowc and int(os.environ.get(LOWC_MIN_ENV, "8")) <= x.shape[0] <= min(16, int(os.environ.get(LOWC_MAX_ENV, "16"))) \
+                and self.top_k == 8 \
+                and self.norm_topk_prob:
+            from sglang_neuron.backend.stack import wrap_nki
+            from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import moe_lowc_bf16
+            from sglang_neuron.utils.hardware_config import get_logical_nc_config
+
+            kernel = moe_lowc_bf16
+            if x.shape[0] == 1 and os.environ.get(LOWC_T1_ENV, "0") == "1":
+                from sglang_neuron.models.qwen3_vl_moe.moe_lowc_t1 import moe_lowc_t1 as kernel
+            # the bucket is static per graph: this branch is chosen when the graph is traced
+            weight, fp8 = self.lowc_inputs(x.shape[0])
+            out = wrap_nki(kernel)[get_logical_nc_config()](
+                x, self.norm.weight.reshape(1, -1), self.router_weight, weight, eps=self.norm.eps, **fp8)
+            out = out.to(x.dtype)
+            if out.shape[0] == 2 * x.shape[0]:  # QWEN3_VL_MOE_T1_NOX: one row a core, summed after the all-reduce
+                red = neuron_collectives.all_reduce(self.attn_tp_group, out)
+                return red[0:1] + red[1:2]
+        else:
+            out = selective.fused_moe_block(x, gamma=self.norm.weight, eps=self.norm.eps,
+                                            router_weight_t=self.router_weight, gate_up=self.gate_up_weight,
+                                            down=self.down_weight, top_k=self.top_k, norm_topk_prob=self.norm_topk_prob)
+        return neuron_collectives.all_reduce(self.attn_tp_group, out)
+
+
+class MRotaryEmbedding(RotaryEmbedding):
+    """Interleaved M-RoPE: frequency j of the rotary half rotates by the height position when j % 3 == 1 and
+    j < 3 * section[1], by the width position when j % 3 == 2 and j < 3 * section[2], else by the time position
+    (SGLang's apply_interleaved_rope; Qwen3-VL's mrope_section is [24, 20, 20] over 64 frequencies)."""
+
+    def __init__(self, config: TransformerConfig, section):
+        super().__init__(config)
+        half = self.inv_freq.shape[0]
+        if self.pass_through or sum(section) != half:
+            raise ValueError(f"mrope_section {list(section)} does not cover the {half} rotary frequencies")
+        axis = torch.zeros(half, dtype=torch.long)
+        axis[1:section[1] * 3:3] = 1
+        axis[2:section[2] * 3:3] = 2
+        self.register_buffer("axis", axis, persistent=False)
+
+    def forward_mrope(self, positions3):
+        """positions3 [3, T] -> [T, head_dim / 2] cos and sin in DTYPE."""
+        angles = positions3.float().index_select(0, self.axis).t() * self.inv_freq[None, :]
+        return angles.cos().to(DTYPE), angles.sin().to(DTYPE)
+
+
+def mrope_section(hf_config):
+    """The checkpoint's interleaved M-RoPE section (text_config.rope_scaling or rope_parameters)."""
+    text = getattr(hf_config, "text_config", hf_config)
+    scaling = getattr(text, "rope_scaling", None) or getattr(text, "rope_parameters", None) or {}
+    section = scaling.get("mrope_section")
+    if not section:
+        raise ValueError("Qwen3-VL-MoE image input: the checkpoint's text config has no mrope_section")
+    if not scaling.get("mrope_interleaved", False):
+        raise ValueError("Qwen3-VL-MoE image input: the graphs rotate by the interleaved M-RoPE; this checkpoint's "
+                         "mrope_interleaved is not set")
+    return [int(x) for x in section]
+
+
+# deepstack feature i is added after decoder layer i (SGLang's Qwen3-VL-MoE deepstack_embed_to_decoder_layer)
+DEEPSTACK_LAYERS = 3
+
+
+class Qwen3VLMoeTextGraph(Qwen3MoeGraph):
+    # set by the host for an image-serving launch: the prefill takes the M-RoPE positions and the image rows
+    vision = False
+
+    def __init__(self, config, moe, phase, section=None):
+        super().__init__(config, moe, phase)
+        if section is not None:
+            self.vision = True
+            self.rotary_emb = MRotaryEmbedding(config, section)
+        if phase != "prefill" and os.environ.get(FUSED_ENV, "0") == "1":
+            if os.environ.get(SELECTIVE_ENV, "0") != "1":
+                raise ValueError(f"{FUSED_ENV}=1 runs the selective kernel: set {SELECTIVE_ENV}=1 and --ep-size 1")
+            for layer in self.layers:
+                layer.mlp.__class__ = FusedBlockMoE
+                layer.post_attention_layernorm = _NormedInput(layer.post_attention_layernorm)
+                object.__setattr__(layer.mlp, "norm", layer.post_attention_layernorm)
+
+    def build_mlp(self, config: TransformerConfig, layer_idx: int) -> nn.Module:
+        return FusedExpertsMoE(hidden_size=config.hidden_size, num_experts=self.moe.num_experts, top_k=self.moe.top_k,
+                               intermediate_size=self.moe.intermediate_size, norm_topk_prob=self.moe.norm_topk_prob,
+                               prefill=self.phase == "prefill")
+
+    def hf_weight_mappings(self) -> dict:
+        return {dst: [_checkpoint_key(k) for k in src] if isinstance(src, list) else _checkpoint_key(src)
+                for dst, src in super().hf_weight_mappings().items()}
+
+    @torch.no_grad()
+    def forward(self, input_ids, positions, attn_metadata, sampling_positions, rank, rope_positions=None,
+                mrope_positions=None, vision_rows=None, vision_index=None):
+        if not self.vision:
+            return super().forward(input_ids, positions, attn_metadata, sampling_positions, rank)
+        if self.phase != "prefill":
+            return TransformerForCausalLM.forward(self, input_ids, positions, attn_metadata, sampling_positions, rank,
+                                                  rope_positions=rope_positions)
+        # Qwen3MoeGraph's prefill, with the image splice, the M-RoPE and the deepstack adds
+        real = torch.arange(positions.shape[0], device=positions.device) <= torch.argmax(positions)
+        hidden = self.embed_tokens(input_ids, scatter_tokens=False, rank=rank)
+        width = hidden.shape[-1]
+        if os.environ.get(SPLICE_MATMUL_ENV, "1") == "1":
+            # a one-hot [T, rows + 1] matmul instead of a row gather (one indirect DMA per row, ~2.5 ms at 2048
+            # tokens); exact: one 1.0 per row, fp32 accumulation
+            onehot = (vision_index.to(torch.int32).unsqueeze(-1) == torch.arange(
+                vision_rows.shape[0], device=vision_index.device, dtype=torch.int32).unsqueeze(0)).to(vision_rows.dtype)
+            image = (onehot @ vision_rows).to(hidden.dtype)  # [T, width * 4]
+        else:
+            image = vision_rows.index_select(0, vision_index.to(torch.int64)).to(hidden.dtype)  # [T, width * 4]
+        is_image = (vision_index < vision_rows.shape[0] - 1).unsqueeze(-1)
+        hidden = torch.where(is_image, image[:, :width], hidden)
+        cos, sin = self.rotary_emb.forward_mrope(mrope_positions)
+        if os.environ.get(NORM_RES_ENV, "0") == "1":
+            hidden = self._prefill_layers_norm_res(hidden, image, width, cos, sin, attn_metadata, real)
+            return self.lm_head(self.norm(hidden.index_select(0, sampling_positions)))
+        tp = self.layers[0].self_attn.attn_tp_group
+        if os.environ.get(PREFILL_SP_ENV, "0") == "1" and tp.world_size > 1 and hidden.shape[0] % tp.world_size == 0:
+            hidden = self._prefill_layers_sp(hidden, image, width, cos, sin, attn_metadata, real, tp)
+            return self.lm_head(self.norm(hidden.index_select(0, sampling_positions)))
+        for i, layer in enumerate(self.layers):
+            md = attn_metadata[layer.self_attn.name]
+            h = layer.self_attn.prefill(layer.input_layernorm(hidden), cos, sin, md)
+            hidden = hidden + h
+            h = layer.mlp(layer.post_attention_layernorm(hidden), real=real)
+            hidden = hidden + h
+            if i < DEEPSTACK_LAYERS:
+                # zero at text rows (their index reads the zero row)
+                hidden = hidden + image[:, width * (i + 1):width * (i + 2)]
+        hidden = self.norm(hidden.index_select(0, sampling_positions))
+        return self.lm_head(hidden)
+
+
+    def _prefill_layers_sp(self, hidden, image, width, cos, sin, attn_metadata, real, tp):
+        """The decoder layers with the residual stream as this rank's block of rows (PREFILL_SP_ENV): attention and the
+        MoE take the all-gathered normed rows and return their partial sums reduce-scattered to this rank's rows."""
+        from sglang_neuron.parallel import collectives as nc
+
+        rows = hidden.shape[0] // tp.world_size
+        res = groups.shard_select(hidden, 0, tp)
+        image = groups.shard_select(image, 0, tp) if DEEPSTACK_LAYERS else image
+
+        def scatter(group, tensor, pieces=1):
+            if group is not tp:
+                raise ValueError("QWEN3_VL_PREFILL_SP: a prefill all-reduce outside the attention TP group")
+            return nc.reduce_scatter(tp, tensor, dim=0)
+
+        all_reduce_split = nc.all_reduce_split
+        nc.all_reduce_split = scatter
+        try:
+            for i, layer in enumerate(self.layers):
+                xn = nc.all_gather(tp, layer.input_layernorm(res), dim=0)
+                h = layer.self_attn.prefill(xn, cos, sin, attn_metadata[layer.self_attn.name])
+                res = res + h
+                xn = nc.all_gather(tp, layer.post_attention_layernorm(res), dim=0)
+                h = layer.mlp(xn, real=real)
+                if h.shape[0] != rows:
+                    raise ValueError("QWEN3_VL_PREFILL_SP: the MoE did not reduce-scatter its output")
+                res = res + h
+                if i < DEEPSTACK_LAYERS:
+                    res = res + image[:, width * (i + 1):width * (i + 2)]
+        finally:
+            nc.all_reduce_split = all_reduce_split
+        return nc.all_gather(tp, res, dim=0)
+
+    def _prefill_layers_norm_res(self, hidden, image, width, cos, sin, attn_metadata, real):
+        """The decoder layers with nkilib's rmsnorm_residual_prefill: each residual add happens as the next norm loads
+        its input, which returns the norm and the sum. The deepstack layers keep their separate adds (the image
+        feature is added after the layer's sum), and a plain norm follows them."""
+        from sglang_neuron.ops.rmsnorm_residual_prefill import rmsnorm_residual_prefill as norm_res
+
+        def nr(x, residual, ln):
+            return norm_res(x, gamma=ln.weight, residual=residual, eps=ln.eps, unpadded_hidden_size=width)
+
+        n = len(self.layers)
+        residual = hidden
+        xn, _ = nr(hidden, None, self.layers[0].input_layernorm)
+        for i, layer in enumerate(self.layers):
+            h = layer.self_attn.prefill(xn, cos, sin, attn_metadata[layer.self_attn.name])
+            xn, residual = nr(h, residual, layer.post_attention_layernorm)
+            h = layer.mlp(xn, real=real)
+            if i < DEEPSTACK_LAYERS:
+                residual = residual + h + image[:, width * (i + 1):width * (i + 2)]
+                xn, _ = nr(residual, None, self.layers[i + 1].input_layernorm)
+            elif i + 1 < n:
+                xn, residual = nr(h, residual, self.layers[i + 1].input_layernorm)
+            else:
+                residual = residual + h
+        return residual
+
+
+class Qwen3VLRuntime(NeuronModelRuntime):
+    """The platform runtime of an image-serving launch: a prefill first runs the request's image through the vision
+    graph (once per image; a later chunk of the prompt reuses its rows) and adds the chunk's M-RoPE positions and image
+    row index; a decode adds each row's RoPE position (SGLang's M-RoPE decode position)."""
+
+    def run_prefill(self, fb, md, bucket=None, pp_proxy=None):
+        from sglang_neuron.models.qwen3_vl_moe import vision
+
+        n = int(md.num_tokens)
+        if not hasattr(self.sgl_model.vision, "serving_capture"):
+            self.sgl_model.vision.serving_capture = self._decode_serving_capture("vision")
+        mm = (getattr(fb, "mm_inputs", None) or [None])[0]
+        md.vl_rows, md.vl_index = vision.chunk_vision_inputs(self.sgl_model.vision, mm,
+                                                             md.positions[:n].to("cpu", torch.long))
+        mrope = getattr(fb, "mrope_positions", None)
+        md.vl_mrope = (mrope.to("cpu", torch.long)[:, :n] if mrope is not None
+                       else md.positions[:n].to("cpu", torch.long).unsqueeze(0).expand(3, -1))
+        return super().run_prefill(fb, md, bucket, pp_proxy=pp_proxy)
+
+    def run_decode(self, fb, md, bucket, context=None, pp_proxy=None):
+        mrope = getattr(fb, "mrope_positions", None)
+        n = int(md.batch_size)
+        md.vl_rope = mrope[0].to("cpu", torch.long)[:n] if mrope is not None else None
+        return super().run_decode(fb, md, bucket, context, pp_proxy=pp_proxy)
+
+    def build_model_inputs(self, md, token_ids, bucket, temperatures=None, token_plan=None, seeds=None, filters=None,
+                           *, context=None) -> dict:
+        from sglang_neuron.backend.device_io import upload_many
+        from sglang_neuron.model_executor.runtime_init import neuron_device
+
+        # an image token's id is SGLang's hash pad value, past the vocabulary: embed id 0 (the graph replaces its row)
+        vocab = self.sgl_model.model_graph.config.vocab_size
+        token_ids = torch.where((token_ids < 0) | (token_ids >= vocab), torch.zeros_like(token_ids), token_ids)
+        out = super().build_model_inputs(md, token_ids, bucket, temperatures, token_plan, seeds, filters,
+                                         context=context)
+        n = int(md.num_tokens) if md.is_prefill else int(md.batch_size)
+        positions = md.positions[:n].to("cpu", torch.long)
+        encoder = self.sgl_model.vision
+        if md.is_prefill:
+            T = bucket
+            mrope = getattr(md, "vl_mrope", None)
+            if mrope is None:  # warm-up or an idle rank: text positions
+                mrope = positions.unsqueeze(0).expand(3, -1)
+            mrope_t = torch.empty((3, T), dtype=torch.long)
+            mrope_t[:, :n] = mrope
+            mrope_t[:, n:] = mrope[:, n - 1:n] if n else 0
+            index = torch.full((T,), encoder.rows, dtype=torch.int32)
+            chunk_index = getattr(md, "vl_index", None)
+            if chunk_index is not None:
+                index[:n] = chunk_index
+            rows = getattr(md, "vl_rows", None)
+            mrope_d, index_d = upload_many([mrope_t, index], neuron_device())
+            out.update(mrope_positions=mrope_d, vision_rows=encoder.zeros() if rows is None else rows,
+                       vision_index=index_d)
+        elif "rope_positions" not in out:
+            (out["rope_positions"],) = upload_many([self._decode_rope(md, bucket, n)], neuron_device())
+        return out
+
+    def _decode_rope(self, md, bucket, n):
+        """A decode's RoPE positions padded to the bucket: SGLang's M-RoPE-shifted position, else the text position."""
+        rope = torch.zeros(bucket, dtype=torch.long)
+        shifted = getattr(md, "vl_rope", None)
+        rope[:n] = md.positions[:n].to("cpu", torch.long) if shifted is None else shifted
+        return rope
+
+    def decode_extra_hosts(self, md, bucket, n):
+        # QWEN3_VL_ROPE_ONE_UPLOAD=1: the decode's RoPE positions go up with the step's other inputs (one upload_many
+        # a step, not two)
+        if os.environ.get("QWEN3_VL_ROPE_ONE_UPLOAD", "0") != "1":
+            return {}
+        return {"rope_positions": self._decode_rope(md, bucket, n)}
+
+    def warmup_all(self):
+        super().warmup_all()
+        if self.graphs == "prefill":
+            self.sgl_model.vision.compile(self.compiler_args)
+            from sglang_neuron.models.qwen3_vl_moe import vision
+
+            if os.environ.get(vision.EARLY_ENV, "0") == "1":
+                self.sgl_model.vision.install_early()
+
+
+def finalize_lowc_fp8(graphs: dict) -> None:
+    """QWEN3_VL_MOE_LOWC_FP8: each layer's two fp8 scales become the max over the attention TP group (one all-reduce of
+    every layer's), so every rank traces the same constants; a rank whose own scale was smaller rescales its fp8 copy
+    (powers of two: exact except where values drop below e4m3fn's smallest normal). The graphs of one host share the
+    copy; every one of their MoE modules gets the scales."""
+    import logging
+
+    import torch.distributed as dist
+
+    from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import requantize_packed_fp8
+
+    by_name = {}
+    for graph in graphs.values():
+        for name, module in graph.named_modules():
+            if isinstance(module, FusedExpertsMoE) and module.lowc_fp8:
+                by_name.setdefault(name, []).append(module)
+    if not by_name:
+        raise ValueError(f"{LOWC_FP8_ENV}=1 needs the lowc decode ({FUSED_ENV}=1, {LOWC_ENV}=1)")
+    names = sorted(by_name)  # the same order on every rank
+    local = []
+    for name in names:
+        found = [m.lowc_fp8_local for m in by_name[name] if hasattr(m, "lowc_fp8_local")]
+        if not found:
+            raise RuntimeError(f"{LOWC_FP8_ENV}: no fp8 scales were made for {name} (its packed copy did not load)")
+        local.append(found[0])
+    scales = torch.tensor(local, dtype=torch.float64)
+    group = by_name[names[0]][0].attn_tp_group
+    if dist.is_initialized() and group.world_size > 1:
+        dist.all_reduce(scales, op=dist.ReduceOp.MAX, group=group.cpu_group)
+    rescaled = 0
+    for name, mine, (gu, dn) in zip(names, local, scales.tolist()):
+        modules = by_name[name]
+        if (gu, dn) != tuple(mine):
+            p = modules[0].lowc_weight_fp8
+            q = requantize_packed_fp8(p.detach().to("cpu"), modules[0].lowc_fp8_gu_cols, mine, (gu, dn))
+            new = nn.Parameter(q.to(p.device), requires_grad=False)
+            for m in modules:
+                m._parameters["lowc_weight_fp8"] = new
+            rescaled += 1
+        for m in modules:
+            m.lowc_fp8_scales = (gu, dn)
+    logging.getLogger(__name__).info("%s=1: fp8 packed experts in %d MoE layers (%d rescaled to the TP group's "
+                                     "scales), first layer's scales %s", LOWC_FP8_ENV, len(names), rescaled,
+                                     scales[0].tolist())
+
+
+class Qwen3VLMoeForConditionalGeneration(Qwen3MoeForCausalLM):
+    name = "Qwen3-VL-MoE"
+
+    def __init__(self, config, quant_config=None, prefix: str = "", **kwargs):
+        # --language-model-only: the text graphs alone; otherwise the vision graph and the image-taking prefill too
+        self.serves_images = not getattr(config, "language_model_only", False)
+        self._section = mrope_section(config) if self.serves_images else None
+        self._full_config = config
+        super().__init__(decoder_config(config), quant_config, prefix, **kwargs)
+        self.vision = None
+        if self.serves_images:
+            from sglang_neuron.models.qwen3_vl_moe.vision import VisionEncoder
+
+            self.vision = VisionEncoder(config, vision_group(groups.get_neuron_attn_tp_group().device_group))
+
+    @property
+    def runtime_class(self):
+        return Qwen3VLRuntime if self.serves_images else None
+
+    def build_graph(self, phase: str, config) -> nn.Module:
+        return Qwen3VLMoeTextGraph(*qwen3_moe_config(config), phase, section=self._section)
+
+    def load_weights(self, weights):
+        super().load_weights(weights)
+        if os.environ.get(LOWC_FP8_ENV, "0") == "1":
+            finalize_lowc_fp8(self.model_graphs)
+        if self.vision is not None:
+            from sglang_neuron.model_executor.runtime_init import neuron_device
+
+            self.vision.load(self.hf_config._name_or_path, neuron_device())
+
+    def pad_input_ids(self, input_ids, mm_inputs):
+        """SGLang's Qwen3-VL padding: each image's tokens become its hash pad value (the radix tree keys images by
+        content), which the runtime embeds as id 0 and the prefill graph replaces with the image's rows."""
+        from sglang.srt.managers.mm_utils import pad_mm_tokens
+
+        if mm_inputs and mm_inputs.mm_items and not self.serves_images:
+            raise ValueError(f"{ARCHITECTURE} was launched with --language-model-only and takes no image input")
+        return pad_mm_tokens(input_ids, mm_inputs)
+
+
+EntryClass = [Qwen3VLMoeForConditionalGeneration]

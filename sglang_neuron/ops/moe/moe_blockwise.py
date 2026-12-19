@@ -35,6 +35,12 @@ def build_blockwise_mapping(expert_affinities: Tensor, *, num_local_experts: int
     selected = ((expert_affinities != 0) & padding_mask.to(torch.bool).unsqueeze(1)).to(torch.float32)
     chunk = min(tokens, _MAX_CHUNK)
     f_len = min(128, tokens // 16)
+    if tokens % 512 == 0 and not (block_size % f_len == 0 and tokens % f_len == 0 and (tokens // f_len) % 16 == 0):
+        # a bucket of a multiple of 512 tokens whose default row length misses the kernels' limits (1536: 96 slots):
+        # the longest power-of-two row that fits, so the mapping stays on the kernels (the same mapping, another
+        # row length) rather than the torch path's scatter. The supported buckets keep their row length.
+        f_len = next((f for f in (64, 32, 16) if block_size % f == 0 and tokens % f == 0 and (tokens // f) % 16 == 0),
+                     f_len)
     sharded = tp_degree > 1 and num_local_experts % tp_degree == 0
     experts_per_rank = num_local_experts // tp_degree if sharded else num_local_experts
     num_blocks = _num_blocks(tokens, num_experts_per_token, num_local_experts, block_size)

@@ -300,6 +300,7 @@ def giga_decode_layout(server_args, role: str, model_has_giga_decode: bool, dp: 
 
 
 HBM_TAIL_GUARD_ENV = "SGLANG_NEURON_HBM_TAIL_GUARD"
+REQUEST_BROADCAST_SHM_ENV = "SGLANG_NEURON_REQUEST_BROADCAST_SHM"
 
 
 def _hbm_tail_guard(environ=os.environ) -> bool:
@@ -455,6 +456,8 @@ def resolve(server_args, prefill_holds_prior: bool = False, model_has_giga_decod
       sglang_patches.chunk_keyed_tree.validate_launch checked first; it keeps recurrent-state checkpoints for a model
       that declares them (``chunk_state_checkpoints``). --radix-cache-backend kimi-prompt selects the Kimi-K3 prompt
       cache (``kimi_prompt_cache``, sglang_patches.kimi_prompt.validate_launch checked first).
+    * SGLANG_NEURON_REQUEST_BROADCAST_SHM=1 (opt-in) hands the requests over the message queue in every role, not only
+      on a decode (an aggregated server's image request carries its pixels: every rank reads them at once).
     * SGLANG_NEURON_HBM_TAIL_GUARD=1 (opt-in, on the device only) holds the top of the HBM small-allocation arena from
       the runtime start (backend.hbm_tail_guard).
     * Compute ahead on a pipelined PD prefill of a model whose catalog entry declares it (``model_computes_ahead``,
@@ -501,7 +504,8 @@ def resolve(server_args, prefill_holds_prior: bool = False, model_has_giga_decod
         node_local_poll_shm=decode,
         # the shared-memory broadcast hands the whole TP group the leader's requests, which under DP attention only the
         # DP identity's fence may do (each DP group has its own requests)
-        request_broadcast_shm=decode and (dp_identity or sglang_tree.attention_dp_size(server_args) == 1),
+        request_broadcast_shm=((decode or os.environ.get(REQUEST_BROADCAST_SHM_ENV, "0") == "1")
+                               and (dp_identity or sglang_tree.attention_dp_size(server_args) == 1)),
         dp_identity=dp_identity,
         detokenizer_sender_rank1=not sender_blockers,
         giga_decode=giga_decode,
