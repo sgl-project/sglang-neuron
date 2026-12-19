@@ -392,3 +392,11 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   QWEN3_VL_MOE_ATTN_BSHARD_PAD=1): attention alone 68.7 -> 55.0 us a layer at 13 rows and 49.0 -> 39.6 at 7, but
   serving 7 streams 131.0 / 131.1 (about 138) and 13 streams 103.9 / 103.9 (107.2): the context split overlaps the
   rest of the layer and the row split does not (hypothesis, not profiled).
+- Refuted: on-demand expert overflow tiles at 13 rows (fork branch q3vl-lowc-ovfdyn 9d79378,
+  QWEN3_VL_LOWC_OVF_DYN=1, overflow tiles in a runtime loop only when routing is wider than the main tiles). The
+  13-row step's experts track distinct experts (about 40 at 6 rows, 71 at 13; gate/up 355 -> 645 us, down 162 ->
+  369 us), and the 3 overflow tiles a layer always run (buffer clear 132 us, GpSimd load issue 86 us). Capping slots
+  at 40 a core, as a measurement only, gave 13 streams 110.9 / 110.8 (108.2), so the tiles cost about 2.5%. But the
+  loop's barriers cost more than the skipped tiles: 1 / 6 / 7 / 13 streams 305.5 or 296.1 / 152 / 128 / 103.6
+  (306 / 154.2 / 140.1 / 108.2); one run died at 13 streams with a device execution error on every rank. The
+  13-row attention custom-call is about 1.3 ms of Sync-engine waits, 0.31 ms GpSimd work and 0.26 ms GpSimd waits.
