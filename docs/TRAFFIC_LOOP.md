@@ -544,3 +544,36 @@ compile. SGLANG_NEURON_SAMPLED_DECODE_O2 (fork branch q3vl-sampled-o2 1a583c3): 
   c moderation calls at once and does not describe this traffic. The gap now sits on the chat side: every 522-token
   moderation prefill (about 55 ms) stalls the decode batch, about 14% of chat decode at one moderation call every
   0.2 s (hypothesis, not profiled). Same run, plain levels: 1 stream 305.6 tok/s, moderation 115 ms.
+
+### 2026-12-19 (late): what the 13-row attention waits on
+
+Per-layer critical path of the attention block in the 13-row greedy decode profile on -137 (tar
+vision_8297000_20261219054854, analysis q3vl-trf-anapa1, new script qwen3-vl scripts/pq_attn.py: windows of the
+attention files on one physical core, median of the middle 32 of 63 windows). The window spans qkv to the output
+projection, about 73 us a layer. Inside it no engine computes for 42 us. Of that, 16 us is DMA issue with nothing else
+running, 20 us is semaphore waits only and 6 us has no instruction at all. Serial engine time: Vector 8.7 us, Tensor
+4.3, GpSimd 2.5, Scalar 1.5.
+
+- The largest wait is the K load. Each layer issues 13 indirect DMA gather-transposes (attention_tkg.py:2380, 624 in
+  the step). nkilib batches rows into one transpose only when the group size divides the batch, and 13 is prime. Each
+  one is about 1 us of GpSimd descriptor issue, so the issue span is 12.3 us. GpSimd then waits 14.5 us at :2380
+  before QK can start, and data lands about 16.6 us after the first issue. In the idle time, K issue is 10.7 us and the
+  :2380 wait 14.4 us; these overlap the bare Sync semaphore.
+- The bare Sync semaphore is about 14 us a layer, 48 in the step. It follows the input norm's hidden-state load
+  (norm_tkg_utils.py:391 WRITE) and is followed by Sync writes. It has no collective under it: 0% overlap, and it ends
+  21 us after the last collective. So it is the Sync queue waiting out the same in-kernel chain, not a separate cost.
+- V is one indirect DMA a layer (attention_tkg.py:4373, all 13 rows batched at V's cap of 128): 3.3 us of issue, with
+  nothing else running.
+- The HWDGE weight-load waits (attn_hwdge.py:44) are 30 us a layer but almost all overlapped; only 3.6 us are exposed.
+- Ceiling at 13 rows and the traffic's ~1.6k context, per rank per layer:
+  - The K+V read is 13 x 1600 x 512 B, about 10.6 MB. At about 1.2 TB/s per LNC2 core that is about 8.7 us, or
+    0.42 ms a step.
+  - QK and PV are about 21 MFLOP, under 1 us at peak.
+  - Measured attention is 40-44 us a layer (1.91 ms a step). The K part lands at about 160 GB/s against ~600 GB/s
+    per physical core, which makes it a latency chain of small (8-token block) gather-transposes, not bandwidth.
+- Dropped without a run: a larger K transpose cap (QWEN3_VL_MOE_ATTN_KCAP, fork branch q3vl-attn-kcap 6c5ad05, 13
+  rows in one transpose). It is the KBATCH idea already refuted (q3vl-attn-fixed: 13 streams 99.0 against 98.7), and
+  neuronx-cc rejects indirect transposes above 64 positions (NCC_IBIR233). Fewer, larger transposes do not remove the
+  wait for the data.
+- The pre-transposed K refutation (2-3 us a layer) was measured at 2 and 6 rows on the tensor-engine transpose path.
+  It does not cover 13 rows, where K takes the DMA transpose.
