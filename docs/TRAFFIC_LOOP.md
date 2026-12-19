@@ -70,6 +70,9 @@ is about 23 s (fine at 6). Their three asks, with status:
      grammar work is about 0.15 ms of 6.2: the cost is the ordinary input build and submit moved onto the critical
      path. Next (q3vl-trf-gearly, branch q3vl-grammar-early-inputs, SGLANG_NEURON_DEVICE_GRAMMAR_EARLY_INPUTS=1):
      build the step's inputs at its forward, overlapped, and fill and upload only the mask at the launch.
+     Result: greedy forced tool calls 175.6 / 102.5 / 76.4 tok/s at 1 / 6 / 13 streams, first token 133 / 179 / 198
+     ms, against 157-161 / 89-91.5 / 71-74.4 on merged vision (two runs); 13/13 constrained answers token-identical to
+     the host sampler; no errors. A win, on branch q3vl-grammar-early-inputs (not yet on vision).
    - Host sampler at 32k with a 13-row decode graph crashes in warmup: NRT 1004, a sequencer fatal on every core at
      the first run of the 13-row, 32k-context graph, on two nodes (-59, -9), on plain vision f29b4e1 and on the
      grammar branch. Batch sizes up to 7 warm clean. The customer reported 13-stream host numbers, so their host
