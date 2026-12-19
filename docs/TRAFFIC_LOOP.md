@@ -259,3 +259,30 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   many lines, plus the fixed cost of two all-reduces a layer.
 - Refuted: QWEN3_VL_MOE_ATTN_NOSPLIT=13 (6 streams 119.3, 13 streams 83.2). Blocked: a 2-chip TP8 server (the
   packed expert layout needs 2I <= 128 partitions; with it off an attention kernel fails to trace at TP8).
+
+### 2026-12-19 (later): full fp8 ships; the remaining knobs refuted
+
+- Teacher-forced gate, full fp8 experts (QWEN3_VL_MOE_LOWC_FP8=1, PART=all): 411/417 (bf16 411), CE 0.1696
+  (bf16 0.1678, paired 95% -0.0018..+0.0052; vs gate/up fp8 -0.0010, -0.0039..+0.0018): within noise. The earlier
+  one-prompt free-running score that failed it (58/64, CE 0.320) does not hold on the same tokens.
+  **Shipped**: qwen3-vl vision a81e9fc (PART=all). Two runs on separate nodes: 1 stream 306.2 / 305.8 tok/s,
+  moderation 115 ms; 6 streams 143.4 / 143.4 (moderation 382); 7 streams 137.6 / 137.5 (420); 13 streams
+  107.0 / 107.2 (moderation 690-693 ms). From the morning's bf16 default: 6 streams 132.0 -> 143.4 (+8.6%),
+  13 streams 98.6 -> 107.2 (+8.7%), 1 stream 297.6 -> 306.
+- Batch gate, 13 identical image requests on full fp8: 1/13 identical to the 1-stream answer (bf16 3/13); every
+  split is at a known near-tie ('A' vs 'Blue' at word 6, a trailing comma at word 37).
+- Profile, 6 rows at 2048 on full fp8 (pfa6): 6.19 ms a step: attention_tkg 2.18 ms wall but 0.48 ms compute,
+  experts 1.83 ms; step compute 3.19, DMA issue only 0.78, collective only 1.35, exposed wait 0.87 ms. Attention
+  is now the largest part and mostly KV DMA and the cores' exchange; at the 2048 bucket nkilib splits each
+  128-token KV block into 16-token blocks (attention_tkg_utils: the bucket must be a multiple of 128 x 256 to keep
+  128-token blocks).
+- Refuted (full-fp8 default in brackets: 306.0 / 143.4 / 107.1 at 1 / 6 / 13 streams):
+  - QWEN3_VL_MOE_LOWC_SILU_EXP=1 alone: 305.8 / 140.0 / 104.7.
+  - QWEN3_VL_LOWC_QMAP=sp (weight DMAs alternate Sync and GpSimd): 306.0 / 140.1 / 102.8.
+  - QWEN3_VL_MOE_ATTN_RESID + QKV_SB2SB (on the gate/up default 303.3 / 141.2 / 102.9): 275.4 / 135.4 / 101.8.
+- Crashed: 10- and 11-row decode graphs (NRT 1004 at warmup, as 8 and 9); QWEN3_VL_MOE_LOWC_NO_OMS=1, a
+  measurement-only skip of the overflow-buffer memset (fork branch q3vl-lowc-dma), died in the traffic bench.
+- What is left: every switch in the plugin for this model has now been measured on this traffic. The remaining
+  gap to 285 tok/s at 6 and 13 streams is inside the attention kernel (KV DMA and the LNC2 exchange, ~1.7 ms of
+  non-compute at 6 rows) and the expert kernel (matmuls and weight-DMA issue), which needs kernel work rather
+  than flags.
