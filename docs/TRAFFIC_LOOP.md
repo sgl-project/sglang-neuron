@@ -82,6 +82,13 @@ is about 23 s (fine at 6). Their three asks, with status:
      5.70 ms (was 6.23), the deferred launch 0.99 ms. Candidates: fill the rows in parallel (xgrammar's batch matcher
      fills with a thread pool), and upload the packed int32 words (about 15 KB at 13 rows) and unpack on the device
      with constant bit tests (no shifts of negative int32).
+   - Both refuted in one pod on one node (q3vl-trf-gab: control, batch fill, control, packed; branch
+     q3vl-grammar-fill-pack, not merged), forced tool calls at 1 / 6 / 13 streams: controls 174.0-174.8 /
+     94.4-98.3 / 76.6-77.1 tok/s (6 streams moves about 4% between controls; 1 and 13 hold within 0.5%). xgrammar's
+     batch matcher (SGLANG_NEURON_DEVICE_GRAMMAR_BATCH_FILL=4): 161.8 / 93.9 / 77.0, slower at 1 stream (its thread
+     pool costs more than it saves on 1-13 rows, with 16 ranks each running one). Packed words unpacked in the graph
+     (SGLANG_NEURON_DEVICE_GRAMMAR_PACKED=1): 174.9 / 103.0 / 76.9, within noise. Plain chat at 13 streams 96.5-97.2
+     in all four; all four token-identical to the host sampler on 13/13.
    - Host sampler at 32k with a 13-row decode graph crashes in warmup: NRT 1004, a sequencer fatal on every core at
      the first run of the 13-row, 32k-context graph, on two nodes (-59, -9), on plain vision f29b4e1 and on the
      grammar branch. Batch sizes up to 7 warm clean. The customer reported 13-stream host numbers, so their host
