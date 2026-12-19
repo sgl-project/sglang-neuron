@@ -38,11 +38,15 @@ is about 23 s (fine at 6). Their three asks, with status:
 2. **Smaller decode buckets at 32k.** Supported: SGLANG_NEURON_DECODE_CONTEXT_LADDER=2048,4096 with
    `--cuda-graph-bs-decode "1 2 3 4 6 7 13"`. It replaces the shorter contexts; SGLANG_NEURON_DECODE_CONTEXTS adds
    graphs, and the extra graphs crash warmup (NRT 1004), which is what the customer hit. All the 32k numbers here run
-   the ladder. To do: re-check it on the current head with their flags.
+   the ladder. Re-checked 2026-12-19 on head a723652 with the customer's sampler (q3vl-trf-tk32,
+   SGLANG_NEURON_SAMPLER=topk_topp, 32k, ladder 2048,4096, batch sizes up to 13): warmup clean, image gate PASS, no
+   errors; 1 / 6 / 13 streams 236.2 / 124.9 / 96.8 tok/s (greedy default 306 / 154 / 108), first token 75-80 ms,
+   moderation 149 ms at 1 stream. Done.
 3. **A 512x288 vision grid.** Supported: QWEN3_VL_VISION_GRID=1,18,32 (16-pixel patches; h and w even for the 2x2
    merge) is exactly 512x288, 144 image tokens against 390 at 832x480. Images are resized to the grid. Gated on
-   2026-12-18 (plugin 92b5dac): the cold answer at grid 1,18,32 equals the CPU fp32 reference (q3vl-trf-ref288). To
-   do: image first token at that grid on the current head.
+   2026-12-18 (plugin 92b5dac): the cold answer at grid 1,18,32 equals the CPU fp32 reference (q3vl-trf-ref288).
+   Re-gated 2026-12-19 on head a723652 (q3vl-trf-g288): 3 cold runs identical, cached prefix identical, answer
+   word for word equal to the CPU fp32 reference; first image request 111 ms to first token, 307 tok/s.
 
 From now on every speed number is taken on forced-tool-call traffic as well as plain chat: scripts/sglang_traffic_bench.py
 gets a mode that sends `tools` with `tool_choice` naming a function (and one with `response_format` json_schema).
