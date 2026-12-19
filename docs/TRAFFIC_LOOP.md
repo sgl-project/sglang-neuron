@@ -337,3 +337,8 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   151.6); a 1536-token context rung (1 / 6 / 13 streams 293.3 / 151.9 / 97.5) and 1536+1792 (288.4 / 139.4 / 75.9):
   a non-power-of-two page count makes nkilib shrink the cache loads to 2-4 tokens. In work: K stored pre-transposed in
   the cache so decode skips the transpose.
+- Refuted by ablation, not built: K stored pre-transposed in the cache. A one-rank attention bench at the served
+  shapes with nkilib patched to skip the K transposes and their copies saves only 2-3 us a layer (6 rows 37.2 -> 35.2
+  and 44.7 -> 41.8 us; 2 rows 19.5 -> 17.6 and 27.1 -> 25.2): 0.10-0.14 ms of the 5.89 ms step, about 3 tok/s at 6
+  streams at best. The transpose's 0.61 ms of tensor-engine time mostly overlaps the K load wait. Building it would
+  change the K layout in the prefill cache write, the cached-prefix read and decode attention.
