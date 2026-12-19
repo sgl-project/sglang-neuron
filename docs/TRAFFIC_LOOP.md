@@ -503,3 +503,11 @@ compile. SGLANG_NEURON_SAMPLED_DECODE_O2 (fork branch q3vl-sampled-o2 1a583c3): 
   its first answer again (identical=True, q3vl-trf-tn); the cached prefill differs from the cold one, as the image
   gates' cached-against-cold lines show for greedy too.
 - Teacher control at -O1 on topk_topp (q3vl-trf-tt0): 409/417, summed CE 0.770; -O2 411/417, summed CE 0.766.
+- Measured: moderation as the customer sends it, one call among c in flight (`sglang_traffic_bench.py --mixed`,
+  qwen3-vl 7261650: c - 1 chat streams decoding, one moderation call after another alongside), shipped greedy
+  default, plugin 4490e1b, q3vl-trf-mix. At 6 in flight: moderation 170 ms end to end (p90 231), first token 58 ms,
+  then 169 tok/s; the 5 chat streams drop from 152.5 to 131.1 tok/s. At 13: moderation 204 ms (p90 321), first token
+  61 ms, 133 tok/s; the 12 chat streams drop from 111.3 to 95.7. The older moderation number (367 / 691 ms) sends
+  c moderation calls at once and does not describe this traffic. The gap now sits on the chat side: every 522-token
+  moderation prefill (about 55 ms) stalls the decode batch, about 14% of chat decode at one moderation call every
+  0.2 s (hypothesis, not profiled). Same run, plain levels: 1 stream 305.6 tok/s, moderation 115 ms.
