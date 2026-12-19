@@ -1260,6 +1260,9 @@ class NeuronModelRuntime:
         from sglang_neuron.backend.device_io import upload
 
         width = -(-self.vocab_size // self.model_tp_size)
+        if getattr(md, "grammar_placeholder", False):
+            # an early-built step's stand-in, replaced at the launch: its own staged copy, so the step's mask keeps its
+            return self._staged(("sampling_vocab_mask", "allow"), torch.ones(rows, width, dtype=torch.uint8), dev)
         bitmask = getattr(md, "grammar_bitmask", None)
         host = (torch.ones(rows, width, dtype=torch.uint8) if bitmask is None
                 else sampling.grammar_shard_mask(bitmask, rows, self.model_tp_rank * width, width))
@@ -1708,7 +1711,23 @@ class NeuronModelRuntime:
         """A decode forward. On a PP stage ``pp_proxy`` is the previous stage's step descriptor and batch fingerprint
         (None on the first stage), and a non-last stage returns its boundary's descriptor."""
         if self._grammar_defers(fb, pp_proxy):
-            return self._deferred(md.batch_size, lambda: self._run_decode_now(fb, md, bucket, context, pp_proxy))
+            if os.environ.get("SGLANG_NEURON_DEVICE_GRAMMAR_EARLY_INPUTS", "1") == "0":
+                return self._deferred(md.batch_size, lambda: self._run_decode_now(fb, md, bucket, context, pp_proxy))
+            # on by default (SGLANG_NEURON_DEVICE_GRAMMAR_EARLY_INPUTS=0 turns it off): the step's inputs are built now, while the device runs the
+            # previous step; only the mask (which follows the previous token) is filled and uploaded at the launch
+            token_ids = fb.input_ids.to("cpu")[: md.num_tokens]
+            md.grammar_placeholder = True
+            kwargs = self.build_model_inputs(md, token_ids=token_ids, bucket=bucket, **self._sampling_kwargs(fb),
+                                             token_plan=getattr(fb, "neuron_token_plan", None), context=context)
+            md.grammar_placeholder = False
+            placeholder = kwargs["sampling_vocab_mask"]
+
+            def launch():
+                self._note_grammar(fb, md)
+                kwargs["sampling_vocab_mask"] = self._grammar_input(md, placeholder.shape[0], placeholder.device)
+                return self._run(kwargs, n_real=md.batch_size, phase="decode")
+
+            return self._deferred(md.batch_size, launch)
         return self._run_decode_now(fb, md, bucket, context, pp_proxy)
 
     def _run_decode_now(self, fb, md, bucket, context=None, pp_proxy=None):
