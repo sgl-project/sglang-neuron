@@ -39,6 +39,8 @@ is about 23 s (fine at 6). Their three asks, with status:
    - Mask correct (q3vl-trf-gdev2, overlap off, topk_topp server, greedy requests): an enum probe the model would
      not follow unprompted answers {"animal": "quokka", "legs": 4}; 4/4 json_schema answers parse and match the
      schema; rank 0's log shows 1-105 allowed tokens a step in its shard on every constrained request.
+   - Gate passed: greedy answers token-identical to the host sampler (q3vl-trf-ghost, plain vision, batch sizes up to
+     7) on all 9 requests: the enum probe, 4 json_schema answers (491-548 tokens), 4 forced tool calls (17-372).
    - Forced tool calls without `strict: true` are not held to the argument schema: SGLang's qwen structural tag
      includes the parameter schema only for strict tools (OpenAI semantics), so `{}` arguments or "score": "3" are
      legal there. A strict-tool check is in scripts/sglang_grammar_bench.py (qwen3-vl branch q3vl-device-grammar).
