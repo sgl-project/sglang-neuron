@@ -1032,3 +1032,31 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
   host would need a host all-gather to learn the token before the next mask, on the critical path. Or the next
   forward would resolve it, too late for the mask.
 - **Closed, nothing built.** At best it meets +5% at 13 streams, realistically it loses, and it loses at 1 stream.
+
+### The grammar step's exposed host path: closed (2026-12-20)
+
+- Measured from the early-inputs host trace (q3vl-trf-gearly, rank 0, customer config). The exposed path runs from
+  the token wait's end to the deferred launch's submit end, the device idle in between. Median a step:
+  - 1 row: 1.06 ms (submit 0.70, mask fill 0.09, mask unpack and upload 0.08, stream 0.04).
+  - 6 rows: 1.59 ms (submit 0.67, fill 0.35, upload 0.21, stream 0.13).
+  - 13 rows: 2.12 ms:
+    - mask fill 0.71 (xgrammar 0.63, about 48 us a row);
+    - submit 0.67;
+    - mask unpack and upload 0.28;
+    - the deferred sample's own overhead 0.17;
+    - streaming the previous tokens 0.15;
+    - grammar accept 0.04;
+    - other 0.09.
+- Scheduling is not on the critical path today: receive, select, the early input build (0.40 ms) and the result
+  read all run after the submit, while the device computes. The "1.0-1.1 ms scheduling" figure was the two-launch
+  design's exposure, not today's.
+- Direct submit: already on. The customer config and every grammar trace run SGLANG_NEURON_DECODE_DIRECT_SUBMIT=1,
+  and the 0.67-0.70 ms submit is measured with it. The prefill branch (q3vl-pf-direct cd4aafc) adds the same path
+  for the prefill family only, so there is nothing more for decode.
+- What could move off the path:
+  - Streaming the previous tokens after the launch instead of before it: 0.15 ms.
+  - Part of the deferred sample's overhead: under 0.17 ms.
+  - Accept must precede the fill.
+- Already refuted: the fill (batch matcher no gain at 13 rows, slower at 1) and the upload (packed words within
+  noise). The submit is the runtime's own cost with direct submit.
+- Best combination: about 0.3 ms a step at 13 rows, under the 0.5 ms line. **Closed, nothing built.**
