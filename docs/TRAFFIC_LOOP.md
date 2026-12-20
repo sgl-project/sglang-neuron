@@ -1117,3 +1117,36 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
 - **Refuted** under the +4% line at 13 streams (expected about 3% from the trace, measured +2% to +5% inside
   control noise), with a small loss at 1 row. A row threshold, for example 4 rows, would remove the 1-row cost but
   not lift 13 streams over the line. Flag left unmerged.
+
+### Three grammar-path levers stacked: refuted (2026-12-20)
+
+- Stack (fork branch q3vl-grammar-stack 6d5cc89, not merged):
+  - QWEN3_VL_MOE_ATTN_RESID=1;
+  - SGLANG_NEURON_DEVICE_GRAMMAR_ROW_SPLIT=1, with ROW_SPLIT_MIN_ROWS=2 so 1-row steps fill on every rank;
+  - new SGLANG_NEURON_DEVICE_GRAMMAR_STREAM_AFTER_LAUNCH=1: a grammar batch's stream_output calls are held during
+    its result and sent after launch_batch_sample_if_needed (managers/stream_after_launch.py).
+- Customer config, host trace off, node 22.
+- First run, control / stack (q3vl-trf-gstk), stopped after the first stack server. The stack's cold image answer
+  differs from the control's after "eye-catching", and all 12 constrained answers changed length.
+- Isolation (q3vl-trf-giso; qwen3-vl pf-gate for the teacher client): control, residual alone, grammar-only, control,
+  grammar-only.
+  - The residual alone gives the stack's changed answer, so ATTN_RESID is not byte-equal in serving. The slope
+    bench's byte-equality does not carry over.
+  - Its teacher gate equals the control's: 412/417 top-1 over the 5 CPU fp32 references (62/66, 127/128, 128/128,
+    37/37, 58/58), agreement-token CE equal within 0.002. Top logprobs are capped at 0 in this config, so the CE
+    covers agreeing tokens only.
+  - The grammar-only pair keeps the control's image answer and teacher score.
+- Speed, grammar-only against control (control 1 / control 2 against grammar 1 / grammar 2):
+  - Forced tool calls, greedy, at 1 / 6 / 13 streams: 165.1, 170.7 / 94.6, 97.5 / 74.2, 76.0 against 165.0, 164.6
+    / 92.4, 97.8 / 75.0, 78.4.
+  - Forced tool calls, topk_topp: 166.2, 173.2 / 100.6, 100.2 / 82.5, 81.9 against 165.1, 184.0 / 97.5, 92.5 /
+    74.3, 73.8.
+  - Plain chat: 265.2, 261.8 / 141.4, 140.7 / 100.9, 101.3 against 243.4, 245.5 / 140.7, 140.4 / 101.3, 101.3.
+- Plain chat at 1 stream is 7% slower, twice. The row split is not the cause: alone in q3vl-trf-grs, 1-stream plain
+  chat was 265.9 / 266.1 against 266.7 / 263.0, and it never runs without grammar rows. The stream-after-launch
+  hooks are the only other change. They wrap run_batch, process_batch_result, launch_batch_sample_if_needed, on_idle
+  and stream_output on every batch, grammar-free ones included. Why that costs about 0.27 ms a step was not
+  measured.
+- **Refuted.** Greedy tool calls are +3% at 13 streams against the nearer control, topk_topp tool calls -10%, and
+  plain chat loses 7% at 1 stream. The residual is teacher-equal but not byte-equal, and under its own speed line.
+  Nothing merged.
