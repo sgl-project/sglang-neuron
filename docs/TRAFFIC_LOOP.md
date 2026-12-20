@@ -1150,3 +1150,24 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
 - **Refuted.** Greedy tool calls are +3% at 13 streams against the nearer control, topk_topp tool calls -10%, and
   plain chat loses 7% at 1 stream. The residual is teacher-equal but not byte-equal, and under its own speed line.
   Nothing merged.
+
+### 2026-12-20: a narrower (fp8) decode all-reduce at 13 rows
+
+- Hypothesis: moving the [13, 2048] decode all-reduce (53 KB bf16) in half-width fp8 saves at least 3.1 us an
+  all-reduce (0.3 ms a step over 98). Kill line: under ~18.6 us against a bf16 control interleaved in the same pod,
+  each variant measured twice.
+- Test: scripts/ar_chain_bench.py with ARB_KINDS (qwen3-vl 473c336, aef619c), 48 chained reductions, TP16 on one
+  4-chip unit, node -59 (q3vl-trf-arb8, q3vl-trf-arb8b). Error: one reduction of distinct per-rank partials
+  (N(0, 0.05) plus 4 shared outlier columns a row, sum |max| 40) against the fp32 sum.
+- Per call, two passes: bf16 control 21.7 / 22.1 / 21.6 / 22.3 us (27 KB bf16 in the same pod 18.6);
+  - fp8 e4m3 all-reduce 19.8 / 21.3 (the runtime posts it narrow: dtype(14), bf16 is dtype(6)); rel-RMS 3.9%,
+    max abs 2.5 (bf16 0.26%, 0.20): the sum itself accumulates in fp8. e5m2 21.7 / 21.8, rel-RMS 7.4%;
+  - all-gather of fp8 partials with bf16 row scales (two gathers) 187.8 / 188.0, rel-RMS 0.64%; the one-gather
+    form with the scales packed by a uint8 bitcast fails to compile (NCC_IIOT902 InsertOffloadedTransposes);
+  - reduce-scatter bf16 + all-gather bf16 32.0 / 32.1 / 32.2; the reduce-scatter alone 33.7 / 33.9, the fp8
+    all-gather alone 10.4 / 10.2; reduce-scatter + fp8 all-gather (scales in a second gather) 61.6 / 62.6, rel-RMS
+    0.66%; with packed scales it miscompiles (1416 nonfinite) or fails to compile.
+- **Refuted.** The only narrow form that is faster, the plain fp8 all-reduce, saves 0.4-1.9 us (under 3.1) and
+  is 15x less exact than bf16. The reduce-scatter alone costs more than the whole bf16 all-reduce, so no split
+  form can win, and the gather form moves 16x the bytes. Even a perfect halving would save only about 3.3 us on
+  this node (27 KB is 18.6 us here). Not wired.
