@@ -839,3 +839,24 @@ ablation branch q3vl-moe-abl 3d94ec3, q3vl-trf-mgu on q3vl-moe-guwide 9d0f432):
   columns a core, 4 column tiles at a time). The HBM ceiling used above (17.7 us a layer for the whole layer)
   missed this intake floor. Fewer instructions can save at most the ~4 us per-instruction share (0.2 ms a step),
   under the kill line; wider instructions on fewer column tiles lose the parallelism. Flag left unmerged.
+
+### 2026-12-19 (late): the 13-row "prologue" row is the attention core exchange; softmax and table loads
+
+The 0.63 ms a step of kernel prologue in the 13-row serving profile has no source line. In the 4-layer attention
+bench profile (q3vl-trf-kpro2, node -59) the no-source GpSimd time is two instructions a layer, SR-1 and SR-2
+(sb2sb): attention_tkg's two cross-core sendrecvs (max and sum, then the partial outputs) on the GpSimd SBUF-to-SBUF
+path, 3.4-5.6 us each, ~6 us a layer with no other engine computing. The activation-table loads are two a call at
+1.28 us (table 0 at the start, table 1 for exp), 0.6 us a layer serial: at most 0.03 ms a step to hoist.
+- Hypothesis: the cross-core exchange is worth 0.3 ms a step (6.25 us a layer) at 13 rows. Test: the 13-row
+  attention slope bench (4-to-8 layers from the 1-to-4 and 1-to-8 slopes), shipped switches, test-only patches of
+  the pod's nkilib, interleaved, node -22 (q3vl-trf-asr):
+  - control 75.4 / 75.4 us a layer;
+  - both exchanges skipped (wrong output, the ceiling of removing them): 72.6 / 72.5, 2.9 us, 0.14 ms a step;
+  - the exchanges on a DMA queue instead of GpSimd sb2sb: 77.8 / 77.8, 2.4 us slower.
+- **Refuted.** Most of the SR time is the two cores meeting (each waits for the other), which the rest of the
+  kernel already hides; the exchange itself is under 3 us a layer. With ONEXCHG=13 (no change) and NOSPLIT=13
+  (slower) already in the ledger, the exchange is closed.
+- Softmax at 13 rows: the masked max (select_reduce, 2.9 us serial) and exp (activate2 + accumulator read, 3.3 us)
+  run once per batch row, because each row's QK lands in its own PSUM tile. Merging them needs the QK eviction
+  restructured; the per-row instruction share is under ~3 us a layer by the gate/up instruction-cost estimate
+  above. Below the kill line; not built.
