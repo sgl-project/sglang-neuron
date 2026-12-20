@@ -368,6 +368,25 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
     prompt, which is the device prefill.
   - The "25 ms launch" seen at 13 streams is back-to-back prefills: the second launch waits for the first one's
     device time (38 ms).
+- Per-prefill device split (same serve-window profile, pq_wall PQW_EACH_MS on qwen3-vl pf-gate):
+  - 1024 prefill, 40.7 ms: semaphore waits 10.3, collectives alone 9.3, expert matmul 7.0, expert wrapper 2.6,
+    QKV 1.8, segmented / cached attention 1.2 + 0.9, loop checks 0.6.
+  - 2048 prefill, 55.5-56.2 ms: collectives alone 17.1-17.6, semaphore waits 11.3-11.4, expert matmul 7.2-7.3,
+    attention 5.2, QKV 3.2-3.3, expert wrapper 2.7.
+  - The experts barely grow with tokens (7.0 -> 7.3 ms), and fp8 weights did not help, so they are not
+    bandwidth-bound.
+  - The semaphore waits are fixed, ~55 us on each of the 193 collective calls (decode-size collectives take
+    8 us). The next lever is fewer collective calls per prefill, not fewer bytes.
+- Refuted: the prefill direct submit (SGLANG_NEURON_PREFILL_DIRECT_SUBMIT=1, fork branch q3vl-pf-direct cd4aafc,
+  unmerged). It bound and went direct for each prefill bucket after its 64 shadow steps. Same node (9), fix
+  against control:
+  - Moderation alone 141 / 145 ms.
+  - Mixed 6: moderation 199 / 201 ms (p90 262 / 261); chat 109.1 / 107.8 tok/s.
+  - Plain 13: 95.5 / 95.6 tok/s. Mixed 13: moderation 237 / 238 ms (p90 360 / 349); chat 83.2 / 83.3 tok/s.
+  - Teacher 409 / 411 of 417.
+  - Host trace: the hand-off excluding the fence fell only 2.07 -> 1.55 ms (1024) and 2.06 -> 1.27 ms (2048). The
+    program-switch fence inside it grew (1.9 -> 2.9 and 0 -> 1.3 ms). Most of a prefill's extra host time is that
+    fence (the ranks meeting before a NEFF switch), not dynamo's call path.
 
 
 ### 2026-12-19: gate/up fp8 ships; prefill chunk, table switch and attention options refuted
