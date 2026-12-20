@@ -339,6 +339,35 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   - Skew-bound: run the 512 / 1024 prefill graphs' experts tensor-parallel, which is balanced across ranks by
     construction. A new opt-in flag would select this.
   - Outside the stream: remove the per-call input staging or the program-switch cost behind a new opt-in flag.
+- System trace (q3vl-trf-pfprof, node 22, shipped, plugin 4d5a9f9): small prefill graph 40.7 ms on the device,
+  of which collectives are 10.7 ms (195 calls, ~55 us each). The 2048 graph is 55.7 ms with collectives 19.1 ms
+  (195 calls, ~98 us each). Outside collectives, 30.0 and 36.5 ms: doubling the tokens adds only 6.5 ms, so
+  ~24 ms of non-collective device work is fixed. Program switch 0.05 ms, launch path well under 1 ms.
+- Serve-window device profile (q3vl-trf-pfwin, plugin 98e5cc8; two 2048 prefills and one 1024 prefill among
+  decodes; `neuron-explorer view -d` on the session directory with the NEFFs copied in, since repeated `-n` loads
+  only one):
+  - Collectives at ~100 GB/s bus: 1024 is 97 all-gathers at 38.4 us plus 96 reduce-scatters at 42.0 us (7.8 ms);
+    2048 is 72.6 / 69.7 us (13.8 ms).
+  - Averaged over the three prefills: expert matmul (bwmm_shard_on_I) ~6.6 ms; attention_cte ~4.2 ms;
+    copy-drain waits (DRAIN) ~4.2 ms; segmented and cached attention ~1.5 ms; the expert wrapper (moe_cte_bf16)
+    ~1.5 ms; the hybrid loop's COMPARE_BRANCH ~1.6 ms; qkv_cte ~1.0 ms.
+- Settled: the prefill reads its own bf16 expert-parallel copy (gate_up_ep / down_ep, 75.5 MB a layer, 3.6 GB a
+  rank). The FP8 copy is decode-only.
+- Refuted: fp8 prefill experts (QWEN3_VL_MOE_EP_PREFILL_FP8=1, fork branch q3vl-pf-fp8 facd44b, unmerged),
+  e4m3fn with per-column scales through the hybrid kernel's quant path. Weights fell 10.15 -> 8.46 GB a rank, so
+  the flag took effect. Same node (59, shared with other users' pods), fix against control:
+  - 1-stream first token 82 / 75 ms; moderation 147 / 143 ms.
+  - Mixed 6: moderation 204 / 199 ms (p90 275 / 262); chat 106.3 / 109.5 tok/s.
+  - Plain 13: 94.3 / 95.5 tok/s. Mixed 13: moderation 241 / 237 ms (p90 389 / 381); chat 81.5 / 83.8 tok/s.
+  - Teacher 410 / 409 of 417.
+  Slightly worse everywhere. Halving the expert bytes buys nothing, so the expert-weight reads are not the fixed
+  cost (the per-tile fp8 -> bf16 upcast costs more than the bytes save).
+- Host split of one prefill (mixed and 13-stream traces):
+  - The prefill launch is ~5 ms (submit 3.2-3.8 ms, against 0.8 ms for a decode's; fence 0.3-2.2 ms; inputs
+    0.3-0.5 ms). The next decode launch then blocks 42 ms after a moderation prompt, 55-57 ms after a chat
+    prompt, which is the device prefill.
+  - The "25 ms launch" seen at 13 streams is back-to-back prefills: the second launch waits for the first one's
+    device time (38 ms).
 
 
 ### 2026-12-19: gate/up fp8 ships; prefill chunk, table switch and attention options refuted
