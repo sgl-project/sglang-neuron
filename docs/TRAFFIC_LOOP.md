@@ -95,6 +95,9 @@ is about 23 s (fine at 6). Their three asks, with status:
      1 row, 45.6% at 6, 18.3% at 13. Upper bound, if a miss costs only today's grammar step: 238 / 111 / 80 tok/s at 1
      / 6 / 13 streams against 175 / 98 / 77. If a miss also wastes the speculative step, 13 streams gets slower. Worth
      building only for small batches, or with per-row acceptance.
+   - First token of a forced tool call, 2026-12-20: 144-150 / 182-193 / 205-224 ms -> 83-88 / 90-94 / 94-95 ms at
+     1 / 6 / 13 streams with QWEN3_VL_TOOL_NAME_EARLY=1 (the name chunk with the first token instead of after the
+     parser's ~10-token holdback; see Progress). Time to the first argument chunk is unchanged.
    - Host sampler at 32k with a 13-row decode graph crashes in warmup: NRT 1004, a sequencer fatal on every core at
      the first run of the 13-row, 32k-context graph, on two nodes (-59, -9), on plain vision f29b4e1 and on the
      grammar branch. Batch sizes up to 7 warm clean. The customer reported 13-stream host numbers, so their host
@@ -777,3 +780,30 @@ queues are busy (about 25 us), against about 600 GB/s a physical core.
   a layer. So the whole gate/up matmul stream costs about 11 us a layer (0.54 ms a step), the ceiling for a gate/up
   rewrite. The lever is fewer tensor instructions and stationary loads for gate/up at 13 rows (565 a layer today),
   for example fewer, wider moving tiles. Nothing built yet.
+- **Forced tool calls: first token 144-150 / 182-193 / 205-224 ms -> 83-88 / 90-94 / 94-95 ms at 1 / 6 / 13
+  streams** (QWEN3_VL_TOOL_NAME_EARLY=1, plugin d959ccc, sglang_neuron/tool_stream.py; customer config, topk_topp;
+  q3vl-trf-tft59 and q3vl-trf-tft59b on node -59).
+  - Breakdown, 1 stream (QWEN3_VL_TFT_TRACE timeline, scripts/tft_trace_summary.py; 6 requests a kind; the parts sum
+    to the client's first-token time within 2%). Forced tool call, parser timing: 118.6 ms = HTTP intake, validation,
+    template and tool-grammar build, tokenize, send 5.9 ms; scheduler intake and prefill queue 1.5 ms (grammar cache
+    hit on 6/6 after the first; one miss compiled in 19.8 ms); prefill, first sample and result 50.9 ms (this kind
+    ran second on the same prompt, prefix-cached; cold 74.9 ms); detokenizer and stream 0.8 ms; **held output 59.0 ms:
+    the qwen parser sends nothing until the function name's closing quote, 10-11 tokens**; to client 0.2 ms. Plain
+    chat on the same server: 79.8 ms (prefill 70.4). So the extra ~60 ms over plain chat was the parser's holdback;
+    xgrammar compile, the first mask and the delayed sample are each under 2 ms.
+  - Fix: a streamed request whose tool_choice names a function, with a native-format parser, gets the call's id and
+    name with the first output token (the named tool choice's grammar forces the call to open the output). The parser
+    runs unchanged; its own name chunk is dropped; argument chunks are as before.
+  - Same-server A/B, rid prefix noearly- keeps the parser's timing, alternating off / on / off / on, distinct prompts
+    per run in tft59b: first token off 150.3, 145.6 / 192.0, 182.0 / 224.3, 204.8 ms, on 85.5, 85.0 / 90.8, 90.3 /
+    94.5, 94.4 ms (tft59, prompts reused: off 150.2, 144.0 / 192.9, 189.0 / 214.8, 211.0; on 88.2, 83.3 / 93.5,
+    93.1 / 94.8, 94.6). Decode tok/s unchanged within run-to-run noise.
+  - Caveat: time to the first argument chunk is unchanged, 180-210 / 240-270 / 287-348 ms at 1 / 6 / 13 streams (the
+    arguments' first text is about the 16th token). Moving that needs the forced prefix in the prompt (jump-forward),
+    which can change tokens and needs its own gate.
+  - Gate: plain-chat image gate PASS (3 cold runs identical) in both runs. Tool-call JSON with POST /flush_cache
+    before every request (scripts/sglang_grammar_bench.py gate-flush, greedy, strict tool, 3 prompts): flag-off twice
+    identical, flag-on equals flag-off, non-streamed equals flag-off, all 3. Without flushes, two flag-off greedy runs
+    already differ (at chars 779, 595, 132: the prefix-cached prefill against the cold one, as in the seeded-repeat
+    entry), so the unflushed gate is not a test of the flag; seeded topk_topp was identical on/off in 7/7 unflushed.
+  - Shipped on vision, opt-in flag, on in the qwen3-vl job yaml. QWEN3_VL_TFT_TRACE stays off by default.
