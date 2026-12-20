@@ -324,10 +324,10 @@ chunk, 2 chunks/s; 4x H200 2.65 chunks/s), the first chunk 1.3 s after a warm se
 |---|---|---|---|
 | defaults (TP 8 x Ulysses 4 backbone) | 489.8 ms (2.04 chunks/s) | 490.0 ms | 1.20 s falling to 0.95 s |
 | `VIDU_BACKBONE_TP=4` (stream-only) | 464.5 ms (2.15 chunks/s) | 486.6 ms | 1.30 s falling to 0.9 s |
-| avatar-pro, defaults | 1064.0 ms (0.94 chunks/s) | 867.2 ms | 1.7 s growing to 8.6 s |
+| avatar-pro, defaults | 959.9 ms (1.04 chunks/s) | 743.6 ms | 1.6 s growing to 6.1 s |
 | avatar-pro, 64 NeuronCores (two-stage pipeline) | 498.5 ms (2.01 chunks/s) | 497.1 ms | 1.40-1.70 s, flat |
 
-Avatar Pro streams at about half real time on 32 cores, and in real time on the whole host's 64, faster than 4x H200
+Avatar Pro streams at about two thirds of real time on 32 cores (a chunk, each stage synchronised: audio ~105 ms, backbone ~503 ms, refine and decode ~222 ms), and in real time on the whole host's 64, faster than 4x H200
 W4A8 (1.85 chunks/s, the cookbook's), though 64 cores are twice the hardware of four H200s (half a p5en); there the
 front half's backbone (~500 ms a chunk) is what is left. A 64-core server's third session stalls once, ~2.7 s after
 its fifth chunk (655 ms a chunk over that session, the lag then flat); the sessions before and after it do not. The 64-core frames are 90 dB from the 32-core ones on average (55.9 dB at the
@@ -356,9 +356,9 @@ Repeated sessions are bit-identical; the two meshes' videos differ by the chunk-
 - 实时 Avatar：每 chunk 的音频只编码一次（DAC 在第一个 rank、wav2vec2 在第二个 rank 并行，然后广播），每 rank 的 torch 线程限在本机 CPU 的份额内；输出 RGB24 由 NKI kernel 在设备上转换（`nki_rgb.py`，逐字节相同），只把 uint8 拷回 host；backbone 阶段排队图后即返回，下一 chunk 的 host 音频编码和上一 chunk 的 refine 与设备计算重叠（`VIDU_RT_OVERLAP`），参考 latent 与 DAC token 提前上传；Vidu 默认打开 `--async-output-save`（SGLang 默认关，`VIDU_ASYNC_OUTPUT_SAVE=0` 保持关闭），GPU worker 的异步输出拷贝依赖它，不开时 64 核两段流水的前后两半串行执行（965.5 ms/chunk，开了 503.0 ms），离线请求开不开耗时相同（差 0.1 s 以内）；
 - 按模式选 mesh：只做流式的服务可设 `VIDU_BACKBONE_TP=4`（backbone 与 refiner 同为 TP4×Ulysses8），实时每 chunk 快 7%；但每 rank 存两倍 backbone，离线 Avatar 在 refine 阶段显存不足、离线 Editing 也更慢（35.01 vs 32.83 s），所以离线保持默认 TP8×Ulysses4。TP2×Ulysses16（16 个 device 各 1 核）在 runtime 报错。
 
-性能（cookbook 输入，插件默认配置，`sglang serve` 三次热 HTTP 请求取中位数，独占整机；H200 为同进程第二次请求，比 HTTP 少约 1 s）：Editing 30 s 源视频 30.51 s（4×H200 BF16 为 28.74 s，1.06×）；Avatar 10 s 音频 8.82 s（4×H200 BF16 为 6.36 s，1.39×）；Pro（H200 只能跑 W4A8）：Editing Pro 63.99 s（4×H200 W4A8 53.45 s，1.20×），Avatar Pro 10 s 16.97 s（4×H200 W4A8 12.01 s，1.41×）；以上为 12-19 在 FP8 refiner 默认配置下重测。实时 Avatar（实时需要每 chunk 500 ms，4×H200 为 2.65 chunk/s）：默认配置 489.8 ms（2.04 chunk/s，按语速送 490.0 ms，画面落后音频从 1.20 s 降到 0.95 s）；只做流式的服务加 `VIDU_BACKBONE_TP=4` 为 464.5 ms（2.15 chunk/s，按语速送 486.6 ms，落后从 1.30 s 降到 0.9 s）。实时 Avatar Pro：32 核为 1064.0 ms（按语速送 867.2 ms，落后从 1.7 s 涨到 8.6 s）；整机 64 核两段流水（Pro 在 `--num-gpus 64` 时默认开启，也是这个规模唯一能跑的方式，`VIDU_RT_STAGES=0` 则拒绝启动；前 32 核跑 backbone、后 32 核跑 refine+decode，相邻 chunk 重叠）为 498.5 ms（2.01 chunk/s，按语速送 497.1 ms，落后稳定在 1.40–1.70 s），达到实时，快于 4×H200 W4A8 的 1.85 chunk/s（注意 64 核是整台 trn2，4×H200 是半台 p5en；同一服务的第三个会话会在第 5 个 chunk 后卡一次约 2.7 s，该会话平均 655 ms，前后会话都没有），画面与 32 核平均 PSNR 90 dB。
+性能（cookbook 输入，插件默认配置，`sglang serve` 三次热 HTTP 请求取中位数，独占整机；H200 为同进程第二次请求，比 HTTP 少约 1 s）：Editing 30 s 源视频 30.51 s（4×H200 BF16 为 28.74 s，1.06×）；Avatar 10 s 音频 8.82 s（4×H200 BF16 为 6.36 s，1.39×）；Pro（H200 只能跑 W4A8）：Editing Pro 63.99 s（4×H200 W4A8 53.45 s，1.20×），Avatar Pro 10 s 16.97 s（4×H200 W4A8 12.01 s，1.41×）；以上为 12-19 在 FP8 refiner 默认配置下重测。实时 Avatar（实时需要每 chunk 500 ms，4×H200 为 2.65 chunk/s）：默认配置 489.8 ms（2.04 chunk/s，按语速送 490.0 ms，画面落后音频从 1.20 s 降到 0.95 s）；只做流式的服务加 `VIDU_BACKBONE_TP=4` 为 464.5 ms（2.15 chunk/s，按语速送 486.6 ms，落后从 1.30 s 降到 0.9 s）。实时 Avatar Pro：32 核为 959.9 ms（按语速送 743.6 ms，落后从 1.6 s 涨到 6.1 s）；整机 64 核两段流水（Pro 在 `--num-gpus 64` 时默认开启，也是这个规模唯一能跑的方式，`VIDU_RT_STAGES=0` 则拒绝启动；前 32 核跑 backbone、后 32 核跑 refine+decode，相邻 chunk 重叠）为 498.5 ms（2.01 chunk/s，按语速送 497.1 ms，落后稳定在 1.40–1.70 s），达到实时，快于 4×H200 W4A8 的 1.85 chunk/s（注意 64 核是整台 trn2，4×H200 是半台 p5en；同一服务的第三个会话会在第 5 个 chunk 后卡一次约 2.7 s，该会话平均 655 ms，前后会话都没有），画面与 32 核平均 PSNR 90 dB。
 
-实时 Avatar Pro1064.0 ms（0.94 chunk/s，按语速送 867.2 ms，画面落后从 1.7 s 增长到 8.6 s），约为实时的一半（4×H200 为 1.85 chunk/s）。
+实时 Avatar Pro 32 核 959.9 ms（1.04 chunk/s，按语速送 743.6 ms，画面落后从 1.6 s 增长到 6.1 s），约为实时的 2/3（4×H200 为 1.85 chunk/s）。
 
 Pro 的 MoE 在 block 图内跑 nkilib blockwise kernel。专家之后的 reduce-scatter 改为 out-of-place 补零（`torch.split` + `torch.cat`）：原来往零 buffer 切片赋值的写法与 MoE kernel 同图时被 neuronx-cc 编译错，Avatar Pro 从第二个 chunk 起漂到与 eager 只有 14–16 dB、画面崩坏，尽管每次图调用的输出都与逐算子执行一致；改后与 eager 23.2 dB（dense 专家循环 24.8 dB），与两次正确 BF16 运行之间的差距相当。
 
