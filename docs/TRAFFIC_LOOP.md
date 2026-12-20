@@ -390,6 +390,19 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   - Host trace: the hand-off excluding the fence fell only 2.07 -> 1.55 ms (1024) and 2.06 -> 1.27 ms (2048). The
     program-switch fence inside it grew (1.9 -> 2.9 and 0 -> 1.3 ms). Most of a prefill's extra host time is that
     fence (the ranks meeting before a NEFF switch), not dynamo's call path.
+- What the prefill's semaphore waits wait for (pq_semdep PQD_EXEC on the serve-window profile, one physical core,
+  waits of at least 5 us):
+  - 2048: Sync 4.76 ms in 492 waits, Tensor 4.74 ms in 511, Scalar 4.21 ms in 514, Vector 1.54 ms in 140.
+  - 1024: Sync 4.22 ms in 485, Tensor 3.81 ms in 467, Scalar 3.14 ms in 441, Vector 1.50 ms in 182.
+  - Almost every wait ends within 0.3 us of another engine's DRAIN (attention_reduce, attention_cte or an
+    unlabeled boundary). The last DMA before each was a ~8 us spill reload.
+  - Reading: the fixed cost is ~490 engine drain barriers a prefill, ~8-10 us each, which every engine pays
+    together at each kernel or collective boundary (48 layers x ~10 boundaries). It is not rank skew and not
+    bytes; it grows with the number of kernel and collective calls, not with tokens.
+- Next lever: fewer boundaries a layer. Fuse the per-layer norm, residual and collectives into the neighbouring
+  kernels, or use one all-reduce where SP issues an all-gather plus a reduce-scatter. The SP=0 refutation predates
+  this attribution and measured throughput only. Kill line: the 1024 prefill's wall in a serve-window profile
+  must drop by at least 3 ms (of 40.7), and mixed chat must beat a same-node control by more than 1%.
 
 
 ### 2026-12-19: gate/up fp8 ships; prefill chunk, table switch and attention options refuted
