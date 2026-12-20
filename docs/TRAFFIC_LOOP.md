@@ -403,6 +403,30 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   kernels, or use one all-reduce where SP issues an all-gather plus a reduce-scatter. The SP=0 refutation predates
   this attribution and measured throughput only. Kill line: the 1024 prefill's wall in a serve-window profile
   must drop by at least 3 ms (of 40.7), and mixed chat must beat a same-node control by more than 1%.
+- Correction (pq_semrec on the same profile, both physical cores, all waits): the drain-barrier reading above
+  over-counts. In the 1024 prefill (40.7 ms), each core has every engine stalled on a semaphore with nothing else
+  running for only 1.1-1.7 ms. Waits overlap other engines' work for 16-17 ms, and no instruction runs at all for
+  10.4 ms, which is mostly collectives running alone. pq_wall's "EVENT_SEMAPHORE 10.3 ms" was 1 us bins where a
+  semaphore was the longest instruction while other engines worked. There is no ~10 ms fixed sync cost: the
+  exposed pieces are ~10 ms of collectives with no compute beside them and engine work that overlaps poorly.
+- Boundary ablations of the prefill graphs (test-only flag QWEN3_VL_ABL_PREFILL, fork branch q3vl-pf-abl
+  d98a4fd, wrong output). Same node (59), system-trace device medians of 6 runs, controls before and after:
+  - Control: 40.69 / 40.94 ms (1024), 55.61 / 55.65 ms (2048), 195 collectives (10.8 ms at 1024).
+  - moe_cc (the MoE's all-gather and reduce-scatter replaced by a local repeat and a row slice): 32.84 ms
+    (-7.9) / 49.76 ms (-5.9), 99 collectives. It clears the 3 ms kill line. It saves far more than the 96
+    calls' own collective time (~2.3 ms), so most of the gain is the sync at the MoE's reduce-scatter, where
+    every rank waits for the slowest rank's expert work. The repeated rows also change the routing spread, so
+    this is an upper bound.
+  - norm (both RMSNorms passed through): crashed at the image gate with NRT 1004 on every rank. The unnormalized
+    hidden state overflows, so the routing reads garbage; the node ran the next job normally. Its warm-up
+    executions read 39.4 ms (1024), under the kill line even if trusted. Dropped.
+  - QWEN3_VL_PREFILL_SP=0 (one all-reduce where SP issues an all-gather plus a reduce-scatter; correct output):
+    43.19 ms (+2.5) / 61.95 ms (+6.3), 98 collectives, 10.55 ms of collectives at 1024. Halving the calls left
+    collective time unchanged, and the full-row norms and residual adds cost more. Call count is not the cost.
+    Refuted again, now on device time.
+- Next (sized, not built): overlap the MoE output's reduce-scatter with the expert compute inside the hybrid
+  kernel, as the decode kernel's fused all-reduce does (QWEN3_VL_MOE_T1_AR), or balance the per-rank expert
+  load. The MoE pair's ceiling is ~7.9 ms of the 40.7 ms 1024 prefill. This is a kernel-level change.
 
 
 ### 2026-12-19: gate/up fp8 ships; prefill chunk, table switch and attention options refuted
