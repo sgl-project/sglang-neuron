@@ -1211,3 +1211,36 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
   was not run.
 - **Confirmed** over the kill line: +19.4% at 13 streams against both controls (control spread 0.1%, PD spread
   0%). Gate pass. Logs in /tmp/trf/joblogs/q3vl-pd-*.
+
+### 2026-12-20: one prefill server feeds two decode servers across three nodes (1P2D) at the 1P1D rate
+
+- Hypothesis: the 1P1D prefill server is busy about half the time at 13 streams, so one prefill server can feed two
+  decode servers, each still at >= 95% of the 1P1D rate. Kill line: 13-stream chat below 118 tok/s on either decode
+  server (95% of 124.4).
+- Layout: three pods of 4 devices each (x-lnc2-efa-4), one a node: prefill on -59, decode A on -22, decode B on -72,
+  same subnet and security groups; every KV hand-off crosses EFA. Each decode pod runs its own plugin balancer (one
+  prefill + its decode) and its own traffic bench, both benches started at the same second, so both decode servers
+  see 13 streams at once (26 on the prefill). Normal (aggregated) control on a fourth 4-device pod on -59.
+  Customer config, plain vision bb02192, the same server flags and env as the 1P1D run.
+- EFA across nodes: fi_pingpong -59 to -22 (efa-direct, rdm) 8 KiB 14.75 us a transfer. A pingpong server started
+  by a `kubectl exec` that then ends dies with the session (connection refused); detach it with setsid.
+- Gate: image gate 3 cold runs identical on both decode servers and the control (65 tokens), both decode answers
+  identical to the control's; 4/4 greedy text answers identical. No request errors in any run.
+- Speed (three runs of both decode servers at once, A then B; tok/s a stream):
+  - 13 streams: 124.3/124.4, 124.4/124.4, 124.0/124.3 (1P1D 124.4, control 104.1). Mixed 13 chat
+    124.5/124.3, 124.5/124.5, 122.0/124.4 (control 89.9).
+  - 6 streams: 158.4/158.7, 158.8/157.1, 141.8/159.4 (1P1D 159.1, control 141.3); 1 stream 264.8/266.1,
+    265.8/265.3, 258.2/265.8 (control 263.4). The low run-3 numbers are all on decode A (-22, where another user's
+    pods ran); its 13-stream number held.
+  - First token at 13 streams 73-90 ms (p90 <= 105), as 1P1D (89); at 1 stream decode B is ~18 ms lower than A
+    (63-67 vs 82-84 ms) on every run, a node difference, not load.
+  - Moderation alone 127-148 ms (1P1D 139-141, control 130). Mixed 13 moderation 218-238 ms (p90 272-294) against
+    1P1D 214-239 and control 214 (p90 325). Mixed 6 moderation 187-199 ms.
+  - 13 moderation calls at once on each decode server (26 on the prefill): 538-932 ms against 529 ms 1P1D and
+    702 ms control; the one place the shared prefill shows.
+  - Prefill load: ~6.4 chat requests a second over both servers at 26 streams, ~57 ms each, so ~40% busy.
+- Cross-node 1P1D (prefill -59, decode -22 alone): 1 / 6 / 13 streams 263.7 / 158.1 / 124.1 tok/s, first token
+  85-90 ms, moderation 142 ms, against the same-node 1P1D 266.7 / 159.1 / 124.4, 86-89 ms, 141 ms: the EFA hop
+  costs nothing measurable.
+- **Confirmed**: 1P2D on 12 devices gives 26 streams at 124.0-124.4 tok/s (aggregate ~2800 tok/s), over the 118
+  kill line on every run; only the 13-moderation burst gets slower. Gate pass. Logs in /tmp/trf/joblogs/q3vl-1p2d-*.
