@@ -979,3 +979,28 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
   - Best case for the hybrid is about -1 us a layer, under the 6.25 us (0.3 ms a step) line.
 - **Closed, nothing built.** TP16 is balanced by construction, and any expert-parallel layout adds slowest-rank
   intake that is larger than or equal to what it saves.
+
+### Speculative decoding (n-gram) for forced tool calls: closed by estimate (2026-12-20)
+
+- Plugin support:
+  - The plugin has a seam for speculative workers (model_executor/spec_worker.py; models declare
+    catalog speculative_algorithms). Only Kimi K3 (MTP) declares one.
+  - Qwen3-VL declares none and has no verify graph: there is no decode graph taking k+1 rows a request.
+  - A build would need an n-gram worker, a verify graph (rows = streams x (k+1)), and grammar masks for the k
+    draft positions.
+- Acceptance, offline:
+  - Source: the saved greedy outputs (grammar dump gearly: 6 forced tool calls of about 340 tokens and 4 json; 22
+    plain-chat answers from the gate benches).
+  - Method: prompt rebuilt with the chat template and tools, prompt-lookup draft from prompt plus output so far,
+    longest suffix up to 4 tokens. Script: qwen3-vl scripts/ngram_accept.py (vision, after 81acc69).
+  - Mean tokens a verify step at k = 2 / 4 / 8: tool calls 1.19 / 1.22 / 1.22; json 1.13 / 1.14 / 1.15; chat
+    1.10 / 1.11 / 1.12.
+  - The model paraphrases the report rather than copying it. The bench prompts are repeated filler text, which
+    favours n-gram matches, so customer traffic is likely lower.
+- Expected tok/s on forced tool calls, best k:
+  - Step time by rows, from measured decode: 3.27 ms at 1 row, 6.49 at 6, 9.26 at 13, then 0.39 ms a row.
+  - Host and grammar time is today's tool-call step minus the device step, assumed not to grow with the draft
+    (optimistic).
+  - 1 stream: 176 -> 182 tok/s (+3%, k=1). 6 streams: 102 -> 94 (-7%). 13 streams: 79 -> 65 (-18%).
+- **Closed, nothing built.** No stream count reaches +10%. At 1.2 tokens a step, the extra verify rows cost more
+  than they return.
