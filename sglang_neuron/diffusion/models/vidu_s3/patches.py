@@ -322,6 +322,17 @@ _WORKER_INIT_MD5 = "094b993e3c2d1f38c7f99c46b8e3cbd0"
 _BACKBONE_REALTIME_MD5 = "d5ddf44b4dc68ba2192cbbb2ac94d029"
 
 
+def enable_async_output_save(server_args) -> None:
+    """Turn on ``--async-output-save`` unless ``VIDU_ASYNC_OUTPUT_SAVE=0``.
+
+    The worker's deferred finalize (below) follows the flag, which SGLang leaves off. Without it the 64-core
+    two-stage realtime pipeline (``VIDU_RT_STAGES=1``) runs its halves one after the other: the back half takes the
+    next chunk only once the last chunk's frames are on the host, 965.5 ms a chunk instead of 503.0. Set in the
+    worker's constructor, which receives the scheduler's own ``server_args`` and runs before the scheduler reads it."""
+    if server_args is not None and os.environ.get("VIDU_ASYNC_OUTPUT_SAVE", "1") != "0":
+        server_args.async_output_save = True
+
+
 def _install_realtime_overlap() -> None:
     """Realtime Avatar: let a chunk's host work run while the cores finish the previous chunk (VIDU_RT_OVERLAP=0
     keeps upstream's).
@@ -331,7 +342,7 @@ def _install_realtime_overlap() -> None:
 
     - ``GPUWorker`` defers a chunk's output finalize (the frames' copy to the host and the reply) to its finalize
       thread only on CUDA (``_async_output_save``), so on Neuron the next chunk starts once the frames are on the
-      host. Here the output rank defers it too (``--async-output-save``, as on CUDA); the frames' uint8 conversion
+      host. Here the output rank defers it too (``--async-output-save``, on by default: ``enable_async_output_save``); the frames' uint8 conversion
       (``nki_rgb``) is still queued by the request thread, right behind the decode, and the finalize thread only
       copies the result.
     - The refine stage uploads the session's HR reference latent every chunk (the session state holds CPU tensors,
@@ -414,8 +425,9 @@ def _install_realtime_overlap() -> None:
 
     @functools.wraps(worker_init)
     def init(self, *args, **kwargs):
-        worker_init(self, *args, **kwargs)
         server_args = signature.bind(self, *args, **kwargs).arguments.get("server_args")
+        enable_async_output_save(server_args)
+        worker_init(self, *args, **kwargs)
         if not self._async_output_save and getattr(server_args, "async_output_save", False) and self.is_output_rank:
             self._async_output_save = True
 

@@ -188,3 +188,15 @@ def test_swiglu_split_rows(rows, chunks):
     sizes = [b - a for a, b in zip(bounds, bounds[1:])]
     assert all(0 < n <= MAX_ROWS_PER_CALL for n in sizes)
     assert all(b % 128 == 0 for b in bounds[1:-1])
+
+
+@pytest.mark.parametrize("value,expected", [(None, True), ("1", True), ("0", False)])
+def test_async_output_save_default(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv("VIDU_ASYNC_OUTPUT_SAVE", raising=False)
+    else:
+        monkeypatch.setenv("VIDU_ASYNC_OUTPUT_SAVE", value)
+    server_args = SimpleNamespace(async_output_save=False)
+    patches.enable_async_output_save(server_args)
+    assert server_args.async_output_save is expected
+    patches.enable_async_output_save(None)
