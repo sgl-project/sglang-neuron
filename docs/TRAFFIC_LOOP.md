@@ -889,3 +889,19 @@ and -22:
 - **Refuted.** The default (Mesh) is the fastest method at 53 KB and at 4 KB; no runtime setting moves it. The
   size cost (about 6 us from 27 to 53 KB) is only reachable by moving fewer bytes, which needs a numerics change
   (an fp8 or narrower all-reduce) or fewer rows. Not pursued.
+
+### 2026-12-20: starting attention's input-independent work under the previous layer (bound test)
+
+- Hypothesis: each 13-row attention kernel's work that does not need the previous layer's output (the KV prior
+  gathers, weight loads) can start under the previous layer's tail and hide at least 0.3 ms a step (6.25 us a
+  layer). In serving, the K gather waits 14.5 us a layer for the previous layer's residual add, so 0.70 ms a step
+  is the most it could hide.
+- Test: the 13-row attention slope bench with chained layers against independent layers (ATTNDEC_INDEP=1,
+  measurement only: every layer reads the graph input; qwen3-vl 1593891), interleaved, node -22 (q3vl-trf-aind).
+  Time over the first layer: chained 4 layers +167.5 / +180.3 us, 8 layers +469.1 / +479.3 (75.4 / 74.7 us a
+  layer 4 to 8); independent 4 layers +604.8 / +591.6, 8 layers +824.0 / +807.2 (115-118 us a layer 1 to 8).
+- **Not decisive, no saving shown.** Removing the dependency makes the graph slower, not faster: the independent
+  layers compete for the same engines and their 4-layer graph loses about 420 us. So two attention kernels do not
+  overlap usefully, and the bench has no idle all-reduce time to hide work in. The serving question (hiding the
+  K gathers under the previous layer's all-reduce, when the compute engines are idle) needs the previous layer's
+  residual add fused into the attention kernel and a serving-scale test. That is a large build, held for a decision.
