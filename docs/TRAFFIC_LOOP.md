@@ -1090,3 +1090,30 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
   - Removing all padding would save at most the tensor engine's share, under 2.6 ms of 15.2. Smaller blocks would add
     weight reloads. Under the 3 ms line.
 - Balance: the 2.3-2.6 ms skew is itself below the 3 ms line, even if fully removed. **Closed, nothing merged.**
+
+### Grammar mask fill split across the host's ranks: refuted (2026-12-20)
+
+- Built: SGLANG_NEURON_DEVICE_GRAMMAR_ROW_SPLIT=1 (fork branch q3vl-grammar-rowsplit e74ed1e, not merged;
+  sglang_neuron/grammar_rows.py).
+  - Row i of a step's xgrammar bitmask is filled by TP rank i % 16 into a two-buffer bitmask in the host's shared
+    memory. The rank then publishes its step number and spins until every rank has, and unpacks its vocabulary
+    shard as before.
+  - Accept still runs on every rank, since rows move between ranks when the batch changes (3 us a row).
+- Microbench, 16 processes on node 22, 48 us a row: barrier wait 2-3 us median (p99 10 us); split fill 58 us
+  against 629 us for 13 rows alone.
+- Gate: 13/13 constrained answers identical to the host sampler (grammar_ghost) in all four servers, controls and
+  flag on. Image gate PASS (3 cold runs identical) in all four.
+- Speed. One pod on node 22 (q3vl-trf-grs), control, flag, control, flag; customer config with
+  QWEN3_VL_TOOL_NAME_EARLY=1; host trace on rank 0 in all four.
+  - Forced tool calls at 1 / 6 / 13 streams: controls 161.7, 176.3 / 90.3, 96.9 / 70.0, 74.3 tok/s; flag 163.6,
+    163.8 / 95.2, 97.4 / 75.7, 75.8.
+  - At 13 streams: +5.0% on the means, but +2.0% against the nearer control. The two controls differ by 6%.
+  - Plain chat unchanged: 13 streams 101.5 / 101.5 against 101.3 / 101.8.
+- Host trace (exposed path, token wait's end to submit end, median a step):
+  - 13 rows: mask fill 0.83-0.84 -> 0.37-0.38 ms; exposed path 2.37-2.43 -> 1.97-2.04 ms. That saves about 0.39 ms
+    of a 13.2 ms step, about 3%. The barrier also waits for the ranks' arrival skew, so it saves less than the
+    microbench's 0.57 ms.
+  - 1 row: mask fill 0.10-0.12 -> 0.17-0.21 ms (+0.08 ms, the barrier with no work to share).
+- **Refuted** under the +4% line at 13 streams (expected about 3% from the trace, measured +2% to +5% inside
+  control noise), with a small loss at 1 row. A row threshold, for example 4 rows, would remove the 1-row cost but
+  not lift 13 streams over the line. Flag left unmerged.
