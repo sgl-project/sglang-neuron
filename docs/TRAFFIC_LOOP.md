@@ -957,3 +957,25 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
   sum (about 2 ms) matches the profiled step's excess: 11.7 ms against about 8.9 ms unprofiled (113 tok/s). So the
   stalls are profiler capture, not imbalance.
 - **Closed.** The decode experts are bound by their instruction stream, not by rank imbalance.
+
+### Decode experts expert-parallel at 13 rows: closed by estimate (2026-12-20)
+
+- No such path exists. The Qwen3-VL decode experts (moe_lowc_bf16.py) take TP slices of every expert. The
+  expert-parallel copy (gate_up_ep / down_ep, bf16) feeds only the 2048-token prefill. Building it would mean a new
+  decode kernel with whole experts and a second, fp8 expert-parallel weight copy.
+- Dispatch and combine cost nothing extra: after the attention all-reduce every rank already holds all 13 rows, and
+  the existing MoE all-reduce sums the per-rank partial outputs. So the whole question is the slowest rank's load.
+- Load, uniform routing simulated (13 tokens x top-8, 20000 trials): 72.7 distinct experts a layer (the profile
+  says about 71).
+  - Pure expert parallelism (8 experts a rank): the mean rank hits 4.5 experts, the slowest about 6.9. The slowest
+    rank streams 1.51x the weight columns of today's TP16 rank.
+  - Expert parallelism across the 4 devices with TP4 inside each: the slowest device hits about 21 of its 32
+    experts. That rank streams 1.16x.
+  - Real routing is less uniform than this, so these are lower bounds.
+- The 13-row layer is bound by the Tensor Engine's intake of weight columns: 31 us busy of a 58 us window. Gate/up
+  is about 7 us of moving columns and about 4 us of per-instruction cost.
+  - Scaling the busy time: pure expert parallelism is about +16 us a layer slower. The hybrid is about +5 us, against
+    at most about 6 us of per-instruction savings (gate/up 4, down about 2).
+  - Best case for the hybrid is about -1 us a layer, under the 6.25 us (0.3 ms a step) line.
+- **Closed, nothing built.** TP16 is balanced by construction, and any expert-parallel layout adds slowest-rank
+  intake that is larger than or equal to what it saves.
