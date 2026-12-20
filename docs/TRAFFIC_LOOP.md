@@ -868,3 +868,24 @@ path, 3.4-5.6 us each, ~6 us a layer with no other engine computing. The activat
   Forced tool calls (topk_topp) 1 / 6 / 13: first token 79.0 / 87.3 / 89.6 ms (was 131 / 180 / 197 in q3vl-trf-gcust),
   first argument chunk 170 / 237 / 290 ms, decode 176.2 / 102.2 / 79.4 tok/s. Greedy: first token 79.8 / 88.2 / 91.0
   ms, 177.4 / 99.3 / 75.0 tok/s.
+
+### 2026-12-20: the 13-row all-reduce, size and runtime method
+
+98 all-reduces a step at 13 rows (2 a layer), [13, 2048] bf16 (53 KB), 14.4 us each on the device in serving,
+1.41 ms a step, 0.87 ms of it with no engine computing. Chained-all-reduce bench at TP16 on one 4-chip unit
+(scripts/ar_chain_bench.py with ARB_SHAPES, qwen3-vl 749840f; per all-reduce, the two small adds included), node -9
+and -22:
+- Size sweep, two passes: 4 KB 11.2 / 8.9 us, 13 KB 12.0 / 12.6, 27 KB 15.0 / 14.0, 53 KB 21.3-22.3 / 19.4-21.5,
+  106 KB 24.9 / 23.4. About 6 us between 27 and 53 KB, 3 us between 53 and 106.
+- Hypothesis: the 53 KB size takes a slower runtime method or buffer setting, so another setting saves 0.3 ms a
+  step (3.1 us an all-reduce). The method is proven applied by the runtime log (NEURON_RT_LOG_LEVEL=INFO prints
+  alg(N) for each posted all-reduce: Mesh family 2, Ring 0, Kangaring 3) and by the timings changing.
+  - control 22.0 / 22.3 us at 53 KB (15.5-17.1 at 27 KB, 12.1 at 4 KB);
+  - NEURON_RT_DBG_MESH_DOUBLE_BUF=1 21.5; MESH_CHANNEL_BUFFER_SIZE 64 KB 21.7, 128 KB 21.3; NEURON_RT_DBG_RDH_CC=1 21.2
+    (no effect);
+  - NEURON_RT_CC_ALG_TYPES (valid names are INTRA_/INTER_..._ALG): INTRA_LATENCY_OPT_MESH 22.4 (4 KB 16.6),
+    INTRA_SINGLE_STEP_MESH 22.4, INTRA_BW_OPT_MESH 23.5, INTRA_RING 91.3, INTRA_KANGARING 126.8; INTRA_RDH,
+    INTRA_GROUPED_MESH, INTRA_FULL_MESH and INTRA_CHIP_SB2SB_RDH_MESH alone fail at init.
+- **Refuted.** The default (Mesh) is the fastest method at 53 KB and at 4 KB; no runtime setting moves it. The
+  size cost (about 6 us from 27 to 53 KB) is only reachable by moving fewer bytes, which needs a numerics change
+  (an fp8 or narrower all-reduce) or fewer rows. Not pursued.
