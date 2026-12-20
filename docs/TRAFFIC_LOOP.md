@@ -1004,3 +1004,31 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
   - 1 stream: 176 -> 182 tok/s (+3%, k=1). 6 streams: 102 -> 94 (-7%). 13 streams: 79 -> 65 (-18%).
 - **Closed, nothing built.** No stream count reaches +10%. At 1.2 tokens a step, the extra verify rows cost more
   than they return.
+
+### Grammar decode split into a forward launch and a masked sampler launch: closed by estimate (2026-12-20)
+
+- Idea: under device grammar, launch the forward (to the logits) at its forward, overlapped. Then launch a small
+  masked sampler graph on the device logits once the host has filled the mask.
+- Blocker: the program-switch fence (model_executor/program_fence.py). Every model execution whose NEFF differs from
+  the rank's last one first drains this rank's submitted executions on the device, then meets the TP ranks on the
+  host. The graphs share the runtime's collective buffers, and the sampler needs a collective (the cross-rank
+  greedy or top-k pick).
+  - Alternating forward and sampler switches programs at every launch, so at most one graph is ever queued.
+  - The sampler's submit waits for the forward to finish. The next forward's submit waits for the sampler.
+  - So every submit and the scheduler's launch path between the two are exposed, where plain chat hides them by
+    queueing the next forward behind the running one.
+- Estimate at 13 rows, from the early-inputs host trace (today 12.6 ms a step, 79 tok/s; plain chat 9.85 ms).
+  - Exposed time per step:
+    - device forward plus sampler: about 9.85 + 0.15 ms (the sampler graph's own collective and epilogue);
+    - the sampler submit: 0.2-0.68 ms;
+    - the next forward's launch path after the sampler ends: scheduling, receive and select 1.0-1.1 ms, input
+      build 0.42, submit 0.68;
+    - two fences: about 0.1 ms.
+  - Result: about 12.0 ms optimistic, 12.8 ms with today's submit, so 83 down to 78 tok/s against the 83 line.
+  - The mask fill and upload (0.97 ms) do come off the critical path. But the forward's launch path goes onto it.
+- 1 stream: about 3.3 ms of device plus the same 2.3-2.8 ms of exposed launch path, against today's 5.70 ms. No
+  gain.
+- A sampler with no collective would avoid the fence. But then each rank holds only its shard's candidate: the
+  host would need a host all-gather to learn the token before the next mask, on the critical path. Or the next
+  forward would resolve it, too late for the mask.
+- **Closed, nothing built.** At best it meets +5% at 13 streams, realistically it loses, and it loses at 1 stream.
