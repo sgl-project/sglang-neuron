@@ -658,3 +658,54 @@ running, 20 us is semaphore waits only and 6 us has no instruction at all. Seria
   moderation 127 ms at 1 stream (same as the -O2 run, 268.5 / 142.1 / 102.1). Forced tool calls 1 / 6 / 13: first
   token 131 / 180 / 197 ms; 6 / 13 streams 120.5 / 78.7 tok/s (earlier 102.5 / 76.4; 6 streams move about 4% run to
   run). At 1 stream the 3 samples are too short to read (median 17 tokens; the long one 180.7 tok/s, earlier 175.6).
+
+### 2026-12-19 (late): where the 13-stream chat step goes
+
+At 13 streams the chat traffic gets about 102 tok/s a stream, or 9.8 ms a token. Host trace of a 13-stream run on
+-22 (q3vl-trf-htr13, plugin 1001450, shipped greedy defaults; 108.3 tok/s per request, 9.82 ms a decode step over the
+8.4 s window):
+- 13-row decode launches follow each other every 7.50 ms (p10 7.39, p90 7.67). The host keeps up: the token wait is
+  5.2 ms of each step, and input build, submit and result handling overlap the device.
+- Prefills take 2.40 ms of every decode step (24.5% of the window). There are 42 prefill launches for 26 requests
+  (26 of 522 new tokens after the cached prefix, 16 of 1222). Each costs about 25 ms of host launch plus a ~50 ms
+  block on the next decode launch (the prefill's device run), about 79 ms a request in all. A 1.2k-in / 400-out
+  stream starts a new request every 400 steps, so the 12 other streams stall 13 x 79 ms per 400 steps.
+- So 7.50 (device decode) + 2.40 (prefill stalls) = 9.90 ms, against 9.82 measured.
+
+Device decode step at 13 rows, from the serving profile (anacc13, 7.68 ms profiled), per layer over 48 layers, with
+ceilings:
+- Experts (moe_lowc): 2.69 ms, 56 us a layer. Ceiling 17.7 us a layer: about 71 distinct experts of 128 at 13 x 8
+  picks, times 4.72 MB of fp8 gate/up/down each, is 335 MB a layer, 21 MB a rank at ~1.2 TB/s; the FLOPs are under
+  1 us. Gap 1.84 ms a step. The PE stationary-weight loads were found earlier to bound this kernel above the HBM rate.
+- Attention, its own work: 2.13 ms, 44 us a layer. That is attention_tkg 1.91 minus the 0.70 ms wait for the
+  previous layer's tail, plus HWDGE weight loads 0.34, block 0.15, qkv 0.12, mask 0.11, output projection 0.11 and
+  norm 0.09. Ceiling 11 us a layer: KV 8.7 plus qkv and output weights 2.5. Gap 1.59 ms.
+- Collectives and the previous layer's tail: 1.57 ms, 33 us a layer. That is collective-only 0.87 ms plus the 0.70
+  ms the next attention kernel waits on the residual add. There are 194 all-reduces of 106 KB bf16 a step, 4 a
+  layer, at a 14.4 us median, 2.8 ms in all, mostly overlapped. Ceiling about 3 us each at link rate (estimate),
+  0.6 ms a step. Gap about 1.0 ms.
+- Kernel prologues with no source line (custom-call): 0.63 ms, 13 us a layer, ceiling ~0.
+- Bare semaphores: 0.34 ms. Residual, norm and writes: 0.12 ms.
+- LM head, sampler and gathers: about 0.13 ms, against 0.035 ms for the LM head's 39 MB a rank.
+- Idle and the rest: about 0.10 ms.
+- These sum to 7.71 ms against 7.68 profiled. Unprofiled, the decode launch period is 7.50 ms.
+
+Ranked by measured minus ceiling, per decode step at 13 streams:
+1. Prefill stalls: 2.40 ms, against roughly 0.2-0.3 ms if a 1.2k-token prefill ran near its compute and weight
+   floor (an estimate of ~5 ms a prefill).
+2. Experts: 1.84 ms.
+3. Attention: 1.59 ms.
+4. Collectives and the layer tail: ~1.0 ms.
+5. Kernel prologues: 0.63 ms.
+
+The earlier profiles show the same trend. At 1 row the step is 3.38-3.59 ms, with experts 1.0, attention 0.9 and
+collectives 0.6-0.7. At 6 rows it is 5.89 ms, with attention 1.82 wall, experts 1.72 compute and collective-only
+1.07. Prefill stalls grow with the stream count, because each stream adds a prefill per 400 steps that stalls all the
+others. At 1 stream they are absent from the per-request speed.
+
+- Hypothesis for the top row: at 13 streams the decode loses about 2.4 ms a step to prefills, 79 ms a request, of
+  which only a few ms is the prefill's token work. Kill criterion: under 1 ms a step of prefill stall in the host
+  trace. **Confirmed** by the host trace above (2.40 ms a step, 24.5% of the window). The lever is the prefill's
+  fixed cost: 38.5 ms for even a 1-token cached prompt in the small program (system trace above), and ~54 ms for
+  the 2048 program, plus the first-decode block. The prefill work is owned by the prefill profile; this ranking is
+  handed to it.
