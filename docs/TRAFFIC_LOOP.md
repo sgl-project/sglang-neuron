@@ -609,6 +609,19 @@ running, 20 us is semaphore waits only and 6 us has no instruction at all. Seria
   128 a row per core), not with bytes. A kernel that loads 64 blocks of 16 tokens at 2048 would roughly halve that
   per-block part. The size of that part is not measured, so no gain is claimed. It needs an nkilib change, not a flag.
   Nothing built.
+- **Refuted: fewer, larger K blocks at 13 rows.** Test-only ablation q3vl-trf-kblkn: one device on -22, nkilib patched
+  in the job, output wrong by design (the larger-block outputs are NaN: half of k_sb is never written),
+  4-to-8-layer slope, 21 x 50 calls, two interleaved rounds. Each core's K fold is gathered by a plain indirect copy
+  in three ways, all moving the same bytes:
+  - 128 blocks of 8 tokens (as today): 75.7 / 75.7 us a layer;
+  - 64 blocks of 16 tokens: 76.5 / 76.4 us a layer;
+  - 32 blocks of 32 tokens: 76.5 / 76.8 us a layer.
+  The 8-layer totals are 626.8 / 625.4 against 618.2 / 624.4 and 622.8 / 624.1 us. The larger-block variants add a
+  small Vector copy from scratch, so the ablation is conservative. The saving is under 1 us a layer, so the per-block
+  cost is about 0, well below the 5 us kill line. Removing the transpose gave 0 and quartering the block count gives
+  0, so in this bench the K gather is not what bounds the attention layer. The 14.5 us GpSimd wait at
+  attention_tkg.py:2380 in the serving profile must wait on something upstream of the gather. A KV-load rewrite is
+  not worth building.
 - Measured: the customer configuration on the current head (qwen3-vl 1098957, plugin 4d5a9f9: topk_topp, device
   grammar with early inputs, -O2, 32k ladder; q3vl-trf-gcust, node shared with two profiling jobs). Image gate: 3
   cold runs identical. Plain chat 1 / 6 / 13 streams: 267.3 / 141.6 / 101.8 tok/s, first token 70 / 77 / 75 ms,
