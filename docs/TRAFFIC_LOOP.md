@@ -1244,3 +1244,29 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
   costs nothing measurable.
 - **Confirmed**: 1P2D on 12 devices gives 26 streams at 124.0-124.4 tok/s (aggregate ~2800 tok/s), over the 118
   kill line on every run; only the 13-moderation burst gets slower. Gate pass. Logs in /tmp/trf/joblogs/q3vl-1p2d-*.
+
+### 13-row MoE all-reduce hidden under the expert kernel: closed by estimate (2026-12-20)
+
+- Hypothesis: issuing the MoE output's all-reduce in pieces from inside the 13-row expert kernel (moe_lowc_bf16.py),
+  as column blocks of the down projection finish, or overlapping it with the next layer's attention start, hides at
+  least 6.25 us a layer (0.3 ms a step). Nothing built; no branch made.
+- Where a piece could start: nowhere early. Every tile's down matmul adds into one PSUM bank that holds all 2048
+  columns, so no column is final until the last expert tile is done. After that the kernel only does the two-core
+  sum and the store (about 2-3 us). So in today's kernel there is no compute left to hide a piece under.
+- Reordered kernel (all gate/up first, then the down projection one column block at a time): the most it could hide
+  under is the down matmul, about 9 us a layer (0.44 ms a step at 13 rows). But today the down matmul runs under the
+  weight stream. Moved to the end, it lengthens the kernel by up to that same 9 us.
+- Cost of the pieces: each all-reduce has a fixed cost of about 9-11 us (size sweep: 4 KB 8.9-11.2 us, 27 KB
+  14-15, 53 KB 19.4-22.3). The calls run one after another: splitting the prefill all-reduce into 2 or 4 pieces
+  made first token 69 -> 73 / 77 / 83 ms. With 2 pieces, about 10 us of extra collective time buys at most about
+  4.5 us of overlap, a net loss of about 5 us a layer.
+- Best case, if the pieces could run at the same time: the exposed tail drops from a 53 KB all-reduce to a 27 KB
+  one. That is 6-7 us in the bench and about 4.4 us at the serving rate (14.4 us for 53 KB), before the reorder's
+  cost. Under 6.25.
+- The next layer's attention start: already tested (the input-independent attention work did not overlap usefully).
+  In serving, about 5.5 us of each 14.4 us all-reduce already sits under other work (only 8.9 us has no engine
+  computing).
+- A plain in-kernel all-reduce at the end, as the 1-row kernel's opt-in QWEN3_VL_MOE_T1_AR does (whole [H] on one
+  shared HBM tensor), only removes a graph boundary and the add. By the ATTN_RESID result that is about 2.7 us a
+  layer. Under the line.
+- **Closed by estimate.** The ceiling is under 6.25 us a layer in every form, so nothing was built or benched.
