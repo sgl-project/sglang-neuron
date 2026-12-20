@@ -1171,3 +1171,43 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
   is 15x less exact than bf16. The reduce-scatter alone costs more than the whole bf16 all-reduce, so no split
   form can win, and the gather form moves 16x the bytes. Even a perfect halving would save only about 3.3 us on
   this node (27 KB is 18.6 us here). Not wired.
+
+### 2026-12-20: prefill-decode disaggregated serving removes the 13-stream prefill stalls
+
+- Hypothesis: at 13 streams a decode step is 9.82 ms, of which ~2.40 ms is prefill stalls (each prefill runs on
+  the same device between decode steps: ~44 ms for a 522-token moderation prompt, ~58 ms for a 1222-token chat).
+  A PD decode server never runs a prefill, so its step drops toward the 7.50 ms device decode: ~131 tok/s
+  estimated. Kill line: 13-stream chat tok/s on the PD decode must beat an aggregated control, same pod and
+  period, by more than 6%.
+- Layout: one pod on node -72 (q3vl-pd), 8 devices with EFA (xl-lnc2-trn3-efa). PD prefill server on cores
+  0-15 (`--disaggregation-mode prefill --dp-size 1`), PD decode server on cores 16-31 (`--disaggregation-mode
+  decode`), both `--disaggregation-transfer-backend nixl --disaggregation-bootstrap-port 8998` on the pod's
+  address, and the plugin's balancer in front. Control: the aggregated server alone on cores 0-15, before (ctl1)
+  and after (ctl2) the PD pair, the node otherwise quiet in our pod (another user's pod on the other 8 devices).
+  Customer config, plain vision bb02192 (topk_topp, device grammar on, tool-name early, 32k context, 512x512 image
+  grid), the decode with SGLang's default stream interval like the control.
+- No code change. Qwen3-VL is not refused in PD, NIXL LIBFABRIC works between two servers on one node, and the
+  decode server gets M-RoPE positions from SGLang itself (the decode batch keeps each request's multimodal
+  inputs, so its M-RoPE delta). The vision tower is built and run on the prefill only (its early-intake hook is
+  installed with the prefill graphs).
+- Gate: image gate 3 cold runs identical on every server, and the PD answer is token-identical to the aggregated
+  one (65 tokens). Four greedy text prompts (16-1235 tokens in, 56-160 out, cache flushed before each): 4/4
+  identical. No request errors in any run.
+- Speed (traffic bench `--stagger --mixed`, 3 rounds; control 1 / control 2 against PD run 1 / PD run 2):
+  - Chat at 1 / 6 / 13 streams: 267.3, 267.2 / 141.7, 142.1 / 104.2, 104.1 against 266.7, 266.1 / 159.1,
+    159.2 / 124.4, 124.4 tok/s. 13 streams +19.4%, 6 streams +12.2%, 1 stream flat.
+  - Chat first token at 1 / 6 / 13: 72, 70 / 74, 72 / 76, 76 ms against 86, 83 / 95, 89 / 89, 89 ms (+13-17 ms,
+    the KV hand-off and the decode's admission; still under 100 ms).
+  - Moderation alone (1 stream): 127, 127 against 141, 139 ms end to end.
+  - Mixed 13 (12 chat + one moderation after another): moderation 214, 214 (p90 332, 333) against 231, 232 ms
+    (p90 256, 239); chat 90.0, 90.1 against 124.4, 124.4 tok/s (+38%). Mixed 6: moderation 180, 180 (p90 242,
+    240) against 195, 195 ms (p90 200, 200); chat 121.6, 121.7 against 161.1, 160.9.
+  - 13 moderation calls at once: 702, 701 against 533, 532 ms.
+- Reading: the 13-stream decode reached 124.4 tok/s (8.0 ms a token) against the 131 estimate, and PD decode at
+  13 runs at its no-prefill rate even with moderation calls mixed in. The cost is ~14 ms of first token and of
+  moderation end to end at low load, and twice the chips: aggregate chat 1404 tok/s on 8 devices against 1242
+  on 4. At 13 streams the prefill server is busy about half the time (13 prefills of ~57 ms per 1.6 s request),
+  so one prefill server could feed about two decode servers; that 1P2D layout (12 devices, 26 streams at ~124)
+  was not run.
+- **Confirmed** over the kill line: +19.4% at 13 streams against both controls (control spread 0.1%, PD spread
+  0%). Gate pass. Logs in /tmp/trf/joblogs/q3vl-pd-*.
