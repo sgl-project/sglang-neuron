@@ -860,3 +860,10 @@ path, 3.4-5.6 us each, ~6 us a layer with no other engine computing. The activat
   run once per batch row, because each row's QK lands in its own PSUM tile. Merging them needs the QK eviction
   restructured; the per-row instruction share is under ~3 us a layer by the gate/up instruction-cost estimate
   above. Below the kill line; not built.
+- Measured: the customer configuration on the current heads with the forced-tool-call name fix on (plugin vision
+  720f285, qwen3-vl vision 749840f; topk_topp, device grammar with early inputs, -O2, 32k ladder,
+  QWEN3_VL_TOOL_NAME_EARLY=1; q3vl-trf-gcust2 on node 22, alone). Image gate: 3 cold runs identical. Plain chat
+  1 / 6 / 13 streams 267.2 / 141.7 / 101.5 tok/s, first token 71 / 73 / 76 ms, moderation 126 ms at 1 stream.
+  Forced tool calls (topk_topp) 1 / 6 / 13: first token 79.0 / 87.3 / 89.6 ms (was 131 / 180 / 197 in q3vl-trf-gcust),
+  first argument chunk 170 / 237 / 290 ms, decode 176.2 / 102.2 / 79.4 tok/s. Greedy: first token 79.8 / 88.2 / 91.0
+  ms, 177.4 / 99.3 / 75.0 tok/s.
