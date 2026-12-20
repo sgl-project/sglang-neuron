@@ -595,6 +595,20 @@ running, 20 us is semaphore waits only and 6 us has no instruction at all. Seria
   nothing. So the 14.5 us K wait in the profile is the indirect gather of small (8-token) blocks, not the transpose.
   A pre-transposed cache, a PE transpose or batched transposes cannot shorten it; only fewer, larger blocks (or a
   flat read) could.
+- Where the 8-token blocks come from: nkilib's block-KV load puts one cache block on each of the 128 SBUF partitions
+  per fold. With the context split over the two cores at 13 rows, each core needs a multiple of 128 blocks
+  (resize_cache_block_len_for_attention_tkg_kernel, attention_tkg_utils.py). So the 128-token SGLang page is cut to
+  bucket / 256 tokens: 8 at 2048, 16 at 4096. Each core reads 128 blocks a row at every bucket up to 32k. Blocks of 16
+  or 32 tokens, or a flat read, cannot be set at 2048 without rewriting the kernel's load and QK layout for fewer than
+  128 blocks a fold.
+- Measured, the cost of block size at a fixed block count (q3vl-trf-kblk2, one device on -22, qwen3-vl 30dcb42,
+  13 rows, 4-to-8-layer slope, 21 x 50 calls, buckets interleaved):
+  - 2048 bucket, 8-token blocks: 75.6 / 76.7 us a layer;
+  - 4096 bucket, 16-token blocks, twice the bytes: 78.7 / 78.9 us a layer.
+  Doubling the bytes and the block size costs only 2-3 us, so the K wait scales with the number of blocks (the
+  128 a row per core), not with bytes. A kernel that loads 64 blocks of 16 tokens at 2048 would roughly halve that
+  per-block part. The size of that part is not measured, so no gain is claimed. It needs an nkilib change, not a flag.
+  Nothing built.
 - Measured: the customer configuration on the current head (qwen3-vl 1098957, plugin 4d5a9f9: topk_topp, device
   grammar with early inputs, -O2, 32k ladder; q3vl-trf-gcust, node shared with two profiling jobs). Image gate: 3
   cold runs identical. Plain chat 1 / 6 / 13 streams: 267.3 / 141.6 / 101.8 tok/s, first token 70 / 77 / 75 ms,
