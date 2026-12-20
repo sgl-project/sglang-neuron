@@ -622,6 +622,36 @@ running, 20 us is semaphore waits only and 6 us has no instruction at all. Seria
   0, so in this bench the K gather is not what bounds the attention layer. The 14.5 us GpSimd wait at
   attention_tkg.py:2380 in the serving profile must wait on something upstream of the gather. A KV-load rewrite is
   not worth building.
+- What the 13-row attention layer spends its time on, two profiles:
+  - **Bench**: device profile of the control at 4 layers (q3vl-trf-kprof, one device on -22, qwen3-vl 9f4c990,
+    `scripts/engine_overlap.py`, pq_wait.py, pq_attn.py, `scripts/pq_semdep.py`). The device time is 307 us for 4
+    layers, 77 us a layer, the same as the bench slope. Per layer: compute 60.5 us, DMA issue with nothing else
+    running 6.5 us, exposed wait 10 us (sum 77).
+    - The attention core is 30 us of compute: QK matmul and weight loads (attention_tkg.py:2742) 8.4, PV (:4616) 5.7,
+      the softmax max (:2839 SELECT_REDUCE) 3.6, exp (:3417) 2.8, the activation table load (:3626) 2.7, the rest
+      under 1 us each.
+    - The per-layer kernel prologue is GpSimd instructions with no source line (the custom-call itself): 8.8 us a
+      layer, 6 us of it serial.
+    - The rest: rmsnorm 3.7, stream_shuffle_broadcast 2.8, qkv 2.6, the bench's residual add 2.3, rope 1.7, output
+      projection 1.7 us.
+    - In isolation the K gather is not exposed: the :2380 wait is 0.1 us and its issue with nothing else running is
+      3.9 us, which is why removing the transpose or the blocks saved nothing.
+  - **Serving**: in the 13-row serving profile (anaqc on -22, tar vision_2b02384, `scripts/pq_qctx.py`), each 14.5 us
+    GpSimd wait at attention_tkg.py:2380 ends as the Sync engine writes model.py:269, the previous layer's final
+    residual add (x + h after the experts and their all-reduce), in all 47 of 47 waits. The K gather is the
+    attention kernel's first gated instruction. So the wait is the next attention kernel, already started, waiting
+    for the previous layer's tail (experts, all-reduce, residual add), not attention work. The HWDGE weight-load
+    wait (attn_hwdge.py:44, 14.8 us) ends at the previous kernel's output projection cast in 45 of 45 waits. Of the
+    1.91 ms the step profile charges to attention_tkg.py, about 0.7 ms is this wait.
+  - Ceiling of the attention core at 13 rows, per core per layer:
+    - The KV read is about 8.7 us of HBM time.
+    - QK and PV each stream 13 x 1024 positions through the tensor engine, about 9.5 us each at one column a cycle,
+      whichever operand is stationary.
+    - Measured QK + PV is 14 us, so they sit near that tensor-engine floor already.
+  - The reducible parts are the softmax on Vector/Scalar (about 9 us, overlapped in part), the 8.8 us GpSimd prologue,
+    and in serving the previous layer's tail. That tail is the experts plus the collective, not attention. The
+    stage-by-stage stand-ins (V, QK, softmax, PV, output write, prologue) were not run: the profile already accounts
+    for the 77 us within 1 us.
 - Measured: the customer configuration on the current head (qwen3-vl 1098957, plugin 4d5a9f9: topk_topp, device
   grammar with early inputs, -O2, 32k ladder; q3vl-trf-gcust, node shared with two profiling jobs). Image gate: 3
   cold runs identical. Plain chat 1 / 6 / 13 streams: 267.3 / 141.6 / 101.8 tok/s, first token 70 / 77 / 75 ms,
