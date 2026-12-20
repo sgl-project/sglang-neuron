@@ -584,3 +584,9 @@ running, 20 us is semaphore waits only and 6 us has no instruction at all. Seria
   8-layer run without K transposes crashed with an NRT execution error (its garbage keys are the likely cause),
   so the per-layer slope (control 68.5 / 70.1 us) has no ablated twin. Next: a 2- or 4-layer ablation with K
   filled by a valid stand-in that reads the same bytes, before building a pre-transposed K cache.
+- Measured: the customer configuration on the current head (qwen3-vl 1098957, plugin 4d5a9f9: topk_topp, device
+  grammar with early inputs, -O2, 32k ladder; q3vl-trf-gcust, node shared with two profiling jobs). Image gate: 3
+  cold runs identical. Plain chat 1 / 6 / 13 streams: 267.3 / 141.6 / 101.8 tok/s, first token 70 / 77 / 75 ms,
+  moderation 127 ms at 1 stream (same as the -O2 run, 268.5 / 142.1 / 102.1). Forced tool calls 1 / 6 / 13: first
+  token 131 / 180 / 197 ms; 6 / 13 streams 120.5 / 78.7 tok/s (earlier 102.5 / 76.4; 6 streams move about 4% run to
+  run). At 1 stream the 3 samples are too short to read (median 17 tokens; the long one 180.7 tok/s, earlier 175.6).
