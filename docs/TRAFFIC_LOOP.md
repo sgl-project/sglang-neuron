@@ -757,3 +757,23 @@ others. At 1 stream they are absent from the per-request speed.
   fixed cost: 38.5 ms for even a 1-token cached prompt in the small program (system trace above), and ~54 ms for
   the 2048 program, plus the first-decode block. The prefill work is owned by the prefill profile; this ranking is
   handed to it.
+
+### 2026-12-19 (late): what bounds the 13-row expert layer
+
+Serving profile of the experts at 13 rows (anamoe, core 0, per layer): a 58 us window. Tensor is busy 31 us, 18.4 us
+of it with no other engine computing; Vector 15.9 (4.6 alone); Scalar 10.3 (1.3 alone). For 14.1 us no engine
+computes: 8.1 us only DMA issue, 1.6 us only semaphores, 4.2 us nothing. The serial time is the gate/up matmul line
+(moe_lowc_bf16.py:547): 565 matmuls and 565 stationary loads a layer, 13.2 + 10.7 us; down (:594) adds 3.7 + 2.0.
+Weights are about 10.5 MB a physical core a layer: about 180 GB/s over the window and 420 GB/s while the weight
+queues are busy (about 25 us), against about 600 GB/s a physical core.
+
+- Hypothesis: the gate/up tensor instruction stream, not the weight stream, bounds the layer. Kill line 0.3 ms a
+  step (6.25 us a layer). Test: one-rank expert bench at 13 tokens, fp8 weights, 4-to-8-layer slope, test-only
+  ablations on q3vl-moe-abl 96b68cc, each run twice with a control in between, node -9 (q3vl-trf-mabl):
+  - control 61.73 / 61.69 us a layer;
+  - a quarter of the gate/up matmuls (one PE column tile of four): 53.29 / 53.39, 8.4 us less, 0.40 ms a step;
+  - half the weight DMA bytes: 63.26 / 63.64, no gain.
+- **Confirmed.** The weight stream does not bound the layer, and three quarters of the gate/up matmuls cost 8.4 us
+  a layer. So the whole gate/up matmul stream costs about 11 us a layer (0.54 ms a step), the ceiling for a gate/up
+  rewrite. The lever is fewer tensor instructions and stationary loads for gate/up at 13 rows (565 a layer today),
+  for example fewer, wider moving tiles. Nothing built yet.
