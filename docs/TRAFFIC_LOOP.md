@@ -1060,3 +1060,33 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
 - Already refuted: the fill (batch matcher no gain at 13 rows, slower at 1) and the upload (packed words within
   noise). The submit is the runtime's own cost with direct submit.
 - Best combination: about 0.3 ms a step at 13 rows, under the 0.5 ms line. **Closed, nothing built.**
+
+### Prefill MoE collective pair (7.9 ms of the 1024 prefill): skew split, overlap and block size closed (2026-12-20)
+
+- Split, from the node 59 control's serve-window profile of one 1024 prefill (8 of 16 ranks, even ranks; pq_moeskew
+  in qwen3-vl pf-gate 54de94d). Profiled rank 0 wall 41.2 ms, matching the 40.7 ms unprofiled.
+  - Expert kernel per rank: 14.3-15.2 ms a prefill over 48 layers.
+  - Rank skew (slowest minus median rank, per layer): 2.63 ms summed, 2.32 ms as 48 x the median layer (48 us).
+    The two agree, so profiler stalls do not inflate it.
+  - The rest of the 7.9 ms, about 5.3-5.6 ms, is the all-gather and reduce-scatter transfer itself.
+- Row chunks, refuted: QWEN3_VL_PREFILL_MOE_CHUNKS=2 (fork q3vl-pf-moechunk e3d7b44, opt-in, default 1).
+  - The MoE runs on 2 row chunks, each with its own all-gather and reduce-scatter.
+  - Node 9: the 1024 prefill took 59.3 ms against 40.7, and the 2048 prefill 71.9 against 55.6. 291 collectives.
+    The image gate passed.
+  - Each chunk reloads every local expert's weights, and the expert kernel's cost is those weight reads. The 4-chunk
+    run was cancelled.
+- Column slices of the down projection, closed by estimate:
+  - Only the MoE reduce-scatter can hide behind compute (about 55 us x 48 = 2.6 ms). The all-gather must finish before
+    routing starts.
+  - 2 slices: hide 1.3 ms at most, minus 48 extra calls at about 10 us. Net about 0.8 ms.
+  - 4 slices: net about 0.5 ms.
+  - Either one also needs a rewrite of the vendor kernel.
+  - Expert-group slices need a full-size reduce-scatter per group (+2.6 ms each). Under the 3 ms line.
+- Smaller expert blocks, closed by estimate:
+  - The hybrid kernel asserts that the block is a multiple of 256, and our 256 is its minimum. The 128-block kernel
+    has no dynamic loop and runs every possible block.
+  - The kernel is bound by weight intake (tensor engine 17% busy in the one-device profile). Each block reloads its
+    expert's weights, at about 35-40 us a block.
+  - Removing all padding would save at most the tensor engine's share, under 2.6 ms of 15.2. Smaller blocks would add
+    weight reloads. Under the 3 ms line.
+- Balance: the 2.3-2.6 ms skew is itself below the 3 ms line, even if fully removed. **Closed, nothing merged.**
