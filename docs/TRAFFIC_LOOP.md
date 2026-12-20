@@ -905,3 +905,16 @@ and -22:
   overlap usefully, and the bench has no idle all-reduce time to hide work in. The serving question (hiding the
   K gathers under the previous layer's all-reduce, when the compute engines are idle) needs the previous layer's
   residual add fused into the attention kernel and a serving-scale test. That is a large build, held for a decision.
+
+### 2026-12-20: the previous residual add fused into the 13-row attention kernel (QWEN3_VL_MOE_ATTN_RESID alone)
+
+The fusion already exists as QWEN3_VL_MOE_ATTN_RESID=1 (the kernel takes the residual stream and the previous
+output and adds them on Vector with the graph add's bf16 round); it was only refuted before together with
+QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
+- 13-row chained attention slope bench, the chain run through the kernel's add (ATTNDEC_RESID=1, qwen3-vl 2b1e8fa),
+  shipped switches, interleaved, node -22 (q3vl-trf-ares): control 75.3 / 75.5 us a layer (4 to 8), fused 72.7 /
+  72.7: 2.7 us a layer, 0.13 ms a step.
+- Byte-equal: the sha256 of the 1-, 4- and 8-layer outputs is the same in all four runs.
+- **Refuted** (under the kill line). The fusion removes the graph's add and its boundary (about 2.7 us a layer);
+  the KV gathers then wait on the all-reduce output instead, which arrives at the same time as before. The 14.5 us
+  serving wait is the previous layer's experts and all-reduce, not the add.
