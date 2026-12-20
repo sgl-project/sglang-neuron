@@ -942,3 +942,18 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
 - **Refuted** (under the kill line). The fusion removes the graph's add and its boundary (about 2.7 us a layer);
   the KV gathers then wait on the all-reduce output instead, which arrives at the same time as before. The 14.5 us
   serving wait is the previous layer's experts and all-reduce, not the add.
+
+### Rank skew at 13 rows: closed (2026-12-20)
+
+- All-rank decode profile: 16 ranks, one profiled 13-row decode step, plugin 7238072 (shipped flags), node 22.
+  Tar vision_7238072_20261220053723.tar. Analysis: qwen3-vl scripts/pq_rankskew.py (b33d784). Rank clocks are
+  aligned on the all-reduce ends; the residual end spread is 1.2 us.
+- Every rank runs the same expert work: 174158 moe_lowc instructions on each. With TP16 and no expert parallelism,
+  every rank holds a 1/16 slice of every expert, so expert placement cannot unbalance the ranks.
+- Expert kernel span: 56 us a layer. Slowest rank minus median: median 1.7 us a layer, about 0.16 ms a step.
+- All-reduce entry skew (latest minus earliest trigger): median 3.4 us, about 2.1 us above the alignment noise,
+  so about 0.2 ms a step at 97 all-reduces. That is under the 0.3 ms line.
+- Tail: about 10% of layers have a stall of 76 to 312 us on one rank, which is a different rank each time. Their
+  sum (about 2 ms) matches the profiled step's excess: 11.7 ms against about 8.9 ms unprofiled (113 tok/s). So the
+  stalls are profiler capture, not imbalance.
+- **Closed.** The decode experts are bound by their instruction stream, not by rank imbalance.
