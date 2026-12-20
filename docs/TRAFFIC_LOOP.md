@@ -807,3 +807,22 @@ queues are busy (about 25 us), against about 600 GB/s a physical core.
     already differ (at chars 779, 595, 132: the prefix-cached prefill against the cold one, as in the seeded-repeat
     entry), so the unflushed gate is not a test of the flag; seeded topk_topp was identical on/off in 7/7 unflushed.
   - Shipped on vision, opt-in flag, on in the qwen3-vl job yaml. QWEN3_VL_TFT_TRACE stays off by default.
+
+The gate/up rewrite (fewer, wider tensor instructions), tested before and after building, kill line 0.3 ms a step
+(6.25 us a layer). Same one-rank slope bench at 13 tokens, fp8, node -9, controls interleaved (q3vl-trf-mabl2 on
+ablation branch q3vl-moe-abl 3d94ec3, q3vl-trf-mgu on q3vl-moe-guwide 9d0f432):
+- Control 61.67 / 61.68 us a layer.
+- Every gate/up matmul kept, half its moving columns (test-only): 58.31 / 57.45, 3.8 us less. With the quarter-matmul
+  result above (8.4 us), the gate/up time is about 7 us of moving columns and about 4 us of per-instruction cost.
+- No overflow tiles (QWEN3_VL_LOWC_CAP=40, measurement only: their compute on skipped loads): 57.23 / 57.49, 4.3 us,
+  0.21 ms a step, the whole cost of that compute.
+- Fewer gate/up instructions with the same columns, larger overflow tiles (TSO=12, LAST=0: 6 tiles, 384 matmuls
+  against 576): 60.08 / 58.64, 2.3 us, 0.11 ms a step.
+- Built: QWEN3_VL_LOWC_GU_G=2 (q3vl-moe-guwide 9d0f432), gate/up slots over 2 PE column tiles instead of 4, half the
+  matmuls and stationary loads, each twice as wide. Byte-equal output (sha256 the same at 1, 4 and 8 layers), but
+  70.45 / 69.93 us against 60.37 / 61.74: about 9 us a layer slower.
+- **Refuted.** The four PE column tiles run side by side, so the gate/up time is the moving-column stream per column
+  tile: about 7 us a layer, close to the Tensor Engine's intake rate for the weights (26 slots x 16 H tiles x 96
+  columns a core, 4 column tiles at a time). The HBM ceiling used above (17.7 us a layer for the whole layer)
+  missed this intake floor. Fewer instructions can save at most the ~4 us per-instruction share (0.2 ms a step),
+  under the kill line; wider instructions on fewer column tiles lose the parallelism. Flag left unmerged.
