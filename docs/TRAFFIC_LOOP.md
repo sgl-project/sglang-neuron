@@ -232,7 +232,7 @@ Config: plugin 92b5dac (shipping defaults), qwen3-vl 78101fa, cat_512x295.jpg se
   attention costs ~2.1-2.3 ms a step at 6x2048 and at 13x4096 alike (~44 us a layer) against an estimated
   ~0.24 ms of KV reads at 6 rows: a per-layer fixed cost, the next target (attention option sweeps in test).
 - Profile, 13 rows at 4096 (shipped 4096 ladder): 9.06 ms a step: experts (moe_lowc_bf16) 3.43 ms, attention
-  2.34 ms + its DMA work (attn_hwdge 0.56, custom-call 0.67), collectives 0.80 ms (194 all-reduces at 14 us),
+  2.34 ms + its DMA work (attn_hwdge 0.56, custom-call 0.67), collectives 0.80 ms (194 all-reduces at 14 us in a 2-step window: 98 a step),
   semaphores 0.34 ms; Tensor engine 67%. Estimate: ~73 distinct experts a layer at 13 x 8 picks, ~2.06 GB a rank
   a step, ~1.7 ms at HBM rate, but ~3.5 ms of 128x128 stationary-weight loads on the PE: the expert kernel sits at
   the PE load bound. 285 tok/s at 13 streams needs a ~3.5 ms step: below the sum of these floors' estimates
@@ -745,8 +745,9 @@ ceilings:
   previous layer's tail, plus HWDGE weight loads 0.34, block 0.15, qkv 0.12, mask 0.11, output projection 0.11 and
   norm 0.09. Ceiling 11 us a layer: KV 8.7 plus qkv and output weights 2.5. Gap 1.59 ms.
 - Collectives and the previous layer's tail: 1.57 ms, 33 us a layer. That is collective-only 0.87 ms plus the 0.70
-  ms the next attention kernel waits on the residual add. There are 194 all-reduces of 106 KB bf16 a step, 4 a
-  layer, at a 14.4 us median, 2.8 ms in all, mostly overlapped. Ceiling about 3 us each at link rate (estimate),
+  ms the next attention kernel waits on the residual add. There are 98 all-reduces a step (2 a layer, plus 2;
+  the profile window held 2 steps, 194 in all) of 53 KB bf16 ([13, 2048]), at a 14.4 us median, 1.41 ms a step
+  in all, 0.87 ms of it with no engine computing. Ceiling about 3 us each at link rate (estimate),
   0.6 ms a step. Gap about 1.0 ms.
 - Kernel prologues with no source line (custom-call): 0.63 ms, 13 us a layer, ceiling ~0.
 - Bare semaphores: 0.34 ms. Residual, norm and writes: 0.12 ms.
