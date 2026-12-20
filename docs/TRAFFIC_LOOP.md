@@ -584,6 +584,17 @@ running, 20 us is semaphore waits only and 6 us has no instruction at all. Seria
   8-layer run without K transposes crashed with an NRT execution error (its garbage keys are the likely cause),
   so the per-layer slope (control 68.5 / 70.1 us) has no ablated twin. Next: a 2- or 4-layer ablation with K
   filled by a valid stand-in that reads the same bytes, before building a pre-transposed K cache.
+- **Refuted: a K cache stored pre-transposed, at 13 rows.** The ablation reruns q3vl-trf-kabl2 and kabl3 ran on one
+  device on -22, with qwen3-vl 7023a42 and nkilib patched in the job. The K blocks are gathered with a plain indirect
+  copy straight into k_sb: the same bytes read, no transpose, finite values in the wrong layout. Each run timed 21
+  windows of 50 calls, with control, stand-in, control and stand-in in turn. The device-bound slope from 4 to 8
+  layers is:
+  - control 75.4 and 75.6 us a layer;
+  - stand-in 75.5 and 75.4 us a layer (8 layers: 625.0 / 625.6 against 626.4 / 625.5 us, spread 7-9 us).
+  The gain is 0 +- 0.3 us a layer. Graphs of 1-2 layers are host-bound (147 / 165 us whatever the kernel) and say
+  nothing. So the 14.5 us K wait in the profile is the indirect gather of small (8-token) blocks, not the transpose.
+  A pre-transposed cache, a PE transpose or batched transposes cannot shorten it; only fewer, larger blocks (or a
+  flat read) could.
 - Measured: the customer configuration on the current head (qwen3-vl 1098957, plugin 4d5a9f9: topk_topp, device
   grammar with early inputs, -O2, 32k ladder; q3vl-trf-gcust, node shared with two profiling jobs). Image gate: 3
   cold runs identical. Plain chat 1 / 6 / 13 streams: 267.3 / 141.6 / 101.8 tok/s, first token 70 / 77 / 75 ms,
