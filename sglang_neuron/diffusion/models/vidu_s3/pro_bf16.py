@@ -28,7 +28,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from sglang_neuron.diffusion.models.vidu_s3 import moe_kernel
+from sglang_neuron.diffusion.models.vidu_s3 import interleave, moe_kernel
 
 _PRO = "sglang.multimodal_gen.runtime.models.dits.vidu_s3.pro"
 _MINI = "sglang.multimodal_gen.runtime.models.dits.vidu_s3.mini"
@@ -422,6 +422,149 @@ def reduce_scatter_sequence(value: Tensor, counts, group) -> Tensor:
     return output
 
 
+#: VIDU_PRO_LOCAL_ROUTER (default on): the MoE layers of the Pro block graphs route each rank's own tokens only (see
+#: ``moe_forward``); 0 routes the gathered sequence on every rank, as SGLang does.
+_LOCAL_ROUTER = os.environ.get("VIDU_PRO_LOCAL_ROUTER", "1") == "1"
+#: VIDU_PRO_PADDED_SEQUENCE (default on): the dense MLPs and the Avatar attention's video projection run over the
+#: gathered sequence with its padding (``mlp_forward``, ``_AVATAR_GATHER_PADDED``)
+_PADDED_SEQUENCE = os.environ.get("VIDU_PRO_PADDED_SEQUENCE", "1") == "1"
+
+
+def moe_forward(self, x: Tensor, counts: tuple[int, ...] | None = None) -> Tensor:
+    """``MoE.forward`` over ``width`` padded rows per rank, routing each rank's own rows only.
+
+    SGLang gathers the sequence, then every rank runs the router over all of it: an fp32 all-reduce of the [T, 256]
+    logits (the router's projection is split by width) and sigmoid / top-8 over T rows, the same work on every rank,
+    0.76 ms of a 4.5 ms block at T = 3096 over 32 ranks; and the gathered rows are cut to the real tokens and padded
+    again for the reduce-scatter, two copies of the [T, 4096] sequence. Here the logits are reduce-scattered, each rank
+    picks the experts of its own ``width`` rows and the picks are gathered (8 weights and 8 indices a row); the
+    sequence stays padded throughout, and the padding rows get zero weights, so no expert computes them."""
+    group = self.tp_group
+    if counts is None or group is None or sum(counts) == 0:
+        return _moe_forward(self, x, counts)
+    size, width = len(counts), max(counts)
+    if x.shape[0] < width:  # outside the block graphs a rank holds just its own tokens
+        x = torch.cat([x, x.new_zeros((width - x.shape[0], *x.shape[1:]))])
+    tokens = x.new_empty((size * width, *x.shape[1:]))
+    _all_gather(tokens, x.contiguous(), group=group)
+    router = self.router
+    logits = F.linear(F.gelu(router.proj(tokens)).float(), router.gate.weight.float())
+    local = logits.new_empty((width, logits.shape[1]))
+    _reduce_scatter(local, logits, group=group)
+    scores = local.sigmoid()
+    indices = (scores + router.expert_bias).topk(router.top_k, dim=-1).indices
+    weights = scores.gather(-1, indices)
+    picks = torch.cat((weights / weights.sum(dim=-1, keepdim=True), indices.float()), dim=1)
+    routes = picks.new_empty((size * width, picks.shape[1]))
+    _all_gather(routes, picks.contiguous(), group=group)
+    # the same constant on every rank, so the ranks still trace one graph
+    real = torch.tensor([row < count for count in counts for row in range(width)], dtype=routes.dtype,
+                        device=routes.device)
+    weights, indices = routes[:, : router.top_k] * real[:, None], routes[:, router.top_k :].to(torch.int64)
+    partial = self._run_experts(tokens, weights, indices)
+    output = partial.new_empty((width, *partial.shape[1:]))
+    _reduce_scatter(output, partial.contiguous(), group=group)
+    return output
+
+
+_moe_forward = None
+
+
+def gather_padded(value: Tensor, counts, group) -> Tensor:
+    """``gather_sequence`` keeping the padding: rank r's ``counts[r]`` rows at ``r * width``, zeros after them."""
+    if group is None or sum(counts) == 0:
+        return value
+    width = max(counts)
+    if value.shape[0] < width:
+        value = torch.cat([value, value.new_zeros((width - value.shape[0], *value.shape[1:]))])
+    gathered = value.new_empty((len(counts) * width, *value.shape[1:]))
+    _all_gather(gathered, value.contiguous(), group=group)
+    return gathered
+
+
+def drop_padding(value: Tensor, counts, group) -> Tensor:
+    """The real rows of a ``gather_padded`` sequence (or of anything computed row by row from one)."""
+    width = max(counts) if counts else 0
+    if group is None or sum(counts) == 0 or min(counts) == width:
+        return value
+    return torch.cat([value[rank * width : rank * width + count] for rank, count in enumerate(counts)])
+
+
+def _padded_rows(counts) -> list[int]:
+    """Row r * width + j of the padded layout -> real row (padding rows -> 0)."""
+    width, rows, start = max(counts), [], 0
+    for count in counts:
+        rows += [start + j if j < count else 0 for j in range(width)]
+        start += count
+    return rows
+
+
+def pad_phases(phases, counts, group):
+    """RoPE phases of the real rows laid out as ``gather_padded`` rows (the padding rows take row 0's)."""
+    if group is None or sum(counts) == 0 or min(counts) == max(counts):
+        return phases
+    index = torch.tensor(_padded_rows(counts), dtype=torch.int64, device=phases.cos.device)
+    return type(phases)(phases.cos.index_select(0, index), phases.sin.index_select(0, index), *phases[2:])
+
+
+def padded_heads_to_sequence(value: Tensor, counts, group) -> Tensor:
+    """``heads_to_sequence`` of rows in the ``gather_padded`` layout: the padding rows are zeroed (as the zeros
+    ``heads_to_sequence`` pads with) and the rows go to the all-to-all as they are, without the split / pad / stack."""
+    if group is None or sum(counts) == 0:
+        return value
+    size, width = len(counts), max(counts)
+    if min(counts) != width:
+        real = torch.tensor([row < count for count in counts for row in range(width)], dtype=value.dtype,
+                            device=value.device)
+        value = value * real.view(-1, *([1] * (value.dim() - 1)))
+    send = value.reshape(size, width, *value.shape[1:])
+    flat = send.reshape(size, -1).contiguous()
+    received = torch.empty_like(flat)
+    _all_to_all(received, flat, group=group)
+    return received.reshape(send.shape).movedim(0, 1).flatten(1, 2).contiguous()
+
+
+def mlp_forward(self, x: Tensor, counts: tuple[int, ...] | None = None) -> Tensor:
+    """``MLP.forward`` over the padded sequence: the padding rows are zero in and zero out (no biases), so the gathered
+    rows go through the MLP and on to the reduce-scatter as they are, without the two [T, 4096] copies that cut the
+    padding out and put it back."""
+    group = self.tp_group
+    if counts is None or group is None or sum(counts) == 0:
+        return _mlp_forward(self, x, counts)
+    out = self.linear_fc2(F.gelu(self.linear_fc1(gather_padded(x, counts, group))))
+    output = out.new_empty((max(counts), *out.shape[1:]))
+    _reduce_scatter(output, out.contiguous(), group=group)
+    return output
+
+
+_mlp_forward = None
+
+#: MoEAttention.avatar: the video stream gathered with its padding, which is dropped from the projected q/k/v
+#: ([T, 3 x local heads x 128], 1/32 of the [T, 4096] rows at 32 ranks) instead of from the gathered rows.
+_AVATAR_GATHER = "    video = gather_sequence(video, video_counts, self.tp_group)\n"
+_AVATAR_GATHER_PADDED = "    video = gather_padded(video, video_counts, self.tp_group)\n"
+_AVATAR_SPLIT = "    q, raw_k, v = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))\n"
+_AVATAR_SPLIT_PADDED = (_AVATAR_SPLIT + "    raw_k, v = (drop_padding(x, video_counts, self.tp_group) for x in (raw_k, v))\n")
+_AVATAR_Q_ROPE = "    q = apply_rotary(self.q_layernorm(q), pos.video) + identity\n"
+_AVATAR_Q_ROPE_PADDED = ("    q = apply_rotary(self.q_layernorm(q), pad_phases(pos.video, video_counts, self.tp_group)) "
+                         "+ identity\n")
+_AVATAR_OUT = "heads_to_sequence(out[0], video_counts, self.tp_group)"
+_AVATAR_OUT_PADDED = "padded_heads_to_sequence(out[0], video_counts, self.tp_group)"
+
+#: VIDU_PRO_NORMED_HISTORY (default on): the Avatar blocks keep their K/V history with the keys already through
+#: k_layernorm / a_k_layernorm (a row-wise norm, the same rows either way), so a block normalizes its own chunk's keys
+#: once, where it needs them anyway, instead of every cached chunk's keys at each of its 3 x 29 calls per chunk.
+_NORMED_HISTORY = os.environ.get("VIDU_PRO_NORMED_HISTORY", "1") == "1"
+_AVATAR_NORMED = (
+    ("    k = apply_rotary(self.k_layernorm(raw_k), pos.video) + identity\n",
+     "    raw_k = self.k_layernorm(raw_k)\n    k = apply_rotary(raw_k, pos.video) + identity\n"),
+    ("    ak = apply_rotary(self.a_k_layernorm(raw_ak), pos.audio)\n",
+     "    raw_ak = self.a_k_layernorm(raw_ak)\n    ak = apply_rotary(raw_ak, pos.audio)\n"),
+    ("apply_rotary(self.k_layernorm(hk), pos.history_video)", "apply_rotary(hk, pos.history_video)"),
+    ("apply_rotary(self.a_k_layernorm(hak), pos.history_audio)", "apply_rotary(hak, pos.history_audio)"),
+)
+
+
 def heads_to_sequence(value: Tensor, counts, group) -> Tensor:
     """[all tokens, local heads, ...] -> [width padded tokens, all heads, ...]."""
     if group is None:
@@ -534,6 +677,7 @@ def _padded_avatar(graph, block, video, audio, refs, caption, step, pos, history
     totals = (pos.video.cos.shape[0], pos.audio.cos.shape[0], sum(pos.reference_sizes), pos.caption_tokens)
     padded = [_pad(value, total, group) for value, total in zip((video, audio, refs, caption), totals)]
     *streams, current = graph(block, *padded, step, pos, history, **kwargs)
+    interleave.block_submitted()
     if _KEEP_PADDED:
         return (*streams, current)
     return (*(_unpad(value, total, group) for value, total in zip(streams, totals)), current)
@@ -584,6 +728,29 @@ def install_graphs() -> None:
     pro.reduce_scatter_sequence = reduce_scatter_sequence
     pro.heads_to_sequence = heads_to_sequence
     pro._paired_mlp = _paired_mlp
+    global _moe_forward, _mlp_forward
+    if _LOCAL_ROUTER and _moe_forward is None:
+        _moe_forward = pro.MoE.forward
+        pro.MoE.forward = moe_forward
+    if _PADDED_SEQUENCE and _mlp_forward is None:
+        _mlp_forward = pro.MLP.forward
+        pro.MLP.forward = mlp_forward
+    swaps = ((_AVATAR_GATHER, _AVATAR_GATHER_PADDED), (_AVATAR_SPLIT, _AVATAR_SPLIT_PADDED), (_AVATAR_Q_ROPE, _AVATAR_Q_ROPE_PADDED),
+             (_AVATAR_OUT, _AVATAR_OUT_PADDED)) if _PADDED_SEQUENCE else ()
+    swaps += _AVATAR_NORMED if _NORMED_HISTORY else ()
+    if swaps and not getattr(pro.MoEAttention.avatar, "_vidu_patched", False):
+        avatar = pro.MoEAttention.avatar
+        source = textwrap.dedent(inspect.getsource(avatar))
+        for old, new in swaps:
+            if source.count(old) != 1:
+                raise RuntimeError(f"MoEAttention.avatar: {old.strip()!r} moved")
+            source = source.replace(old, new)
+        pro.gather_padded, pro.drop_padding = gather_padded, drop_padding
+        pro.pad_phases, pro.padded_heads_to_sequence = pad_phases, padded_heads_to_sequence
+        namespace = {}
+        exec(compile(source, inspect.getsourcefile(avatar), "exec"), vars(pro), namespace)
+        namespace["avatar"]._vidu_patched = True
+        pro.MoEAttention.avatar = namespace["avatar"]
     _install_collective_chain(pro)
     editing = pro.MoEBlock.editing
     source = textwrap.dedent(inspect.getsource(editing))

@@ -17,13 +17,14 @@ from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import ViduS3Pipelin
 from sglang.multimodal_gen.runtime.pipelines.vidu_s3 import ViduS3Pipeline
 
 from sglang_neuron.diffusion import envs
-from sglang_neuron.diffusion.models.vidu_s3 import VIDU_S3_HF_ID, graphs, mesh, patches, pro_bf16
+from sglang_neuron.diffusion.models.vidu_s3 import VIDU_S3_HF_ID, graphs, mesh, patches, pro_bf16, pro_prelude
 from sglang_neuron.sglang_patches import diffusion_mesh_rank_order
 
 logger = logging.getLogger(__name__)
 
 patches.install()
 pro_bf16.install()
+pro_prelude.install()
 # The refiner's and the backbone's Ulysses exchange is an all_to_all over each SP group.
 diffusion_mesh_rank_order.use_ulysses_blocks()
 if not envs.SGLANG_NEURON_VIDU_S3_EAGER:

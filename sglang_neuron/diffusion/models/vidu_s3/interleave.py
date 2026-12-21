@@ -17,6 +17,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import os
+import threading
 from dataclasses import replace
 
 import torch
@@ -45,11 +46,74 @@ def refiner_noise_enabled() -> bool:
     return enabled() or preupload_enabled()
 
 
-def refiner_noise(noise_seed: int, host_noise: torch.Tensor, device) -> torch.Tensor:
+#: Realtime Avatar: the next chunk's refiner noise, drawn on the host while this chunk refines (``refiner_noise``'s
+#: ``frame``), for the next backbone stage to upload (``upload_next_refiner_noise``).
+_NEXT_NOISE: dict[int, torch.Tensor] = {}
+
+
+def refiner_noise(noise_seed: int, host_noise: torch.Tensor, device, frame=None) -> torch.Tensor:
+    """The frame's noise: the device copy uploaded ahead, else ``host_noise`` uploaded now.
+
+    ``frame`` (realtime Avatar): ``(seed, first, offset, count)``, the window refining frames ``first ..
+    first + count - 1`` of the session and this one at ``offset``. At the window's last frame the next window's
+    noises (the ``count`` frames after it, the steady chunk) are drawn on the host as the refiner draws them, for the
+    next chunk's backbone stage to upload next to its own uploads (``upload_next_refiner_noise``): those wait for the
+    previous chunk anyway, while one here, behind the backbone's graphs, waits for all of them and leaves the cores
+    idle until the refiner's first graph is submitted. A frame not drawn ahead (the first chunks) is uploaded here."""
     noise = _REFINER_NOISE.get(noise_seed)
     if noise is None or noise.shape != host_noise.shape:
-        return host_noise.to(device)
+        noise = host_noise.to(device)
+    if frame is not None and os.environ.get("VIDU_RT_REFINER_NOISE_AHEAD", "1") == "1":
+        seed, first, offset, count = frame
+        if offset == count - 1:
+            _NEXT_NOISE.clear()
+            for f in range(first + count, first + 2 * count):
+                key = _refiner_seed(seed, f)
+                generator = torch.Generator(device="cpu").manual_seed(key)
+                _NEXT_NOISE[key] = torch.randn(host_noise.shape, generator=generator, dtype=host_noise.dtype)
     return noise
+
+
+def upload_next_refiner_noise(device) -> None:
+    """The noises ``refiner_noise`` drew ahead, onto ``device`` (the session's previous ones dropped)."""
+    if not _NEXT_NOISE:
+        return
+    _REFINER_NOISE.clear()
+    for key, noise in _NEXT_NOISE.items():
+        _REFINER_NOISE[key] = noise.to(device)
+    _NEXT_NOISE.clear()
+
+
+#: Realtime Avatar: a chunk's reply (``Scheduler.return_result``: the frames' spill, pickle and send, 30-40 ms holding
+#: the GIL) is ready when the cores finish the chunk, which is when the next chunk's backbone stage, waiting on the
+#: same cores for its upload, goes on to submit its blocks; the two threads then share the GIL, the submission
+#: stalls ~26 ms with the cores idle. VIDU_RT_REPLY_AFTER_SUBMIT (default on): the reply waits (at most
+#: _REPLY_WAIT_S, for a session's last chunk) until the next chunk has _REPLY_AFTER_BLOCKS blocks queued.
+_REPLY_AFTER_SUBMIT = os.environ.get("VIDU_RT_REPLY_AFTER_SUBMIT", "1") == "1"
+_REPLY_AFTER_BLOCKS = 16
+_REPLY_WAIT_S = 0.1
+_submitted = threading.Event()
+_submitted.set()
+_blocks = [0]
+
+
+def chunk_submitting() -> None:
+    """The backbone stage of a realtime chunk starts: hold replies until its blocks are queued."""
+    if _REPLY_AFTER_SUBMIT:
+        _blocks[0] = 0
+        _submitted.clear()
+
+
+def block_submitted() -> None:
+    if not _submitted.is_set():
+        _blocks[0] += 1
+        if _blocks[0] >= _REPLY_AFTER_BLOCKS:
+            _submitted.set()
+
+
+def wait_submitted() -> None:
+    """In the reply's thread: until the chunk in submission has its first blocks queued (or _REPLY_WAIT_S)."""
+    _submitted.wait(_REPLY_WAIT_S)
 
 
 def _refiner_seed(seed: int, frame: int) -> int:

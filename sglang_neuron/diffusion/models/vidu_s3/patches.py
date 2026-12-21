@@ -194,6 +194,37 @@ def _install_audio_encoding_threads() -> None:
     cls.forward = threaded
 
 
+def _folded_copy(encoder):
+    """``encoder`` copied with every Conv1d a plain one holding its weight_norm-computed weight. The original is not
+    touched: the legacy hook's cached ``weight`` (a non-leaf tensor, which deepcopy refuses) is set aside for the copy,
+    and the parametrized conv is replaced rather than un-parametrized (``remove_parametrizations`` edits its class,
+    which the copy shares with the original)."""
+    import copy
+
+    from torch.nn.utils.weight_norm import WeightNorm
+
+    convs = {name: m for name, m in encoder.named_modules() if isinstance(m, torch.nn.Conv1d)}
+    legacy = [m for m in convs.values() if "weight" in m.__dict__]
+    saved = [m.__dict__.pop("weight") for m in legacy]
+    try:
+        out = copy.deepcopy(encoder)
+    finally:
+        for m, weight in zip(legacy, saved):
+            m.__dict__["weight"] = weight
+    for name, m in convs.items():
+        hooks = [h for h in m._forward_pre_hooks.values() if isinstance(h, WeightNorm)]
+        weight = hooks[0].compute_weight(m) if hooks else m.weight
+        plain = torch.nn.Conv1d(m.in_channels, m.out_channels, m.kernel_size, stride=m.stride, padding=m.padding,
+                                dilation=m.dilation, groups=m.groups, bias=m.bias is not None,
+                                device=weight.device, dtype=weight.dtype)
+        plain.weight.data.copy_(weight.detach())
+        if m.bias is not None:
+            plain.bias.data.copy_(m.bias.detach())
+        parent, _, leaf = name.rpartition(".")
+        setattr(out.get_submodule(parent) if parent else out, leaf, plain)
+    return out
+
+
 def _install_shared_audio_condition() -> None:
     """Realtime Avatar: encode each chunk's audio on one rank and broadcast the tokens (VIDU_AUDIO_SHARED=0 keeps
     upstream's every-rank encoding).
@@ -201,7 +232,13 @@ def _install_shared_audio_condition() -> None:
     Upstream encodes on every rank so the request needs no pickling, but on one host the 32 copies of DAC + Wav2Vec
     fight over the CPUs: a chunk took 0.66 s even with each rank capped at its 6 CPUs. Alone, DAC + Wav2Vec take
     79 + 14 ms at 24 threads (more threads get slower: 48 -> 134 ms, 192 -> 7 s), and the result is 25 tokens x 832
-    floats. Same function on the same input, so the tokens are the ones every rank used to compute."""
+    floats. Same function on the same input, so the tokens are the ones every rank used to compute.
+
+    ``VIDU_AUDIO_DAC`` (default ``folded``): DAC on the host, on a copy of its encoder with the weight_norm folded
+    into plain convs (the same weights, recomputed from weight_g / weight_v on every call upstream): 71 vs 134 ms a
+    chunk, the same tokens bit for bit; ``upstream`` keeps the module as loaded. (On the device it is 9.8 ms, but its
+    copies wait for the core's queued work and the chunk gained nothing: 694.6 vs 682.1 ms.)"""
+    _DAC_MODE = os.environ.get("VIDU_AUDIO_DAC", "folded")
     if os.environ.get("VIDU_AUDIO_SHARED", "1") == "0":
         return
     import torch
@@ -216,6 +253,18 @@ def _install_shared_audio_condition() -> None:
 
     media = importlib.import_module("sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3_media")
 
+    def dac_folded(dac, wave):
+        # DacAudioVAE.encode (vidu_s3_audio) on the folded copy, kept on the module.
+        encoder = dac.__dict__.get("_vidu_dac_folded")
+        if encoder is None:
+            encoder = dac.__dict__["_vidu_dac_folded"] = _folded_copy(dac.encoder)
+        audio = wave.unsqueeze(0) if wave.ndim == 2 else wave
+        with torch.inference_mode():
+            latents = encoder(audio.to(encoder.proj_out.weight)).chunk(2, dim=1)[0]
+            if dac.norm_latents:
+                latents = (latents - dac.latents_mean.view(1, -1, 1)) / dac.latents_std.view(1, -1, 1)
+        return latents
+
     def encode_one(which, dac, speech, wave, previous):
         # audio_condition's two encoders, one at a time (they are independent): same inputs, same slicing.
         if previous is None:
@@ -226,7 +275,7 @@ def _install_shared_audio_condition() -> None:
             dac_wave = torch.cat((previous[..., -context:], wave), dim=-1)
             speech_wave = torch.cat((previous, wave), dim=-1)
         if which == "dac":
-            out = dac.encode(dac_wave)[..., -tokens:]
+            out = (dac_folded(dac, dac_wave) if _DAC_MODE == "folded" else dac.encode(dac_wave))[..., -tokens:]
         else:
             out = speech(speech_wave).transpose(1, 2)[..., -tokens:]
         if out.shape[-1] != tokens:
@@ -351,7 +400,9 @@ def _install_realtime_overlap() -> None:
     - The refiner uploads the chunk's DAC tokens (``audio_ref``) in its ``infer``, behind the backbone's graphs: the
       upload waits for them, and the refine's eager upscaler then starts on idle cores, one host launch at a time. The
       backbone stage uploads them instead, next to its own audio upload (which waits for the previous chunk anyway),
-      cast on the host to the refiner's BF16 as the refiner's ``.to(device, dtype)`` does, so that ``.to`` is a no-op."""
+      cast on the host to the refiner's BF16 as the refiner's ``.to(device, dtype)`` does, so that ``.to`` is a no-op.
+      The chunk's refiner noise goes up with them (``interleave.refiner_noise``): uploaded in the refine loop, the
+      first frame's waited there for all of the backbone's graphs (a third of rank 0's main-thread samples)."""
     if os.environ.get("VIDU_RT_OVERLAP", "1") == "0":
         return
     import functools
@@ -404,7 +455,14 @@ def _install_realtime_overlap() -> None:
         dac = batch.extra.get("audio_ref")
         device = getattr(self.model, "device", None)
         if isinstance(dac, torch.Tensor) and dac.device.type == "cpu" and getattr(device, "type", None) == "neuron":
-            batch.extra["_vidu_audio_ref"] = dac.to(torch.bfloat16).to(device)
+            from sglang_neuron.diffusion.models.vidu_s3 import interleave, pro_prelude
+
+            interleave.chunk_submitting()
+            # Pro: the chunk's copies as one (pro_prelude.stage_chunk)
+            if not pro_prelude.stage_chunk(self.model, batch.extra, batch.block_idx > 0, device):
+                batch.extra["_vidu_audio_ref"] = dac.to(torch.bfloat16).to(device)
+                # this chunk's refiner noise, drawn while the previous chunk refined (interleave.refiner_noise)
+                interleave.upload_next_refiner_noise(device)
         return backbone_realtime(self, batch)
 
     backbone._forward_realtime = backbone_uploading
@@ -432,6 +490,21 @@ def _install_realtime_overlap() -> None:
             self._async_output_save = True
 
     worker_module.GPUWorker.__init__ = init
+
+    from sglang_neuron.diffusion.models.vidu_s3 import interleave
+
+    scheduler = importlib.import_module("sglang.multimodal_gen.runtime.managers.scheduler").Scheduler
+    return_result = scheduler.return_result
+
+    @functools.wraps(return_result)
+    def reply_after_submit(self, *args, **kwargs):
+        interleave.wait_submitted()
+        return return_result(self, *args, **kwargs)
+
+    scheduler.return_result = reply_after_submit
+
+
+_GC_REFREEZE_S = float(os.environ.get("VIDU_GC_REFREEZE_S", "5"))
 
 
 def _install_gc_freeze() -> None:
@@ -467,8 +540,13 @@ def _install_gc_freeze() -> None:
 
     @functools.wraps(forward)
     def execute_forward(self, batch, *args, **kwargs):
+        t0 = time.perf_counter()
         result = forward(self, batch, *args, **kwargs)
-        if not self.__dict__.get("_vidu_gc_frozen"):
+        # A request that compiled (here: one over VIDU_GC_REFREEZE_S) leaves Dynamo's tracing garbage and new graph
+        # modules behind; left to the collector, a realtime Avatar Pro session after the compile one stalled every
+        # rank in a 3.8 s generation-2 collection (1.1M objects) on its last chunk. Collect and freeze again then.
+        slow = time.perf_counter() - t0 > _GC_REFREEZE_S
+        if not self.__dict__.get("_vidu_gc_frozen") or slow:
             self._vidu_gc_frozen = True
             t0 = time.perf_counter()
             gc.collect()
@@ -905,7 +983,8 @@ def _install_refiner_host_noise() -> None:
         module._vidu_refiner_noise = interleave.refiner_noise
         substitutions = (*_REFINER_NOISE[:2], (
             "frame.copy_(0.5 * frame + 0.5 * noise)",
-            "frame.copy_(0.5 * frame + 0.5 * _vidu_refiner_noise(noise_seed, noise, frame.device))"))
+            "frame.copy_(0.5 * frame + 0.5 * _vidu_refiner_noise(noise_seed, noise, frame.device, "
+            "(seed, first_new, offset, new.shape[2]) if avatar else None))"))
     from sglang_neuron.diffusion.models.vidu_s3 import upscale_ahead
 
     if upscale_ahead.enabled():
