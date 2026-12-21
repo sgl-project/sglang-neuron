@@ -18,6 +18,7 @@ The metadata is exact; the graph runner pads it to the compiled buckets. NeuronM
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import List, Optional
 
 import numpy as np
 import torch
@@ -36,6 +37,9 @@ class NeuronForwardMetadata:
     seq_lens: torch.Tensor  # [bs] int64 (CPU) total lens (prefix + new)
     positions: torch.Tensor  # [num_tokens] int64 (CPU)
     cached_seq_len: int = 0  # the prefill request's radix-cache prefix length (SGLang's extend_prefix_lens)
+    # a packed prefill's (prefill_pack, batch_size above 1) per-request new and prefix token counts, in batch order
+    extend_lens: Optional[List[int]] = None
+    prefix_lens: Optional[List[int]] = None
 
 
 class NeuronAttnBackend(AttentionBackend):
@@ -103,12 +107,17 @@ class NeuronAttnBackend(AttentionBackend):
             )
 
         cached = int(fb.extend_prefix_lens[:bs].max()) if is_prefill else 0
+        extend_lens = prefix_lens = None
+        if is_prefill and bs > 1:
+            extend_lens = [int(x) for x in (fb.extend_seq_lens_cpu or fb.extend_seq_lens.tolist())[:bs]]
+            prefix_lens = [int(x) for x in (fb.extend_prefix_lens_cpu or fb.extend_prefix_lens.tolist())[:bs]]
         if self.dcp is not None:
             out_cache_loc = self.dcp.local_slots(out_cache_loc)
         return NeuronForwardMetadata(
             is_prefill=is_prefill, batch_size=bs, num_tokens=int(out_cache_loc.shape[0]),
             block_table=self._block_table(req_pool_indices, seq_lens, bs), slot_mapping=out_cache_loc,
             seq_lens=seq_lens, positions=positions, cached_seq_len=cached,
+            extend_lens=extend_lens, prefix_lens=prefix_lens,
         )
 
     def _block_table(self, req_pool_indices: torch.Tensor, seq_lens: torch.Tensor, bs: int) -> torch.Tensor:
