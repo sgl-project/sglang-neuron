@@ -53,3 +53,47 @@ def stream_failure(line: bytes) -> Tuple[Optional[str], Optional[int]]:
     names one in its error envelope's ``code`` (400 for a request it refuses) and in an abort's ``status_code`` (500 for
     a KV transfer that failed); a line that is no JSON names none."""
     return _parse(line)[1:]
+
+
+def first_token_text(line: bytes) -> Tuple[str, Optional[str]]:
+    """What one ``data:`` line of a chat stream is to the prefill's first token (balancer --prefill-first-token):
+    ``("role", None)`` for the opening chunk (the role and no text), ``("content", text)`` for a chunk of text alone
+    (one choice, no finish, no tool calls, reasoning or logprobs), else ``("other", None)``."""
+    try:
+        chunk = json.loads(line[len(b"data:"):])
+    except ValueError:
+        return "other", None
+    choices = chunk.get("choices") if isinstance(chunk, dict) else None
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        return "other", None
+    choice = choices[0]
+    delta = choice.get("delta")
+    if choice.get("finish_reason") is not None or choice.get("logprobs") or not isinstance(delta, dict):
+        return "other", None
+    if delta.get("tool_calls") or delta.get("reasoning_content"):
+        return "other", None
+    content = delta.get("content")
+    if isinstance(content, str) and content:
+        return "content", content
+    if delta.get("role") and not content:
+        return "role", None
+    return "other", None
+
+
+def without_prefix(line: bytes, prefix: str) -> Tuple[Optional[bytes], str, bool]:
+    """A decode chat stream's ``data:`` line once the client has the prefill's first token text: (the line to send, or
+    None to drop it; the part of ``prefix`` still to match; whether the line failed to match). The decode's opening
+    chunk is dropped, since the client has the prefill's. A text chunk loses the part of ``prefix`` it starts with,
+    and is rewritten only when it holds more text than that."""
+    kind, text = first_token_text(line)
+    if kind == "role":
+        return None, prefix, False
+    if kind != "content":
+        return line, "", True
+    if prefix.startswith(text):
+        return None, prefix[len(text):], False
+    if not text.startswith(prefix):
+        return line, "", True
+    chunk = json.loads(line[len(b"data:"):])
+    chunk["choices"][0]["delta"]["content"] = text[len(prefix):]
+    return b"data: " + json.dumps(chunk, ensure_ascii=False, separators=(",", ":")).encode(), "", False
