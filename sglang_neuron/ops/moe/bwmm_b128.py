@@ -43,8 +43,22 @@ def _load():
     return mod
 
 
+# SGLANG_NEURON_MOE_B128_ROWS (measurement only, default 128): each 128-token block computes only its first ROWS
+# rows (gather, transposes, gate/up columns, down rows, exchange, store). Correct only while no block holds more than
+# ROWS tokens (a block's tokens fill its first slots); it prices a block variant of ROWS rows.
+ROWS_ENV = "SGLANG_NEURON_MOE_B128_ROWS"
+
+
+def rows():
+    import os
+
+    return int(os.environ.get(ROWS_ENV, "128") or "128")
+
+
 def _install(mod):
     TILE_SIZE, PSUM_SIZE, div_ceil = mod.TILE_SIZE, mod.PSUM_SIZE, mod.div_ceil
+    W = rows()
+    assert W in (32, 64, 128), f"{ROWS_ENV}={W}: 32, 64 or 128"
     kernel_assert = mod.kernel_assert
     original_check = mod.check_blockwise_mm_shard_I_kernel_compatibility
     original_store = mod.store_block_output_shard_over_block_size
@@ -73,7 +87,7 @@ def _install(mod):
         mine = shard_id * half
         theirs = (1 - shard_id) * half
         # this core's partial over its intermediate half, all H columns, as the library computes it
-        block_new = nl.ndarray((TILE_SIZE, H), dtype=cfg.io_dtype, buffer=nl.sbuf)
+        block_new = nl.ndarray((W, H), dtype=cfg.io_dtype, buffer=nl.sbuf)
         GUP_N_TILES = div_ceil(dims.I_TP_sharded, TILE_SIZE)
         H_tile_size = min(1024, H)
         h_i_upper = div_ceil(H, H_tile_size)
@@ -89,31 +103,31 @@ def _install(mod):
                 dp_load_dst=dp_load_dst_lst)
             down_proj_lst = []
             for _ in range(num_h_tiles):
-                down_proj_lst.append(nl.ndarray((TILE_SIZE, PSUM_SIZE), dtype=nl.float32, buffer=nl.psum))
+                down_proj_lst.append(nl.ndarray((W, PSUM_SIZE), dtype=nl.float32, buffer=nl.psum))
             for h_j in range(num_h_tiles):
                 num_h_elems = min(PSUM_SIZE, H - (H_tile_size * H_tile1024_idx + PSUM_SIZE * h_j))
                 for i_i in range(GUP_N_TILES):
                     num_i_elems = min(TILE_SIZE, dims.I_TP_sharded - TILE_SIZE * i_i)
                     nisa.nc_matmul(
-                        dst=down_proj_lst[h_j][0:TILE_SIZE, 0:num_h_elems],
-                        stationary=intermediate_states[i_i][0:num_i_elems, 0:TILE_SIZE],
+                        dst=down_proj_lst[h_j][0:W, 0:num_h_elems],
+                        stationary=intermediate_states[i_i][0:num_i_elems, 0:W],
                         moving=dp_weights[i_i].ap(pattern=[[H_tile_size, num_i_elems], [1, num_h_elems]],
                                                   offset=PSUM_SIZE * h_j),
                     )
                 col = H_tile_size * H_tile1024_idx + PSUM_SIZE * h_j
-                nisa.tensor_copy(src=down_proj_lst[h_j][0:TILE_SIZE, 0:num_h_elems], engine=nisa.scalar_engine,
-                                 dst=block_new[0:TILE_SIZE, col:col + num_h_elems])
+                nisa.tensor_copy(src=down_proj_lst[h_j][0:W, 0:num_h_elems], engine=nisa.scalar_engine,
+                                 dst=block_new[0:W, col:col + num_h_elems])
         # the cores swap hidden halves: this core sends its partial of the other's half and receives the other's
         # partial of its own half
-        result = nl.ndarray((TILE_SIZE, half), dtype=cfg.io_dtype, buffer=nl.sbuf)
-        nisa.sendrecv(src=block_new[0:TILE_SIZE, theirs:theirs + half], dst=result[0:TILE_SIZE, 0:half],
+        result = nl.ndarray((W, half), dtype=cfg.io_dtype, buffer=nl.sbuf)
+        nisa.sendrecv(src=block_new[0:W, theirs:theirs + half], dst=result[0:W, 0:half],
                       send_to_rank=(1 - shard_id), recv_from_rank=(1 - shard_id), pipe_id=0)
-        nisa.tensor_tensor(data1=block_new[0:TILE_SIZE, mine:mine + half], data2=result[0:TILE_SIZE, 0:half],
-                           op=nl.add, dst=result[0:TILE_SIZE, 0:half])
-        nisa.scalar_tensor_tensor(data=result[0:TILE_SIZE, 0:half], op0=nl.multiply,
-                                  operand0=expert_affinity[0][0:TILE_SIZE, 0], op1=nl.add,
-                                  operand1=block_old[0][0:TILE_SIZE, mine:mine + half],
-                                  dst=result[0:TILE_SIZE, 0:half])
+        nisa.tensor_tensor(data1=block_new[0:W, mine:mine + half], data2=result[0:W, 0:half],
+                           op=nl.add, dst=result[0:W, 0:half])
+        nisa.scalar_tensor_tensor(data=result[0:W, 0:half], op0=nl.multiply,
+                                  operand0=expert_affinity[0][0:W, 0], op1=nl.add,
+                                  operand1=block_old[0][0:W, mine:mine + half],
+                                  dst=result[0:W, 0:half])
         return [result]
 
     def store(output, block_new, token_indices, dims, shard_id, skip_dma=mod.SkipMode(), token_indices_offset=0):
@@ -121,16 +135,18 @@ def _install(mod):
             return original_store(output, block_new, token_indices, dims, shard_id, skip_dma=skip_dma,
                                   token_indices_offset=token_indices_offset)
         half = dims.H // 2
-        token_mapping = nl.ndarray((TILE_SIZE, 1), dtype=token_indices.dtype, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=token_mapping, src=token_indices[0:TILE_SIZE, token_indices_offset:token_indices_offset + 1])
+        token_mapping = nl.ndarray((W, 1), dtype=token_indices.dtype, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=token_mapping, src=token_indices[0:W, token_indices_offset:token_indices_offset + 1])
         nisa.dma_copy(
-            dst=output.ap(pattern=[[dims.H, TILE_SIZE], [1, half]], offset=shard_id * half,
+            dst=output.ap(pattern=[[dims.H, W], [1, half]], offset=shard_id * half,
                           vector_offset=token_mapping, indirect_dim=0),
-            src=block_new[0][0:TILE_SIZE, 0:half],
+            src=block_new[0][0:W, 0:half],
             oob_mode=nisa.oob_mode.skip if skip_dma.skip_token else nisa.oob_mode.error,
         )
 
     mod.check_blockwise_mm_shard_I_kernel_compatibility = check
+    if W < TILE_SIZE:
+        _install_rows(mod, W)
     mod.compute_down_proj_shard_on_intermediate = down
     mod.store_block_output_shard_over_block_size = store
 
@@ -163,6 +179,71 @@ def _install(mod):
     mod._b128_down_scope = down_scope
     mod._b128_original_gup_load = original_gup_load
     mod.hybrid_b128_pipelined = _pipelined(mod)
+
+
+def _install_rows(mod, W):
+    """The 128-token block's row-count-dependent steps on its first W rows only (SGLANG_NEURON_MOE_B128_ROWS)."""
+    TILE_SIZE, PSUM_SIZE, div_ceil = mod.TILE_SIZE, mod.PSUM_SIZE, mod.div_ceil
+    original_load_hidden = mod.load_hidden_states
+    original_transpose = mod.transpose_hidden_states_allocated
+    original_inter = mod.compute_intermediate_states
+    original_old = mod.load_old_block
+
+    def gather_rows(src, dst, token_indices, skip_dma):
+        H = src.shape[-1]
+        if skip_dma.skip_token:
+            nisa.memset(dst=dst[0:W, 0:H], value=0)
+        idx = nl.ndarray((W, 1), dtype=token_indices.dtype, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=idx, src=token_indices[0:W, 0:1])
+        nisa.dma_copy(src=src.ap([[H, W], [1, H]], offset=0, vector_offset=idx, indirect_dim=0), dst=dst[0:W, 0:H],
+                      oob_mode=nisa.oob_mode.skip if skip_dma.skip_token else nisa.oob_mode.error)
+
+    def load_hidden(hidden_states, block_hidden_states, token_indices, NUM_TILES, dtype, skip_dma=mod.SkipMode(),
+                    token_indices_offset=0):
+        if NUM_TILES != 1 or token_indices_offset:
+            return original_load_hidden(hidden_states, block_hidden_states, token_indices, NUM_TILES, dtype,
+                                        skip_dma, token_indices_offset)
+        gather_rows(hidden_states, block_hidden_states[0], token_indices, skip_dma)
+
+    def transpose(block_hidden_states, H, B, compute_dtype, is_quant=False):
+        if B != TILE_SIZE or is_quant:
+            return original_transpose(block_hidden_states, H, B, compute_dtype, is_quant)
+        h_outer = div_ceil(H, PSUM_SIZE)
+        h_inner = PSUM_SIZE // TILE_SIZE
+        lin = div_ceil(H, TILE_SIZE)
+        out = []
+        for _ in range(h_outer):
+            out.append([nl.ndarray((TILE_SIZE, 1, W), dtype=compute_dtype, buffer=nl.sbuf) for _ in range(h_inner)])
+        identity = nl.shared_identity_matrix(TILE_SIZE, dtype=compute_dtype)
+        for h_o in range(h_outer):
+            for h_i in range(h_inner):
+                if h_o * h_inner + h_i >= lin:
+                    continue
+                f = TILE_SIZE * h_i + PSUM_SIZE * h_o
+                pdt = block_hidden_states[0].dtype if nisa.get_nc_version() >= nisa.nc_version.gen3 else nl.float32
+                tmp = nl.ndarray((TILE_SIZE, PSUM_SIZE), dtype=pdt, buffer=nl.psum)
+                nisa.nc_matmul(stationary=block_hidden_states[0][0:W, f:f + TILE_SIZE], moving=identity[0:W, 0:W],
+                               dst=tmp[0:TILE_SIZE, 0:W], is_transpose=True)
+                nisa.tensor_copy(src=tmp[0:TILE_SIZE, 0:W], dst=out[h_o][h_i][0:TILE_SIZE, 0, 0:W])
+        return out
+
+    def inter(*args, **kwargs):
+        if kwargs.get("B") == TILE_SIZE:
+            kwargs["B"] = W
+        return original_inter(*args, **kwargs)
+
+    def old_block(output, token_indices, NUM_TILES, dtype, skip_dma=mod.SkipMode(), shard_id=None,
+                  token_indices_offset=0):
+        if NUM_TILES != 1 or shard_id is not None or token_indices_offset:
+            return original_old(output, token_indices, NUM_TILES, dtype, skip_dma, shard_id, token_indices_offset)
+        t = nl.ndarray((W, output.shape[-1]), dtype=dtype, buffer=nl.sbuf)
+        gather_rows(output, t, token_indices, skip_dma)
+        return [t]
+
+    mod.load_hidden_states = load_hidden
+    mod.transpose_hidden_states_allocated = transpose
+    mod.compute_intermediate_states = inter
+    mod.load_old_block = old_block
 
 
 def _pipelined(mod):
