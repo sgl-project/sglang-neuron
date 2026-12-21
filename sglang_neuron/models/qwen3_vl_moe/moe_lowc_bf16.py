@@ -37,6 +37,11 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
+try:  # QWEN3_VL_LOWC_DYN's branches
+    import nki.experimental as nexp
+except ImportError:  # pragma: no cover
+    nexp = None
+
 # QWEN3_VL_MOE_LOWC_SILU_EXP=1: silu from exp (read at trace time)
 SILU_EXP = os.environ.get("QWEN3_VL_MOE_LOWC_SILU_EXP", "0") == "1"
 # QWEN3_VL_MOE_LOWC_RSQRT_POOL=1: the norm's rsqrt as a GpSimd tensor_scalar, off the Scalar activation tables
@@ -106,6 +111,14 @@ FP8_MAX = 448.0
 # gate/up matmuls and the weight stream stay as at T <= 16 (per chunk), the down matmuls double. T <= 16 is unchanged.
 WIDE = os.environ.get("QWEN3_VL_LOWC_WIDE", "0") == "1"
 WIDE_MAX = 2 * CW
+# QWEN3_VL_LOWC_DYN=1 (read at trace time; default off): the tiles past the first fill of the main buffers (first slot
+# >= NRAW: the main tiles whose unused slots' loads are skipped, and every overflow tile) compute only when this core
+# has a routed expert in their first slot (nki.experimental.if_else on a flag row made from the slot matrix), nested
+# in slot order, so an unused tile and every tile after it run no gate/up, h or down at all. The overflow tiles go
+# after the main tiles (no longer between the first ones). Unused slots add exact zeros today, so the output is
+# byte-identical to the default whenever no overflow slot is routed; with an overflow slot routed only the order of
+# the fp32 down sums changes. At 13 rows uniformly random routing reaches an overflow slot in ~1% of the layers.
+DYN = os.environ.get("QWEN3_VL_LOWC_DYN", "0") == "1"
 
 
 def tile_slots(T):
@@ -576,8 +589,12 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     # overflow tile i follows main tile OVAT + i; two overflow buffers (alternating) when two overflow tiles are
     # adjacent in that order, else one
     order = [("m", t) for t in range(len(main))]
-    for i in range(len(ovf)):
-        order.insert(min(OVAT + 1 + 2 * i, len(order)), ("o", i))
+    DY = DYN and nexp is not None and (len(ovf) > 0 or any(k0 >= NRAW for k0, _ in main))
+    if DY:
+        order += [("o", i) for i in range(len(ovf))]  # in slot order, after the main tiles
+    else:
+        for i in range(len(ovf)):
+            order.insert(min(OVAT + 1 + 2 * i, len(order)), ("o", i))
     NOB = 2 if any(order[i][0] == order[i + 1][0] == "o" for i in range(len(order) - 1)) else 1
     obufs = []
     for _ in range(NOB if ovf else 0):  # (after the routing in program order: off its path)
@@ -752,17 +769,60 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         kind, t = order[i]
         return (bufs[t % NBUF], *main[t]) if kind == "m" else (obufs[t % NOB], *ovf[t])
 
-    gate_up(tile(0)[0], tile(0)[2], ps_g[0])
-    for i, (kind, t) in enumerate(order):
+    def pre(i):
+        kind, t = order[i]
         if kind == "m" and t + NBUF - 1 < len(main):
             issue(bufs[(t + NBUF - 1) % NBUF], *main[t + NBUF - 1], split=bool(WSPLIT))
-        if i + 1 < len(order):
-            nb, _, nns = tile(i + 1)
-            gate_up(nb, nns, ps_g[(i + 1) % 2])
+
+    def gu_at(i):
+        nb, _, nns = tile(i)
+        gate_up(nb, nns, ps_g[i % 2])
+
+    def dn_at(i):
+        kind, t = order[i]
         wb, k0, ns = tile(i)
         down(wb, k0, ns, ps_g[i % 2], ps_t[i % 2])
         if kind == "o" and t + NOB < len(ovf):
             issue(obufs[t % NOB], *ovf[t + NOB], qmap=_OQ)
+
+    gate_up(tile(0)[0], tile(0)[2], ps_g[0])
+    if not DY:
+        for i in range(len(order)):
+            pre(i)
+            if i + 1 < len(order):
+                gu_at(i + 1)
+            dn_at(i)
+    else:
+        # used[0, j] = 1 when this core's slot j holds a routed expert (column sums of the one-hot slot matrix)
+        ones_e = nl.ndarray((E, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.memset(ones_e, 1.0, engine=nisa.engine.gpsimd)
+        ps_u = nl.ndarray((1, NS), dtype=nl.float32, buffer=nl.psum)
+        nisa.nc_matmul(ps_u, ones_e, cs["msl"])
+        used = nl.ndarray((1, NS), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=used, src=ps_u, engine=nisa.engine.gpsimd)
+        ND = sum(1 for kind, t in order if (main[t][0] if kind == "m" else ovf[t][0]) < NRAW)  # always-run tiles
+
+        def rest(i):
+            # tile i's gate/up is issued; the rest of the PE order, the next tile only if its first slot is routed
+            pre(i)
+            if i + 1 >= len(order):
+                dn_at(i)
+                return
+            r = nisa.register_alloc()
+            nisa.register_load(r, used[0:1, tile(i + 1)[1] : tile(i + 1)[1] + 1])
+
+            def taken():
+                gu_at(i + 1)
+                dn_at(i)
+                rest(i + 1)
+
+            nexp.if_else(r, taken, lambda: dn_at(i))
+
+        for i in range(ND - 1):
+            pre(i)
+            gu_at(i + 1)
+            dn_at(i)
+        rest(ND - 1)
 
     out = nl.ndarray((T, H), dtype=x.dtype if OUT_BF16 else nl.float32, buffer=nl.shared_hbm)
     if WD:
