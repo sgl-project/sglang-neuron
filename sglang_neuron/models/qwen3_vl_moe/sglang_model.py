@@ -828,17 +828,19 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3MoeForCausalLM):
             from sglang_neuron.models.qwen3_vl_moe.vision import VisionEncoder
 
             self.vision = VisionEncoder(config, vision_group(groups.get_neuron_attn_tp_group().device_group))
-        self.spec_draft = None
+        object.__setattr__(self, "spec_draft", None)
         from sglang_neuron.models.qwen3_vl_moe import eagle3
 
         if eagle3.enabled():
             # QWEN3_VL_SPEC_EAGLE3: the draft head in both graphs; the decode family's step verifies and drafts
             if not self.serves_images:
                 raise ValueError(f"{eagle3.DRAFT_ENV}: the image-serving launch only (no --language-model-only)")
+            # held outside the module trees (object.__setattr__): its weights load from its own checkpoint
             with torch.device("cpu"):
-                self.spec_draft = eagle3.Eagle3Draft(eagle3.draft_dir(), groups.get_neuron_attn_tp_group())
+                object.__setattr__(self, "spec_draft",
+                                   eagle3.Eagle3Draft(eagle3.draft_dir(), groups.get_neuron_attn_tp_group()))
             for graph in self.model_graphs.values():
-                graph.spec_draft = self.spec_draft
+                object.__setattr__(graph, "spec_draft", self.spec_draft)
             if "decode" in self.execution_models:
                 spec = eagle3.Eagle3Execution(self.model_graphs["decode"], self.spec_draft)
                 if self.execution_model is self.execution_models["decode"]:

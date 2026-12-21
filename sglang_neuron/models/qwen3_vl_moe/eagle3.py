@@ -244,7 +244,7 @@ class Eagle3Execution(nn.Module):
     def __init__(self, graph: nn.Module, draft: Eagle3Draft):
         super().__init__()
         self.model_graph = graph
-        self.draft = draft
+        object.__setattr__(self, "draft", draft)  # outside the module tree, as in the graphs
         self.group = graph.lm_head_tp_group
         self.vocabulary_size = graph.config.vocab_size
 
