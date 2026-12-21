@@ -339,8 +339,17 @@ def _pipelined(mod):
         conditions_sbuf = nl.ndarray((1, conditions.shape[0]), buffer=nl.sbuf, dtype=nl.int32)
         nisa.dma_copy(dst=conditions_sbuf, src=conditions.reshape((1, conditions.shape[0])))
         nisa.tensor_reduce(dst=cond_sbuf, data=conditions_sbuf, op=nl.add, axis=1)
+        unroll2 = os.environ.get("SGLANG_NEURON_MOE_B128_UNROLL2", "0") == "1"
         cond_reg = nisa.register_alloc()
-        nisa.register_load(cond_reg, cond_sbuf)
+        if unroll2:
+            # the loop runs ceil(filled / 2) iterations of two blocks; the second runs while block_idx < filled
+            pairs = nl.ndarray((1, 1), buffer=nl.sbuf, dtype=nl.int32)
+            nisa.tensor_scalar(dst=pairs, data=cond_sbuf, op0=nl.add, operand0=1, op1=nl.right_shift, operand1=1)
+            nisa.register_load(cond_reg, pairs)
+            second_flag = nl.ndarray((1, 1), buffer=nl.sbuf, dtype=nl.int32)
+            second_reg = nisa.register_alloc()
+        else:
+            nisa.register_load(cond_reg, cond_sbuf)
         block_idx = nl.ndarray((1, 1), buffer=nl.sbuf, dtype=nl.int32)
         nisa.memset(block_idx, value=0)
         next_idx = nl.ndarray((1, 1), buffer=nl.sbuf, dtype=nl.int32)
@@ -429,15 +438,15 @@ def _pipelined(mod):
                 nisa.core_barrier(output, (0, 1))
             nisa.tensor_scalar(dst=block_idx, data=block_idx, op0=nl.add, operand0=1)
 
-        # SGLANG_NEURON_MOE_B128_UNROLL2=1: two blocks a loop iteration (the caller's conditions count block pairs and
-        # the mapping carries the empty blocks an odd count needs). The loop's back-edge drains every queue, so a
-        # block's exchange, store and next-block loads overlap only work inside the same iteration
-        unroll2 = os.environ.get("SGLANG_NEURON_MOE_B128_UNROLL2", "0") == "1"
-
+        # SGLANG_NEURON_MOE_B128_UNROLL2=1: two blocks a loop iteration, the second in a 0/1-trip loop (skipped on
+        # an odd count's last iteration). The loop's back-edge drains every queue, so a block's exchange, store and
+        # next-block loads overlap only work inside the same iteration
         def body(i):
             one_block()
             if unroll2:
-                one_block()
+                nisa.tensor_tensor(dst=second_flag, data1=block_idx, data2=cond_sbuf, op=nl.less)
+                nisa.register_load(second_reg, second_flag)
+                nl.fori_loop(0, second_reg, lambda _j: one_block())
 
         nl.fori_loop(0, cond_reg, body)
         return output

@@ -436,16 +436,11 @@ def moe_experts_hybrid(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affinit
     if hybrid_b128_mode() in (2, 3):
         # one more block for the last block's prefetch: empty, and every block's expert a valid one
         kernel = _moe_hybrid_b128_pipelined
-        extra = 2 if unroll2() else 1
+        extra = 1
         token_position_to_id = torch.cat([token_position_to_id, token_position_to_id.new_full((extra * block,), -1)])
         block_to_expert = torch.cat([block_to_expert, block_to_expert.new_zeros(extra)]).clamp(
             max=gate_up.shape[0] - 1)
         conditions = torch.cat([conditions, conditions.new_zeros(extra)])
-        if unroll2():
-            # the loop counts block pairs: the first ceil(filled / 2) entries set
-            filled = conditions.sum()
-            pos = torch.arange(conditions.shape[0], device=conditions.device, dtype=conditions.dtype)
-            conditions = (pos < torch.div(filled + 1, 2, rounding_mode="floor")).to(conditions.dtype)
     out = wrap_nki(kernel)[get_logical_nc_config()](
         conditions, hidden, affinities.to(hidden.dtype).reshape(-1, 1), gate_up, down, token_position_to_id,
         block_to_expert.reshape(-1, 1))
