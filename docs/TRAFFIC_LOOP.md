@@ -1739,3 +1739,64 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
   verify estimate for speculative decoding: 26 rows ~9.9 ms instead of 18.65, which beats the 11.1 ms the
   spec section assumed. Flag on branch q3vl-moe32-wide, not merged. Logs and scripts in
   /tmp/trf/joblogs/q3vl-mw32*.
+
+### 2026-12-21: where the 1-stream decode step goes (fresh -O2 profiles, customer config)
+
+- Profiles: q3vl-trf-s1pf on -22, plugin vision 35528ff (cache 720f285), rank 0, 2 warm decode steps at 1 stream,
+  -O2. Two configs: the customer's topk_topp sampler, and the greedy sampler. Analysis pod q3vl-s1an. Tables (local) are in
+  /tmp/trf/joblogs/s1an_*.txt.
+- Step: topk_topp 3.94 ms profiled (3.72 on the second step), 3.78 unprofiled. Greedy 3.43 profiled (3.28),
+  3.43 unprofiled.
+- Sampler split (topk_topp minus greedy, both on the second step). The step tail after the last expert layer is
+  510 us against 161 us, so 349 us. That matches the unprofiled 0.35 ms. The 48 layers agree within profile noise.
+  - The LM head runs 45 us longer: +20..+145 us against +18..+100. The Gumbel hash (sampling.py:129-133, 268 us
+    of instructions) and the vocab-pad mask and ids (:370-371) run on Vector and GpSimd at the same time and slow
+    the head's PSUM copy-out.
+  - From the head's end to the all-gather: 209 us against 41, so +168 us. This is the tempered score (:377), the
+    rest of the hash, and the shard top-256 pass (rotational_topk_utils.py, +197..+352 us).
+  - After the all-gather: 147 us against 13, so +134 us. The pool top-256 over 4096 is ~87 us; the filter cumsum
+    matmul, the second Gumbel draw and the pick are ~60 us.
+  - The data is tiny (38 KB a rank), so the ceiling is a few us. All of it is instruction latency. This split
+    went to the sampler work (fork branch q3vl-samp-tiled).
+- One layer at 1 row (greedy, median of the middle 31 layers, cut at the all-reduces):
+  - attention 26.5 us, its all-reduce 8.2, experts 20.2, their all-reduce 8.5;
+  - 63.6 us a layer, 3.05 ms over 48 layers; plus a 10 us head and the 161 us tail.
+- Ceilings, per layer:
+  - Experts: 8 experts x 4.72 MB fp8 is 2.36 MB a rank, about 2 us at ~1.2 TB/s (4 us at the measured fp8 DMA
+    rate), against 20.2. The kernel is a dependent chain: routing 2.6-7.3 us, weight DMA 6.9-11.4, gate/up
+    9.4-13.3, down 14.1-15.9, store 16-17, then 3 us of collective trigger.
+  - Attention: QKV and output weights 3 MB a rank plus ~0.6 MB of KV, about 3-4 us, against 26.5. Also a chain:
+    - 6.0 us from the all-reduce's end to the norm;
+    - norm 1.5, QKV 1.5, rope and KV write ~4;
+    - QK, softmax and PV ~5.5, output projection 2;
+    - 3 us from the store to the next all-reduce.
+  - All-reduce: 96 a step at 8.2-8.5 us (16 KB). Estimated ceiling ~3 us each. Runtime methods, fp8 and TP32 were
+    already refuted.
+- Ranked by measured minus ceiling, per step, outside the sampler:
+  1. Attention chain ~1.0 ms.
+  2. Experts ~0.8 ms (a tuned latency chain).
+  3. All-reduces ~0.5 ms (latency-bound, levers refuted).
+  4. Bare semaphores 0.19 ms.
+- The hand-offs around each all-reduce cost ~14 us a layer (0.67 ms a step). Into the MoE kernel, the next
+  compute starts 2.0 us after the all-reduce ends: that kernel loads the all-reduce output and adds the residual
+  itself (T1_RESID). Into attention it is 5.95 us, because the graph does the work between them: 1.95 us to land
+  the all-reduce output, the T1_NOX row add (sglang_model.py:381), the residual add (hlo add), a GpSimd core
+  barrier, then the kernel's own x load.
+- Lever picked: make the attention kernel take the residual the way the MoE kernel does. About 3.2 us a layer,
+  ~0.15 ms a step, an estimated +4% at 1 stream. Not in the ledger: ATTN_RESID (refuted at 13 rows) never ran
+  under HEADSPLIT, whose path dropped the residual.
+- A/B, one pod on -95 (q3vl-s1-hsr, fork branch q3vl-s1-hsresid 71f5e8c, fresh compile cache), customer config,
+  plain chat at 1 stream, 4 requests a server. Servers in order: control, candidate, control, candidate.
+  - QWEN3_VL_MOE_ATTN_HS_RESID=1: 268.2 / 268.5 tok/s against controls of 265.5 / 267.0, so +0.8%. The kill
+    line was +3%.
+  - Image gate PASS in every server. The answers are identical to the controls'.
+  - First token 74-76 ms and moderation 127-131 ms, both unchanged.
+  - **Refuted, not merged.** The ~3.2 us a layer the hand-off showed did not come back as step time. The likely
+    cause: the kernel's own loads of x and the two rows sit on the same chain.
+- QWEN3_VL_MOE_T1_AR=1 (the 1-token MoE kernel's in-kernel all-reduce, cd33276, first measurement): 246.7 tok/s,
+  so -7.4%.
+  - The gate's 3 cold runs are identical, but the greedy image answer differs from the controls' near its end
+    ("eye-catching and fits the theme..." against "eye-catching, fun, and clearly shows...").
+  - **Refuted.**
+- The sampler (0.35 ms) is still the one piece larger than the 0.27 ms the 285 target needs. Outside it, no
+  single hand-off or collective lever measured above 1%.
