@@ -75,6 +75,9 @@ def _effective_temperatures(fb) -> Optional[torch.Tensor]:
     return t
 
 
+# _warm_shapes' kind of a decode shape's all-greedy program (SGLANG_NEURON_SAMPLER_GREEDY_TAIL)
+GREEDY_TAIL_KIND = "decode-greedy-tail"
+
 P_MAX = 128  # attention kernel tile; a context must be a multiple of it
 
 
@@ -405,7 +408,9 @@ class NeuronModelRuntime:
                              "server builds one runtime per phase")
         self.disaggregated_decode = role == "decode"
         model_phase = getattr(sgl_model, "phase", None)
-        if model_phase is not None and model_phase != "all" and self.graphs != model_phase:
+        # a PD prefill that serves short requests whole (sglang_patches/pd_prefill_local) builds both graphs
+        if (model_phase is not None and model_phase != "all" and self.graphs != model_phase
+                and self.graphs not in (getattr(sgl_model, "model_graphs", None) or {})):
             raise ValueError(f"Runtime graphs={self.graphs} do not match model role={model_phase}")
         from sglang_neuron import serving_policy, sglang_tree
 
@@ -731,6 +736,14 @@ class NeuronModelRuntime:
             shapes += [("prefill", tb, None) for tb in self.buckets.prefill_token_buckets]
         else:
             shapes += [("decode", bs, c) for bs in self.buckets.num_seqs_buckets for c in self.buckets.decode_contexts]
+            from sglang_neuron import sampling
+
+            if getattr(self, "sampler_mode", None) == "topk_topp" and sampling.greedy_tail():
+                # SGLANG_NEURON_SAMPLER_GREEDY_TAIL: each decode shape's program for all-greedy steps
+                # (batch buckets up to SGLANG_NEURON_SAMPLER_GREEDY_TAIL_MAX_ROWS: a 13-row one next to the rest
+                # failed its warm-up with NRT 1004, as other extra programs beside the 13-row graph do)
+                shapes += [(GREEDY_TAIL_KIND, bs, c) for bs in self.buckets.num_seqs_buckets
+                           if bs <= sampling.greedy_tail_max_rows() for c in self.buckets.decode_contexts]
         return shapes
 
     def warmup_all(self):
@@ -762,7 +775,11 @@ class NeuronModelRuntime:
             group = sgl_ps.get_tp_group().cpu_group
         for kind, bucket, context in shapes:
             logger.info("[neuron] warm %s bucket=%d%s", kind, bucket, f" context={context}" if context else "")
-            kwargs = self._synthetic_inputs(kind, bucket, context)
+            self._warming_greedy_tail = kind == GREEDY_TAIL_KIND
+            try:
+                kwargs = self._synthetic_inputs("decode" if kind == GREEDY_TAIL_KIND else kind, bucket, context)
+            finally:
+                self._warming_greedy_tail = False
             # torch-neuronx compiles the shape's graph at this call; its executors' NEFFs belong to the shape
             with stack.compile_scope(self.compiler_args), \
                     spmd_check.warming(f"{self.graphs}:{kind}:{bucket}:{context}", group, self.tp_size):
@@ -1203,6 +1220,12 @@ class NeuronModelRuntime:
 
         if self.sampler_mode in DRAWING_MODES:
             out.update(self._sampling_inputs(md, n, padded_reqs, temperatures, seeds, dev, filters))
+            if self._greedy_tail_step(md, n, temperatures, padded_reqs):
+                # the greedy-tail program's marker is the temperatures' shape, [rows, 1] (models/host.py): the
+                # compiled graph's guards are tensor guards, so the two programs differ in an input's shape, not in
+                # which inputs a step passes
+                out["sampling_temperatures"] = self._staged("sampling_temperatures_greedy_tail",
+                                                            torch.zeros(padded_reqs, 1, dtype=torch.float32), dev)
         if self._device_grammar:
             out["sampling_vocab_mask"] = self._grammar_input(md, padded_reqs, dev)
         if extra_d:  # last, where a subclass adding its own upload puts them: the same argument order
@@ -1213,6 +1236,23 @@ class NeuronModelRuntime:
         """A subclass's per-step decode inputs as host tensors (graph argument name -> tensor), uploaded with the
         step's own inputs in one upload_many; none here."""
         return {}
+
+    def _greedy_tail_step(self, md, n: int, temperatures, rows: int) -> bool:
+        """SGLANG_NEURON_SAMPLER_GREEDY_TAIL (sampling.greedy_tail): a topk_topp decode step whose real rows are all
+        greedy (temperature 0 after _effective_temperatures) passes its temperatures as [rows, 1], so it runs the decode
+        program whose tail is the greedy sampler. The warm-up warms that program beside the drawing one (_warm_shapes);
+        dummy and idle steps (no temperatures) keep the drawing program."""
+        from sglang_neuron import sampling
+
+        if (md.is_prefill or self.sampler_mode != "topk_topp" or not sampling.greedy_tail()
+                or rows > sampling.greedy_tail_max_rows()):
+            return False
+        if getattr(self, "_warming_greedy_tail", False):
+            return True
+        if temperatures is None or n <= 0:
+            return False
+        tt = temperatures.to("cpu", torch.float32).reshape(-1)[:n]
+        return tt.numel() == n and not bool((tt > 0).any())
 
     def _sampling_inputs(self, md, n: int, rows: int, temperatures, seeds, dev, filters=None) -> dict:
         """Per-row inputs of the sampled device modes, padded to the graph's rows.

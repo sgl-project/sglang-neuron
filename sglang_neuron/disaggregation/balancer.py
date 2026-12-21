@@ -109,6 +109,8 @@ class Backends:
     in_flight: Dict[int, int] = field(default_factory=dict)
     retry: bool = True           # False under --no-retry
     prefill_first_token: bool = False  # --prefill-first-token
+    local_max_tokens: int = 0          # --local-max-tokens
+    local_runs: int = 0
     retries: int = 0
     _sizes: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
@@ -602,6 +604,8 @@ async def _forward(client: Request, endpoint: str):
     try:
         request = _Request(await client.body(), client.headers, endpoint, origin)
         await backends.dp_sizes(request.auth)
+        if _local_eligible(endpoint, request.body):
+            return await _local(client, request)
         attempt = _Attempt(request)
     except HTTPException as error:
         if origin is not None:
@@ -611,6 +615,102 @@ async def _forward(client: Request, endpoint: str):
     if request.streamed:
         return await _answer(request, attempt)
     return await _unless_client_leaves(client, _answer(request, attempt))
+
+
+# the bootstrap host of a request the prefill serves whole (sglang_patches/pd_prefill_local.LOCAL_HOST)
+LOCAL_HOST = "pd-local"
+
+
+def _local_eligible(endpoint: str, body: dict) -> bool:
+    """Whether a request runs whole on a prefill (--local-max-tokens N): at most N output tokens, one answer, and no
+    prefill outstanding on any server, so the prefill is idle and the request does not wait behind others."""
+    limit = backends.local_max_tokens
+    if limit <= 0 or (body.get("n") or 1) != 1 or body.get("routed_dp_rank") is not None:
+        return False
+    sampling = body.get("sampling_params") if endpoint == "generate" else None
+    tokens = ((sampling or {}).get("max_new_tokens") if endpoint == "generate"
+              else body.get("max_completion_tokens") or body.get("max_tokens"))
+    if not isinstance(tokens, int) or tokens > limit:
+        return False
+    return sum(backends.outstanding.values()) == 0
+
+
+class _LocalRun:
+    """One run of a request on a prefill alone: its target, its session and its trace milestones."""
+
+    number, retry_reason, decode, decode_rank, first_source = 0, None, 0, None, "local"
+
+    def __init__(self, request: _Request):
+        self.request = request
+        self.server, self.room, self.target = backends.pick_prefill()
+        self.marks: Optional[Dict[str, float]] = {} if request.origin is not None else None
+        self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=backends.timeout_s))
+        self.ended = False
+        backends.local_runs += 1
+
+    def mark(self, milestone: str) -> None:
+        if self.marks is not None:
+            self.marks[milestone] = perf_counter()
+
+    async def post(self) -> aiohttp.ClientResponse:
+        prefill_rank = self.room % backends.prefill_dp[self.server]
+        body = dict(self.request.body, bootstrap_host=LOCAL_HOST, bootstrap_port=backends.bootstrap_port,
+                    bootstrap_room=self.room, disagg_prefill_dp_rank=prefill_rank, routed_dp_rank=prefill_rank)
+        self.mark("p_sent")
+        response = await _post(self.session, f"{backends.prefill[self.server]}/{self.request.endpoint}", _dumps(body),
+                               self.request.headers)
+        self.mark("p_headers")
+        return response
+
+    async def end(self, status: str, failure: Optional[_Failure] = None) -> None:
+        if self.ended:
+            return
+        self.ended = True
+        backends.release(self.target)
+        self.mark("done")
+        if self.request.origin is not None:
+            trace.put(_trace_item(self.request.origin, status, failure, self))
+        # a client that left cancels the stream, and its end runs under that cancellation: the close still completes
+        await asyncio.shield(self.session.close())
+
+
+async def _local(client: Request, request: _Request):
+    """A request the prefill serves whole: its answer is the prefill's, passed on as it comes."""
+    run = _LocalRun(request)
+    try:
+        response = await run.post()
+    except BaseException as error:
+        await run.end("failed", None if isinstance(error, asyncio.CancelledError)
+                      else _Failure.of_exception("p", error))
+        raise
+    if request.streamed and response.status == 200:
+        async def stream():
+            status = "client_left"
+            try:
+                first = True
+                async for chunk in response.content.iter_any():
+                    if first:
+                        run.mark("first_chunk")
+                        first = False
+                    yield chunk
+                status = "ok"
+            finally:
+                await run.end(status)
+        return StreamingResponse(stream(), media_type="text/event-stream")
+
+    async def whole():
+        try:
+            body = await response.read()
+        except BaseException:
+            await run.end("client_left")
+            raise
+        run.mark("first_chunk")
+        await run.end("ok" if response.status == 200 else "failed")
+        return Response(body, status_code=response.status,
+                        media_type=response.headers.get("Content-Type", "application/json"))
+    if request.streamed:
+        return await whole()
+    return await _unless_client_leaves(client, whole())
 
 
 async def _answer(request: _Request, attempt: _Attempt):
@@ -1010,6 +1110,10 @@ def main(argv=None) -> None:
                         help="send a streamed chat request's first token from the prefill server as soon as it has it "
                              "(the prefill servers launched with SGLANG_NEURON_PD_PREFILL_FIRST_TOKEN=1; see the "
                              "module docstring)")
+    parser.add_argument("--local-max-tokens", type=int, default=0,
+                        help="send a request with at most this many output tokens, while no prefill is outstanding, "
+                             "to a prefill server alone, which serves it whole (prefill servers launched with "
+                             "SGLANG_NEURON_PD_PREFILL_LOCAL=1); 0, the default, sends every request to both")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     # the decode halves bootstrap from the --prefill URL's host (fork): a loopback one is the decode's own host
@@ -1019,7 +1123,7 @@ def main(argv=None) -> None:
                     "server on another host fails at its bootstrap timeout; give the prefill server's own address",
                     ", ".join(loopback))
     backends = Backends(args.prefill, args.bootstrap_port, args.decode, args.timeout_s, retry=not args.no_retry,
-                        prefill_first_token=args.prefill_first_token)
+                        prefill_first_token=args.prefill_first_token, local_max_tokens=args.local_max_tokens)
     trace = Trace(args.trace_file) if args.trace_file else None
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 

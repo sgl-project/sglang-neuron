@@ -305,8 +305,78 @@ def _scheduler_hooks() -> None:
                     _ev(r.rid, "res", n)
         return out
 
+    # PD hand-off rows, on every TP rank (argument: r<rank>), joined by the room the request's recv names: ``kv_send``
+    # (the prefill scheduler queues a chunk; argument also last or part), ``st_<status>`` (a KV manager's room status:
+    # the prefill's worker picks the chunk up at Transferring, its writes and status message done at Success; the
+    # decode's listener takes the status at Success), ``await0``/``await1`` (the prefill worker's wait for its WRITE
+    # handles) and ``popped`` (the decode scheduler takes the transferred request)
+    rooms: dict = {}
+    local = threading.local()
+
+    def rank_tag() -> str:
+        try:
+            from sglang.srt.runtime_context import get_parallel
+
+            return f"r{get_parallel().tp_rank}"
+        except Exception:  # noqa: BLE001
+            return "r?"
+
+    def handle_generate_any(original, scheduler, recv_req, *args, **kwargs):
+        rid = getattr(recv_req, "rid", None)
+        room = getattr(recv_req, "bootstrap_room", None)
+        if _traced(rid) and isinstance(room, int):
+            rooms[room] = rid
+        return handle_generate_request(original, scheduler, recv_req, *args, **kwargs)
+
+    def send_kv_chunk(original, scheduler, req, *args, **kwargs):
+        rid = getattr(req, "rid", None)
+        if _traced(rid):
+            room = getattr(req, "bootstrap_room", None)
+            if isinstance(room, int):
+                rooms[room] = rid
+            last = kwargs.get("last_chunk", args[0] if args else False)
+            _ev(rid, "kv_send", f"{rank_tag()} {'last' if last else 'part'}")
+        return original(scheduler, req, *args, **kwargs)
+
+    def update_status(original, manager, room, status, *args, **kwargs):
+        rid = rooms.get(room)
+        if rid is not None:
+            name = getattr(status, "name", str(status))
+            if name == "Transferring":
+                local.room = room
+            _ev(rid, f"st_{name}", rank_tag())
+        return original(manager, room, status, *args, **kwargs)
+
+    def await_handles(original, manager, *args, **kwargs):
+        rid = rooms.get(getattr(local, "room", None))
+        if rid is not None:
+            _ev(rid, "await0", rank_tag())
+        try:
+            return original(manager, *args, **kwargs)
+        finally:
+            if rid is not None:
+                _ev(rid, "await1", rank_tag())
+
+    def pop_transferred(original, queue, *args, **kwargs):
+        out = original(queue, *args, **kwargs)
+        reqs = out[0] if isinstance(out, tuple) else out
+        for req in reqs or ():
+            if _traced(getattr(req, "rid", None)):
+                _ev(req.rid, "popped", rank_tag())
+        return out
+
     s = "sglang.srt.managers.scheduler.Scheduler"
-    for target, hook in ((f"{s}.handle_generate_request", handle_generate_request),
+    for target, hook in (("sglang.srt.disaggregation.prefill.SchedulerDisaggregationPrefillMixin.send_kv_chunk",
+                          send_kv_chunk),
+                         ("sglang.srt.disaggregation.common.conn.CommonKVManager.update_status", update_status),
+                         ("sglang.srt.disaggregation.nixl.conn.NixlKVManager._await_handles", await_handles),
+                         ("sglang.srt.disaggregation.decode.DecodeTransferQueue.pop_transferred_with_outcomes",
+                          pop_transferred)):
+        try:
+            HookRegistry.register(target, hook, HookType.AROUND)
+        except Exception as exc:  # noqa: BLE001 - a trace row set that cannot attach leaves the server as it is
+            logger.warning("[neuron] first-token trace: no %s rows (%s)", target, exc)
+    for target, hook in ((f"{s}.handle_generate_request", handle_generate_any),
                          ("sglang.srt.constrained.grammar_manager.GrammarManager.get_ready_grammar_requests",
                           get_ready_grammar_requests),
                          (f"{s}.run_batch", run_batch),
