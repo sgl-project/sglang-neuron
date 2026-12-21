@@ -161,6 +161,7 @@ def worker_class():
             # rid -> (length the drafts verify at, drafts)
             self.drafts = {}
             self.vocab = int(target_worker.model_runner.model_config.vocab_size)
+            self.accept_cap = int(os.environ.get("QWEN3_VL_SPEC_ACCEPT_CAP", "-1"))
             self.clock = StepClock(int(os.environ.get("QWEN3_VL_SPEC_CLOCK", "0")))
             logger.info("%s worker: k = %d, host-synchronous", ALGORITHM, self.k)
 
@@ -256,6 +257,10 @@ def worker_class():
             t2 = time.perf_counter()
             tokens = out["spec_tokens"].to(torch.int64)          # [n, Q]
             acc = out["spec_accept"].to(torch.int64)             # [n]
+            if self.accept_cap >= 0:
+                # QWEN3_VL_SPEC_ACCEPT_CAP (gate diagnostic): keep at most this many accepted drafts; with 0 every
+                # token is a verify step's first row, so its output tests that row against other rows' contents
+                acc = acc.clamp(max=self.accept_cap)
             nxt = out["spec_drafts"].to(torch.int64)             # [n, k]
             n = len(rows)
             col = torch.arange(Q).view(1, Q)
