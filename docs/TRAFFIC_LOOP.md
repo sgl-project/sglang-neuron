@@ -1829,3 +1829,58 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
   - Under greedy it adds 72 us: the head loses its early start and runs +40..+135 us.
 - No piece outside the sampler reaches the 0.2 ms line (the head's early start is worth ~35-75 us), so nothing
   was built. The 0.5 ms belongs to the sampler work (fork branch q3vl-samp-tiled).
+### 2026-12-21: the topk_topp sampler tail at 1 stream
+
+The customer config with topk_topp ran 264.3 tok/s at 1 stream against 291.8 with the greedy sampler (q3vl-trf-s1sw),
+about 0.36 ms a step; the 285 target needs 3.51 ms. The traffic bench sends temperature 0, yet the topk_topp program
+still runs the whole draw.
+
+Where the time goes, from the 1-row profile (q3vl-samp-ana1, old -O1 tar):
+- The per-token work in sampling.py is ~0.14 ms of wall: the vocab-pad mask, the Gumbel hash and the tempered scores,
+  run along one partition row of the 9496-token shard.
+- The two top-256 kernel calls are ~0.17 ms: the shard's, and the merge over 16 x 256 candidates. Their tie order
+  fixes the kept set, so they stayed unchanged.
+- The all-gather (517 floats a row) is ~9 us.
+- The ceiling is a few us: the data is 38 KB a rank.
+
+Three flags, each on fork branch q3vl-samp-tiled, tested in one pod against same-pod controls on the customer config
+(topk_topp, device grammar, early inputs, -O2, 32k ladder, TOOL_NAME_EARLY):
+- SGLANG_NEURON_SAMPLER_TILED=1 (18905a9): the shard stage folded to [rows, 128, 75].
+  - Node 95, 3 pairs at 1 stream: 273.6 / 274.0 / 273.8 against 267.3 / 267.4 / 267.4 tok/s, +2.4%.
+  - 6 / 13 streams 137.4 / 99.0 against 140.9 / 101.4.
+  - Profile (q3vl-samp-p2): sampling.py wall 0.077 ms; the top-k passes unchanged at 0.18 ms.
+  - Gates identical. **Refuted**, under the +3% line.
+- SGLANG_NEURON_SAMPLER_STATIC_PAD=1 with TILED (350716e): drop the pad mask, which never fires (151936 = 16 x 9496).
+  - 1 stream 264.4 / 264.1.
+  - 6 / 13 streams 88.1 / 71.4, about 30% slower; tool calls 70.7 / 57.6 against 102.8 / 73.5.
+  - Same tokens. **Refuted.**
+- SGLANG_NEURON_SAMPLER_GREEDY_TAIL=1 (19078e5; merged to vision 7cb793d, default off). A decode step whose rows are
+  all temperature 0 runs a second program per shape whose tail is the greedy sampler.
+  - Same tokens: greedy_sharded_logits is the rule topk_topp applies to temperature-0 rows.
+  - The program is marked by the temperatures' shape, [rows, 1]. The compiled graph keeps only tensor guards, so the
+    first build, which dropped the sampling inputs instead, ran sampled steps on the greedy program: seeded sampled
+    answers came out greedy.
+  - Batch buckets up to 7 rows only: a 13-row greedy-tail program failed warm-up with NRT 1004, as other extra
+    programs next to the 13-row graph have.
+  - q3vl-samp-a3, node 59, 3 pairs:
+
+| | 1 stream (tok/s) | moderation (ms) | 6 streams | 13 streams |
+|---|---|---|---|---|
+| control | 267.2 / 267.2 / 266.7 | 126-127 | 141.6 | 101.5 |
+| greedy tail | 293.5 / 276.4 / 287.4 | 117-118 | 149.2 | 101.5 |
+
+  - +7.0% on the mean at 1 stream. The three flag-on servers differ by 6% from start to start (each run is tight:
+    p10 within 1-7 tok/s of p50); the controls differ by 0.2%.
+  - Half the streams greedy and half sampled (T 0.7, top_p 0.8, top_k 20), 6 / 13 streams: 141.4-141.5 / 101.3 for
+    both kinds, against 141.4 / 101.4. No fence cost shows.
+  - Forced tool calls at 1 stream, greedy: 190.8 against 177.9 (3 samples). Sampled tool calls unchanged.
+  - Warm-up from cache 892 against 508 s (39 decode shapes against 21).
+  - Gates:
+    - Image gate: 3 cold runs identical, and the same answer as the control.
+    - Seeded answers (top_k 20 / top_p 0.8, T 1.0, top_p 0.95, min_p 0.05): 12/12 identical to the control in all three
+      runs. Seeded strict tool calls truncated at 160 tokens in both, so they test nothing.
+    - Constrained answers: 13/13 identical to the control. Both are 12/13 against the host-sampler dump
+      (grammar_ghost): forced tool call 0 gives 355 tokens against 17 on the current head.
+  - **Win**, opt-in. In the job yaml commented (qwen3-vl vision f473e50). It does nothing for sampled requests.
+- Gumbel hash off the LM head's path (sampled rows): closed by estimate. In the tiled profile the whole sampling.py wall
+  is 0.077 ms, so at most ~2% at 1 stream. The two top-256 passes own the sampled tail.
