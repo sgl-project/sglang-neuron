@@ -2727,3 +2727,63 @@ Profile method as for 1 row: rank 0, decode step 300, 2 steps.
 - Logs in /tmp/trf/joblogs/q3vl-pfdyn-logs (fb_* microbench, pe_b128_f32 and pe_r32_f32 profile breakdowns,
   model_measured.txt) and /tmp/trf/joblogs/q3vl-pfdyn-scripts (fill_bench.py, fill_run.sh, fill_prof.sh, pq_pe.py,
   pfdyn_model.py, patch_rows.py, pod.yaml).
+
+### 2026-12-21: prefill buckets between the KV tiles (640, 768, 1536) and chunked prefill for the moderation call
+
+- Question: the 533-token moderation prompt pads to the 1024 prefill graph. Does a 640 or 768 graph, or 512 tokens
+  plus a small chunk, cut the 126 ms call by 5 ms or more? Also, for the coordinator: does a 1536 graph cut the
+  first token of 1.2k-token chat and image prompts, which pad to 2048?
+- Layout: one 4-device pod on -22 (node shared with other users' jobs), normal server, customer config. Arms run one
+  after another in the same pod: control (vision 8385125), 640 (q3vl-mpf-bucket d860734), 640+1536 (b69a777),
+  second control, 1536 alone, 768+1536. Fresh compile cache per commit. Scripts in
+  /tmp/trf/joblogs/q3vl-mpf-scripts, logs in q3vl-mpf-logs.
+- Where the refusal is: the plugin's own checks, not a kernel. graph_runner.BucketConfig.build refuses a
+  --cuda-graph-bs-prefill count outside SUPPORTED_KV_SEGMENT_SIZES (512, 1024, ... 8192), and check_prefill_tiles
+  refuses a bucket whose KV segment tile is outside that set. The tile matters only for the cached prior's segments
+  (the kernel computes the segment count as tokens times 1/tile, then floors it, so a tile must be a power of two).
+  nkilib attention_segmented_cte itself asks only that the query rows be a multiple of 128 and of the page.
+  Built (opt-in, default off): SGLANG_NEURON_PREFILL_EXTRA_BUCKETS=640 (comma list). It adds prefill buckets below
+  the chunk. Each one takes the largest supported tile that divides it, or else the largest supported tile below it.
+  Kernel check on one core against its torch path (segcheck.py, 2 query heads, 1 KV head, d 128, 128-token pages,
+  no prior and a 512-token prior): 640, 768 and 1536 rows on the 512 tile have max errors of 0.002-0.016, the same
+  as 512, 1024 and 2048 on their own tiles. The attention is correct at these sizes.
+- Prefill device time by graph (TFT rows: the first decode's launch end, which waits on the prefill, minus the
+  prefill's launch end; median of 14 calls): 512 38.8 ms, 640 73.1 / 74.7, 768 82.1, 1024 45.0, 1536 54.6,
+  2048 60.3. The 512 graph is 6.2 ms under the 1024 one, not the 20 ms the "22-25 ms" guess needed: most of the
+  prefill is a fixed cost per layer, as the earlier profiles showed (collectives at ~55 us a call, the expert
+  kernel 7.0 ms at 1024 and 7.3 at 2048). A per-part device profile of the new graphs was tried
+  (SGLANG_NEURON_PROFILE_RANKS=0, model mode). It recorded only the first small program, so the 512-vs-1024 split
+  is only the 6.2 ms total.
+- Moderation, 1 stream, 14 calls a round, 503 / 538 / 618 prompt tokens interleaved:
+  - Control, two runs: 503 tokens (512 graph) 127.3 / 124.7 / 128.9 and 125.7 / 124.7 ms; 538 tokens (1024 graph)
+    133.3 / 132.4 / 135.8 and 131.7 / 132.8 ms.
+  - 640 graph: 538 tokens 162.6 / 162.5 / 163.5 and 154.2 / 156.3 ms, 618 tokens 163.5 / 163.8 / 162.9 ms (+30 ms).
+    768 graph: 166.9 / 166.6 ms. **Refuted**: both graphs are ~30 ms slower than the 1024 graph, not faster. The
+    attention is correct and no faster at these sizes, so the time goes elsewhere, with no profile to say where.
+    What 640 and 768 share against 1536: 40 and 48 rows a rank under prefill SP, not a multiple of 32 (1536 has 96).
+    So the rule is probably "a multiple of 512", but this is not verified. Mixed traffic at 13 streams pays for it
+    too: chat 83.2 / 84.2 tok/s against 89.7 / 89.9.
+  - Gates for the 640 graph: image gate, text gate 4/4 and 13/13 forced tool calls identical. Moderation answers
+    9/12: the three splits are at token 12, a three-way near-tie (chosen logprob -1.1 to -1.3 in both servers).
+- Chunked prefill (512 tokens, then the rest): closed by estimate. The plugin runs SGLang's chunking with one compiled
+  graph per forward, and its smallest graph is 512 (a 128-token graph is under the smallest tile and would pay the
+  same fixed cost). Two forwards would be at least 2 x 38.8 = 77.6 ms against 45.0. The global CHUNK=512 was already
+  refuted on 2026-12-19.
+- 1536 graph (SGLANG_NEURON_PREFILL_EXTRA_BUCKETS=1536, the 512 tile; no 640): it passes the speed line and fails the
+  identity gates.
+  - Cold 1.2k-token chat (1228 tokens, unique prompts, 3 rounds of 14): first token 65.3 / 65.7 / 66.5 ms against
+    76.0 / 74.8 / 74.7 for control, -9.4 ms. Device prefill 54.6 against 60.3.
+  - Image chat (1156 tokens, cold, 3 rounds of 5): 76 / 70 / 70 ms against 81 / 79 / 82.
+  - 13 streams of chat: 103.1 tok/s against 101.2 / 101.4. Moderation unchanged (it stays on the 1024 graph).
+  - Gates against control: the image gate repeats itself, but its answer differs from control's (47 tokens, "Brown
+    sunglasses", against 67). Text gate 3/4: the 1235-token prompt flips at its first token, 'Since' -0.74 against
+    'The' -0.53, a near-tie. Forced tool calls 1/13 identical; the control's own answers include two empty '{}'
+    argument objects, which the 1536 graph fills.
+  - Logprobs of 60 greedy tokens on four ~1.2k prompts, cache flushed: median |difference| 0.0001-0.0003 on the
+    shared prefix, max 0.19-0.26. That is rounding from a different row count, not a wrong function. The kernel
+    check above agrees.
+  - Not merged. The rule is greedy-identical gates, and no bucket change can pass that rule, since padding changes
+    rounding. The teacher-forced CPU fp32 gate (417 tokens, needs SGLANG_NEURON_MAX_TOP_LOGPROBS=20 on both arms)
+    should decide it.
+- Closed for moderation: the cheapest graph above 533 tokens that does not lose time is 1024. 115 ms still needs the
+  greedy tail (118) plus ~3 ms, or speculative decoding.
