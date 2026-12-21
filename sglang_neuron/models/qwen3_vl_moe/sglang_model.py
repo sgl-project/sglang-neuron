@@ -728,6 +728,63 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             out.update(spec_ctrl=ctrl, spec_rows=rows)
         return out
 
+    def _spec_known_rows(self, req_rows) -> list:
+        """QWEN3_VL_SPEC_GRAMMAR_DRAFTS: whether the host can read each request's device drafts: it was in the last
+        decode step and has not been prefilled since."""
+        from sglang_neuron.models.qwen3_vl_moe import eagle3
+
+        last = getattr(self, "_spec_last", None)
+        prev = set() if last is None else set(last[1])
+        prev -= eagle3.PREFILLED
+        return [int(r) in prev for r in req_rows]
+
+    def _grammar_input(self, md, rows: int, dev):
+        # QWEN3_VL_SPEC_GRAMMAR_DRAFTS: the speculative decode's mask has a row per verify row (k + 1 a request)
+        if self.sgl_model.spec_draft is not None and not md.is_prefill:
+            from sglang_neuron.models.qwen3_vl_moe import eagle3
+
+            if eagle3.grammar_drafts():
+                rows *= eagle3.drafts_for(rows) + 1
+        return super()._grammar_input(md, rows, dev)
+
+    def _note_spec_grammar(self, fb, md, req_rows, known, ctrl, k) -> None:
+        """QWEN3_VL_SPEC_GRAMMAR_DRAFTS: the batch's grammar bitmask [n * (k + 1), words], a row per verify row: each
+        grammar request's grammar advanced over its drafts (read from the last decode step's state output) before the
+        row, by SGLang's own speculative mask fill over a chain (spec_utils.generate_token_bitmask, which rolls the
+        grammar back). A draft the grammar refuses ends the chain: the rows after it stay unmasked, and the run cannot
+        accept past it (the masked target never equals it). A request without known drafts masks its first row."""
+        import types
+        from sglang.srt.speculative.spec_utils import generate_token_bitmask
+        from sglang_neuron.backend import device_io
+        from sglang_neuron.models.qwen3_vl_moe import eagle3
+
+        md.grammar_bitmask = None
+        if not self._device_grammar:
+            return
+        si = fb.sampling_info
+        grammars = getattr(si, "grammars", None) or []
+        n, Q = len(req_rows), k + 1
+        drafts = torch.full((n, k), -1, dtype=torch.long)
+        pending, prev_rows, prev_k = self._spec_last if self._spec_last is not None else (None, [], 0)
+        if any(known):
+            dbg = device_io.readback(pending.outputs["spec_debug"], pending.launch_event)
+            new = dbg[:len(prev_rows), 1].to(torch.long)  # each request's state after that step: L, token, drafts
+            at = {int(r): i for i, r in enumerate(prev_rows)}
+            for i, r in enumerate(req_rows):
+                if known[i] and int(ctrl[i, 0]) == eagle3.CTRL_DEVICE:
+                    d = new[at[int(r)], eagle3.STATE_COLUMNS:eagle3.STATE_COLUMNS + min(k, prev_k)]
+                    drafts[i, :d.shape[0]] = d
+        nxt = torch.full((n, Q), -1, dtype=torch.long)
+        for j in range(k):
+            ok = drafts[:, j] >= 0
+            if j > 0:
+                ok &= nxt[:, j - 1] >= 0
+            nxt[:, j] = torch.where(ok, torch.full_like(ok, j + 1, dtype=torch.long), nxt[:, j])
+        tokens = torch.cat([torch.zeros(n, 1, dtype=torch.long), drafts.clamp(min=0)], 1)
+        reqs = [types.SimpleNamespace(grammar=g if g is not None and not g.finished else None) for g in grammars]
+        mask, _ = generate_token_bitmask(reqs, nxt, torch.full((n, Q), -1, dtype=torch.long), tokens, si.vocab_size)
+        md.grammar_bitmask = mask
+
     def run_spec_step(self, req_rows, lengths, rope_deltas, req_to_token, alloc_lens, sampling_info=None,
                       no_drafts=None, grammar_barrier=None):
         """Launch one QWEN3_VL_SPEC_EAGLE3 verify step of n requests: their request rows, the lengths the host has
@@ -759,8 +816,13 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         md.vl_rope = lens - 1 + torch.as_tensor(rope_deltas, dtype=torch.long)
         ctrl = eagle3.pad_control(n, k)
         ctrl[:, 0] = eagle3.CTRL_DEVICE  # every request's state is the device's
+        # the drafts the last decode step left for each request (QWEN3_VL_SPEC_GRAMMAR_DRAFTS, a grammar batch)
+        known = self._spec_known_rows(req_rows) if no_drafts is not None and eagle3.grammar_drafts() else None
         if no_drafts is not None:
-            ctrl[torch.as_tensor(no_drafts, dtype=torch.bool), 0] = eagle3.CTRL_NO_DRAFTS
+            unknown = torch.as_tensor(no_drafts, dtype=torch.bool)
+            if known is not None:
+                unknown &= ~torch.as_tensor(known, dtype=torch.bool)
+            ctrl[unknown, 0] = eagle3.CTRL_NO_DRAFTS
         md.spec_inputs = (ctrl, torch.as_tensor(req_rows, dtype=torch.int32))
         # a context whose table keeps the trailing -1 block
         context = (self.buckets.decode_context(max(int(md.seq_lens.max()), blocks * page))
@@ -784,9 +846,16 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             md.grammar_placeholder = False
             placeholder = kwargs["sampling_vocab_mask"]
             grammar_barrier()
-            self._note_grammar(fb, md)
-            kwargs["sampling_vocab_mask"] = self._grammar_input(md, placeholder.shape[0], placeholder.device)
+            if known is not None:
+                self._note_spec_grammar(fb, md, req_rows, known, ctrl, k)
+            else:
+                self._note_grammar(fb, md)
+            kwargs["sampling_vocab_mask"] = self._grammar_input(md, bucket, placeholder.device)
         res = self._run(kwargs, n_real=n, phase="decode")
+        # the step's result, whose state output tells the next grammar batch each request's drafts
+        pending = getattr(res, "neuron_pending_sample", None)
+        self._spec_last = (pending, list(req_rows), k) if pending is not None else None
+        eagle3.PREFILLED.clear()
         lag = int(os.environ.get("QWEN3_VL_SPEC_DEBUG_LAG", "0"))
         if lag:
             # (debug) the first steps' state in and out, each read after the next step's launch (no wait added)

@@ -46,6 +46,16 @@ IMAGE_TOKEN = 151655
 DTYPE = torch.bfloat16
 # request row -> its prefill chunk's next tokens (speculative/neuron_eagle3.py sets them; the runtime takes them)
 PREFILL_NEXT: dict = {}
+# request rows prefilled since the last decode step (their device drafts are none): the runtime forgets the drafts it
+# read for them
+PREFILLED: set = set()
+# QWEN3_VL_SPEC_GRAMMAR_DRAFTS (default 1): a grammar request verifies its drafts, each verify row masked by the grammar
+# advanced over the drafts before it; 0: a grammar request verifies no draft (one masked row)
+GRAMMAR_DRAFTS_ENV = "QWEN3_VL_SPEC_GRAMMAR_DRAFTS"
+
+
+def grammar_drafts() -> bool:
+    return os.environ.get(GRAMMAR_DRAFTS_ENV, "1") == "1"
 
 
 def draft_dir() -> str:
@@ -84,7 +94,7 @@ def drafts_for(bucket: int) -> int:
 
 # state and control columns: (length L, last token, then the drafts); the control's first column says where a row's
 # state comes from: the device's (CTRL_DEVICE), the control's own (CTRL_FRESH), or the device's with no drafts
-# (CTRL_NO_DRAFTS: a grammar request, whose mask covers its first row only)
+# (CTRL_NO_DRAFTS: a grammar request whose drafts the host does not know, so its mask covers its first row only)
 STATE_COLUMNS = 2
 CTRL_DEVICE, CTRL_FRESH, CTRL_NO_DRAFTS = 0, 1, 2
 
@@ -312,8 +322,9 @@ class Eagle3Execution(nn.Module):
         from sglang_neuron.ops.attention.attention_decode_paged import paged_verify_inputs
 
         g, dr = self.model_graph, self.draft
-        # SGLANG_NEURON_DEVICE_GRAMMAR: each request's mask [B, shard] (all allowed without a grammar); a grammar
-        # request verifies no draft (its control says so), so its mask is its first row's, built as a plain decode's
+        # SGLANG_NEURON_DEVICE_GRAMMAR: the grammar masks (all allowed without a grammar): one per verify row
+        # (QWEN3_VL_SPEC_GRAMMAR_DRAFTS, the grammar advanced over the row's drafts before it, so a draft is accepted
+        # only where it is the masked target's token), else one a request, whose control then says no drafts
         vocab_mask = sampling.pop("sampling_vocab_mask", None)
         k = spec_ctrl.shape[1] - 1 - STATE_COLUMNS
         Q = k + 1
@@ -350,7 +361,9 @@ class Eagle3Execution(nn.Module):
         hidden, aux = g.decode_stack(hidden, cos, sin, inputs, capture=AUX_LAYERS)
         logits = g.verify_logits(g.norm(hidden), B * Q)
         if vocab_mask is not None:
-            logits = smp.mask_vocab(logits, vocab_mask.repeat_interleave(Q, 0))
+            # QWEN3_VL_SPEC_GRAMMAR_DRAFTS: a mask per verify row [B * Q, shard]; else one a request, its first row's
+            per_row = vocab_mask if vocab_mask.shape[0] == B * Q else vocab_mask.repeat_interleave(Q, 0)
+            logits = smp.mask_vocab(logits, per_row)
         temps = sampling.pop("sampling_temperatures", None)
         if temps is None:
             picked = smp.greedy_sharded_logits(logits, self.group, rank, self.vocabulary_size)

@@ -219,6 +219,7 @@ def worker_class():
 
             for req, start, n in zip(batch.reqs, batch.prefix_lens, batch.extend_lens):
                 eagle3.PREFILL_NEXT[int(req.kv.req_pool_idx)] = next_ids_of(req, int(start), int(n), self.vocab)
+                eagle3.PREFILLED.add(int(req.kv.req_pool_idx))
             result = self._target_worker.forward_batch_generation(batch)
             result.next_draft_input = placeholder_draft_input(len(batch.reqs))
             result.new_seq_lens = batch.seq_lens
