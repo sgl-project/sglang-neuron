@@ -66,7 +66,7 @@ def build_blockwise_mapping_fused(expert_affinities: Tensor, *, num_experts_per_
     num_blocks = _num_blocks(tokens, num_experts_per_token, experts, block_size)
     flat, block_to_expert, conditions = wrap_nki(_block_map)[get_logical_nc_config()](
         selected.t().contiguous(), block_size=block_size, num_blocks=num_blocks)
-    return flat[:num_blocks * block_size], block_to_expert, conditions
+    return flat, block_to_expert, conditions
 
 
 def block_map_applies(tokens: int, experts: int, top_k: int, block_size: int) -> bool:

@@ -29,23 +29,23 @@ _GP = 16  # partitions between GpSimd cores: nonzero_with_count reads and writes
 def block_map(sel_t, block_size: int, num_blocks: int):
     """sel_t [E, T] float32, 1.0 where token t is routed to local expert e (E <= 8, T a multiple of block_size and of
     128, block_size a power of two). Returns (flat [N * B + T] int32, block_to_expert [N] int32, conditions [N + 1]
-    int32): flat[:N * B] is token_position_to_id (each expert's tokens in order at its first block, -1 elsewhere),
+    int32): flat is token_position_to_id [N * B] (each expert's tokens in order at its first block, -1 elsewhere),
     block_to_expert names each block's expert (blocks past the filled ones name the last expert) and conditions is 1
     for a filled block, 0 after (its last entry 0)."""
     E, T = sel_t.shape
     B, N = block_size, num_blocks
     P = nl.tile_size.pmax
     assert E <= 8 and T % B == 0 and T % P == 0 and N + 1 <= P
-    L = N * B + T
-    assert L % P == 0 and L % B == 0
-    flat = nl.ndarray((L,), dtype=nl.int32, buffer=nl.shared_hbm)
+    K = T // B  # an expert's list in blocks
+    flat = nl.ndarray((N * B,), dtype=nl.int32, buffer=nl.shared_hbm)
+    # every expert's list as K block rows, then a row of -1 for the unfilled blocks
+    pieces = nl.ndarray((E * K + 1, B), dtype=nl.int32, buffer=nl.private_hbm)
     b2e = nl.ndarray((N,), dtype=nl.int32, buffer=nl.shared_hbm)
     cond = nl.ndarray((N + 1,), dtype=nl.int32, buffer=nl.shared_hbm)
     if nl.program_id(0) == 0:
-        # every slot -1 first; the expert lists land over it
-        init = nl.ndarray((P, L // P), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.memset(dst=init, value=-1)
-        nisa.dma_copy(dst=flat.reshape((P, L // P)), src=init)
+        empty = nl.ndarray((1, B), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.memset(dst=empty, value=-1)
+        nisa.dma_copy(dst=pieces[E * K:E * K + 1, 0:B], src=empty)
 
         # expert e's row on partition 16 e
         src = nl.ndarray((P, T), dtype=nl.float32, buffer=nl.sbuf)
@@ -87,13 +87,9 @@ def block_map(sel_t, block_size: int, num_blocks: int):
         fb_i = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=fb_i, src=fb)
 
-        # each expert's list at its first block, in expert order: its -1 tail lands on the next experts' blocks
-        # (rewritten by them) or on the T slots past the N blocks
-        flat_blocks = flat.reshape((L // B, B))
+        # each expert's list (its count of tokens, then -1) as its K block rows
         for e in range(E):
-            nisa.dma_copy(dst=flat_blocks.ap(pattern=[[B, 1], [1, T]], offset=0,
-                                             scalar_offset=fb_i[_GP * e:_GP * e + 1, 0:1], indirect_dim=0),
-                          src=idx[_GP * e:_GP * e + 1, 0:T])
+            nisa.dma_copy(dst=pieces.ap(pattern=[[T, 1], [1, T]], offset=e * K * B), src=idx[_GP * e:_GP * e + 1, 0:T])
 
         # every partition n gets each expert's first block and the end of the last: d[p, e] = sel[p, e] * fb[p],
         # d[p, E] = sel[p, E - 1] * (fb + blocks)[p]; ones^T @ d sums each column over the partitions
@@ -125,4 +121,25 @@ def block_map(sel_t, block_size: int, num_blocks: int):
         c_i = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=c_i, src=c_f)
         nisa.dma_copy(dst=cond.reshape((N + 1, 1)), src=c_i[0:N + 1, 0:1])
+
+        # block n reads piece b2e[n] * K + (n - its expert's first block), or the -1 row when unfilled. The expert's
+        # first block is the largest first block at or before n (first blocks rise with the expert)
+        ge_all = nl.ndarray((P, E), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=ge_all, data1=nidx, data2=bc[:, 0:E], op=nl.greater_equal)
+        nisa.tensor_tensor(dst=ge_all, data1=ge_all, data2=bc[:, 0:E], op=nl.multiply)
+        own = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_reduce(dst=own, op=nl.maximum, data=ge_all, axis=1)
+        row = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        # n - own + b2e * K - E * K, kept where filled, + E * K
+        nisa.tensor_tensor(dst=row, data1=nidx[:, 0:1], data2=own, op=nl.subtract)
+        nisa.scalar_tensor_tensor(dst=row, data=b2e_f, op0=nl.multiply, operand0=float(K), op1=nl.add, operand1=row)
+        nisa.tensor_scalar(dst=row, data=row, op0=nl.add, operand0=float(-E * K))
+        nisa.tensor_tensor(dst=row, data1=row, data2=c_f, op=nl.multiply)
+        nisa.tensor_scalar(dst=row, data=row, op0=nl.add, operand0=float(E * K))
+        row_i = nl.ndarray((P, 1), dtype=nl.uint32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=row_i, src=row)
+        got = nl.ndarray((N, B), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=got, src=pieces.ap(pattern=[[B, N], [1, B]], offset=0, vector_offset=row_i[0:N, 0:1],
+                                             indirect_dim=0), dge_mode=nisa.dge_mode.swdge)
+        nisa.dma_copy(dst=flat.reshape((N, B)), src=got)
     return flat, b2e, cond
