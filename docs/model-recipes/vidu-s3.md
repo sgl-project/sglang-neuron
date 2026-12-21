@@ -287,37 +287,39 @@ graph call's output matched op-by-op execution. It is now 23.2 dB from its eager
 
 ## Accuracy and speed
 
-On 32 NeuronCores (TP8 x Ulysses4, half a trn2.48xlarge) against four H200s running SGLang `fba287ba` with
-FlashAttention 3 (TP1 x Ulysses4, BF16 DiTs via `--component-precisions`, the like-for-like precision: Trainium has no
-INT8 matmul, and on H200 BF16 Mini is faster than its INT8 default), on the
-[cookbook](https://github.com/sgl-project/sglang/blob/main/docs/cookbook/diffusion/GensPI/Vidu-S3.mdx)'s inputs
-(Editing: the example's 30 s source at 24 fps, 720 frames at 832 x 1248, with its two references; Avatar: 10 s of audio,
-241 frames at 768 x 1376). Neuron: `sglang serve` with the plugin's defaults, the median of three warm HTTP requests
-(`tools/vidu_s3/bench_serve.py`, POST to the last byte of the MP4), the host to itself. H200: the second request of a
-`--repeat 2` run in one process (offline, MP4 written), about 1 s less than over HTTP.
-Neuron re-measured on 12-19 with the FP8 refiner defaults; with the refiner in BF16 the four rows are
-31.34 / 9.13 / 63.46 / 17.57 s.
+Each GPU reference has two columns: the
+[cookbook](https://github.com/sgl-project/sglang/blob/main/docs/cookbook/diffusion/GensPI/Vidu-S3.mdx)'s number and
+ours, measured with the same SGLang commit (`fba287ba`) on the same inputs; the measured column is SGLang's fastest
+upstream setting on that GPU, and the ratio is Neuron against it. Inputs: the cookbook's (Editing: the example's 30 s
+source at 24 fps, 720 frames at 832 x 1248, with its two references; Avatar: 10 s of audio, 241 frames at
+768 x 1376). Neuron: 32 NeuronCores (TP8 x Ulysses4, half a trn2.48xlarge), `sglang serve` with the plugin's defaults, the median of three warm HTTP requests
+(`tools/vidu_s3/bench_serve.py`, POST to the last byte of the MP4), the host to itself, re-measured on 12-19 with the
+FP8 refiner defaults (refiner in BF16: 31.34 / 9.13 / 63.46 / 17.57 s). 4x H200: GPUs 0-3 of a p5en, FlashAttention 3,
+the same client (median of five); Mini with BF16 DiTs (`--component-precisions`, faster than its INT8 default), Pro
+W4A8 (SGLang's only GPU path for it).
 
-| Variant | 4x H200 BF16 | 32 NeuronCores | Ratio |
-|---|---|---|---|
-| editing-mini, 30 s | 28.74 s | 30.51 s | 1.06x |
-| avatar-mini, 10 s | 6.36 s | 8.82 s | 1.39x |
-| editing-pro, 30 s | 53.45 s (W4A8) | 63.99 s | 1.20x |
-| avatar-pro, 10 s | 12.01 s (W4A8) | 16.97 s | 1.41x |
+| Variant | 4x H200, cookbook | 4x H200, measured | 32 NeuronCores | Ratio to measured |
+|---|---|---|---|---|
+| editing-mini, 30 s | 29.0 s (INT8) | 29.45 s (BF16) | 30.51 s | 1.04x |
+| avatar-mini, 10 s | 7.1 s (INT8) | 6.51 s (BF16) | 8.82 s | 1.35x |
+| editing-pro, 30 s | 47.5 s (W4A8) | 54.04 s (W4A8) | 63.99 s | 1.18x |
+| avatar-pro, 10 s | 10.4 s (W4A8) | 12.05 s (W4A8) | 16.97 s | 1.41x |
 
-(The cookbook's own 4x H200 numbers, warm HTTP at its INT8 default: 29.0 s and 7.1 s. `VIDU_RT_SYNC=1` and
-`VIDU_WINDOW_SYNC=1` print each stage's and each refine window's device time; without them a stage's logged time is
-its host time, as the device runs behind.)
+Measured at its INT8 default, H200 Mini takes 32.69 / 7.51 s; Pro in BF16 outside SGLang's own path (TP4, BF16
+grouped GEMMs) 10.07 s (Avatar) / 46.51 s (Editing), in one process. At the cookbook's own precision our H200 runs are
+6-13% (Mini INT8) and 14-16% (Pro W4A8) slower than its numbers. `VIDU_RT_SYNC=1` and `VIDU_WINDOW_SYNC=1` print each
+stage's and each refine window's device time; without them a stage's logged time is its host time, as the device runs
+behind.
 
 **One device** (4 NeuronCores, `--num-gpus 4 --tp-size 4`), the cookbook's short inputs (Editing: 48 frames at
 832 x 1248; Avatar: 49 frames at 768 x 1376; seed 42), a new prompt every request (`bench_serve.py`'s default rewrite),
-the median of five warm HTTP requests, the host to itself; one RTX PRO 6000 (g7e.4xlarge, SGLang `fba287ba`, SDPA,
-the second to fourth requests in one process):
+the median of five warm HTTP requests, the host to itself. RTX PRO 6000 measured: a g7e.4xlarge, SDPA, the second to
+fourth requests in one process, at INT8, its fastest setting (BF16: 6.88 s Editing, 6.19 s Avatar):
 
-| Variant | RTX PRO 6000 INT8 (default) | RTX PRO 6000 BF16 | One device | cookbook's RTX PRO 6000 |
+| Variant | RTX PRO 6000, cookbook | RTX PRO 6000, measured | One device | Ratio to measured |
 |---|---|---|---|---|
-| editing-mini | 5.14 s | 6.88 s | 7.30 s | 5.57 s |
-| avatar-mini | 4.81 s | 6.19 s | 6.97 s | 5.26 s |
+| editing-mini | 5.57 s (INT8) | 5.14 s (INT8) | 7.30 s | 1.42x |
+| avatar-mini | 5.26 s (INT8) | 4.81 s (INT8) | 6.97 s | 1.45x |
 
 Avatar runs its T5Gemma FP8 on the device (above; 8.90 s with it on the host); the swiglu FP8 MLP took Editing 7.50 -> 7.30 s and left Avatar at 6.97 s. These inputs are
 synthetic (color bars), on which even the GPU's INT8 and BF16 videos are 28.9 dB (Editing) and 16.9 dB (Avatar)
@@ -335,21 +337,23 @@ Avatar frames start at 35 dB and fall with the chunk index, as H200's INT8 run d
 Neuron requests are bit-identical.
 
 **Realtime Avatar** (`tools/vidu_s3/realtime_client.py`, the 10 s example in 20 chunks; real time needs 500 ms a
-chunk, 2 chunks/s; 4x H200 2.65 chunks/s), the first chunk 1.3 s after a warm session opens:
+chunk, 2 chunks/s), the first chunk 1.3 s after a warm session opens. 4x H200 measured with the same client and
+`--async-output-save`; "sent at once" is the steady time per chunk:
 
-| Server | Sent at once | Paced at the audio's rate | Frames behind the audio, paced |
-|---|---|---|---|
-| defaults (TP 8 x Ulysses 4 backbone) | 489.8 ms (2.04 chunks/s) | 490.0 ms | 1.20 s falling to 0.95 s |
-| `VIDU_BACKBONE_TP=4` (stream-only) | 464.5 ms (2.15 chunks/s) | 486.6 ms | 1.30 s falling to 0.9 s |
-| avatar-pro, defaults | 629.3 ms (1.59 chunks/s) | 630.8 ms | 1.50 s growing to 3.79 s |
-| avatar-pro, 64 NeuronCores (two-stage pipeline) | 498.5 ms (2.01 chunks/s) | 497.1 ms | 1.40-1.70 s, flat |
+| Server | 4x H200, cookbook | 4x H200, measured | Sent at once | Paced at the audio's rate | Frames behind the audio, paced |
+|---|---|---|---|---|---|
+| defaults (TP 8 x Ulysses 4 backbone) | 377 ms (INT8) | 364.3 ms (BF16) | 489.8 ms (2.04 chunks/s) | 490.0 ms | 1.20 s falling to 0.95 s |
+| `VIDU_BACKBONE_TP=4` (stream-only) | | | 464.5 ms (2.15 chunks/s) | 486.6 ms | 1.30 s falling to 0.9 s |
+| avatar-pro, defaults | 541 ms (W4A8) | 638.1 ms (W4A8) | 629.3 ms (1.59 chunks/s) | 630.8 ms | 1.50 s growing to 3.79 s |
+| avatar-pro, 64 NeuronCores (two-stage pipeline) | | | 498.5 ms (2.01 chunks/s) | 497.1 ms | 1.40-1.70 s, flat |
 
-Avatar Pro streams at 0.8x real time on 32 cores (4x H200 W4A8: 1.85 chunks/s, the cookbook's, 540 ms a chunk), its
-device time per chunk being the block graphs above, and in real time on the whole host's 64, though 64 cores are
-twice the hardware of four H200s (half a p5en); there the front half's backbone (~500 ms a chunk) is what is left. A 64-core server's third session stalls once, ~2.7 s after
+On H200 Mini at INT8 takes 412.2 ms a chunk and Pro in BF16 (outside SGLang's own path) 534.6 ms; paced, its Mini
+frames trail the audio by 0.6 s and its W4A8 Pro falls from 1.3 to 3.8 s behind. Avatar Pro on 32 cores matches the
+measured 4x H200 W4A8 (and is 1.18x its BF16), its device time per chunk being the block graphs above; the whole
+host's 64 cores stream it in real time, though they are twice the hardware of four H200s (half a p5en); there the
+front half's backbone (~500 ms a chunk) is what is left. A 64-core server's third session stalls once, ~2.7 s after
 its fifth chunk (655 ms a chunk over that session, the lag then flat); the sessions before and after it do not. The 64-core frames are 90 dB from the 32-core ones on average (55.9 dB at the
-worst frame, 94 of 241 frames bit-identical): the halves' collectives reduce in another order. SGLang's GPU path
-runs Pro's W4A8 export only, so the Pro rows compare BF16 on Neuron with W4A8 on H200.
+worst frame, 94 of 241 frames bit-identical): the halves' collectives reduce in another order.
 
 Repeated sessions are bit-identical; the two meshes' videos differ by the chunk-to-chunk drift above (the first chunk
 50 dB apart).
@@ -373,13 +377,26 @@ Repeated sessions are bit-identical; the two meshes' videos differ by the chunk-
 - 实时 Avatar：每 chunk 的音频只编码一次（DAC 在第一个 rank、wav2vec2 在第二个 rank 并行，然后广播），每 rank 的 torch 线程限在本机 CPU 的份额内；输出 RGB24 由 NKI kernel 在设备上转换（`nki_rgb.py`，逐字节相同），只把 uint8 拷回 host；backbone 阶段排队图后即返回，下一 chunk 的 host 音频编码和上一 chunk 的 refine 与设备计算重叠（`VIDU_RT_OVERLAP`），参考 latent 与 DAC token 提前上传；Vidu 默认打开 `--async-output-save`（SGLang 默认关，`VIDU_ASYNC_OUTPUT_SAVE=0` 保持关闭），GPU worker 的异步输出拷贝依赖它，不开时 64 核两段流水的前后两半串行执行（965.5 ms/chunk，开了 503.0 ms），离线请求开不开耗时相同（差 0.1 s 以内）；
 - 按模式选 mesh：只做流式的服务可设 `VIDU_BACKBONE_TP=4`（backbone 与 refiner 同为 TP4×Ulysses8），实时每 chunk 快 7%；但每 rank 存两倍 backbone，离线 Avatar 在 refine 阶段显存不足、离线 Editing 也更慢（35.01 vs 32.83 s），所以离线保持默认 TP8×Ulysses4。TP2×Ulysses16（16 个 device 各 1 核）在 runtime 报错。
 
-性能（cookbook 输入，插件默认配置，`sglang serve` 三次热 HTTP 请求取中位数，独占整机；H200 为同进程第二次请求，比 HTTP 少约 1 s）：Editing 30 s 源视频 30.51 s（4×H200 BF16 为 28.74 s，1.06×）；Avatar 10 s 音频 8.82 s（4×H200 BF16 为 6.36 s，1.39×）；Pro（H200 只能跑 W4A8）：Editing Pro 63.99 s（4×H200 W4A8 53.45 s，1.20×），Avatar Pro 10 s 16.97 s（4×H200 W4A8 12.01 s，1.41×）；以上为 12-19 在 FP8 refiner 默认配置下重测。实时 Avatar（实时需要每 chunk 500 ms，4×H200 为 2.65 chunk/s）：默认配置 489.8 ms（2.04 chunk/s，按语速送 490.0 ms，画面落后音频从 1.20 s 降到 0.95 s）；只做流式的服务加 `VIDU_BACKBONE_TP=4` 为 464.5 ms（2.15 chunk/s，按语速送 486.6 ms，落后从 1.30 s 降到 0.9 s）。实时 Avatar Pro：32 核为 629.3 ms（1.59 chunk/s，按语速送 630.8 ms，落后从 1.50 s 涨到 3.79 s，4×H200 W4A8 为 540 ms）；整机 64 核两段流水（Pro 在 `--num-gpus 64` 时默认开启，也是这个规模唯一能跑的方式，`VIDU_RT_STAGES=0` 则拒绝启动；前 32 核跑 backbone、后 32 核跑 refine+decode，相邻 chunk 重叠）为 498.5 ms（2.01 chunk/s，按语速送 497.1 ms，落后稳定在 1.40–1.70 s），达到实时，快于 4×H200 W4A8 的 1.85 chunk/s（注意 64 核是整台 trn2，4×H200 是半台 p5en；同一服务的第三个会话会在第 5 个 chunk 后卡一次约 2.7 s，该会话平均 655 ms，前后会话都没有），画面与 32 核平均 PSNR 90 dB。
+性能：每个 GPU 对照分两列，cookbook 的数字与我们用同一 SGLang commit（`fba287ba`）、同样输入的实测；实测取 SGLang 上游在该 GPU 上最快的设置（H200 上 Mini 为 BF16 DiT、比其 INT8 默认快，Pro 为 W4A8、这是它唯一的 GPU 路径），倍数是 Neuron 对实测。Neuron：cookbook 输入，插件默认配置，`sglang serve` 三次热 HTTP 请求取中位数，独占整机，12-19 在 FP8 refiner 默认配置下重测；4×H200：p5en 的 0–3 号 GPU，FA3，同一客户端五次取中位数。
+
+| 变体 | 4×H200，cookbook | 4×H200，实测 | 32 NeuronCore | 对实测的倍数 |
+|---|---|---|---|---|
+| editing-mini，30 s | 29.0 s（INT8） | 29.45 s（BF16） | 30.51 s | 1.04× |
+| avatar-mini，10 s | 7.1 s（INT8） | 6.51 s（BF16） | 8.82 s | 1.35× |
+| editing-pro，30 s | 47.5 s（W4A8） | 54.04 s（W4A8） | 63.99 s | 1.18× |
+| avatar-pro，10 s | 10.4 s（W4A8） | 12.05 s（W4A8） | 16.97 s | 1.41× |
+| avatar-mini 实时，每 chunk（实时线 500 ms） | 377 ms（INT8） | 364.3 ms（BF16） | 489.8 ms | 1.34× |
+| 同上，`VIDU_BACKBONE_TP=4`（只做流式） | | | 464.5 ms | 1.28× |
+| avatar-pro 实时 | 541 ms（W4A8） | 638.1 ms（W4A8） | 629.3 ms | 0.99× |
+| 同上，整机 64 核两段流水 | | | 498.5 ms | 0.78× |
+
+H200 其他设置实测：Mini 用 INT8 默认离线 32.69 / 7.51 s、实时 412.2 ms；Pro 用 BF16（不走 SGLang 自带路径，TP4 + BF16 grouped GEMM）离线（同一进程）Avatar 10.07 s / Editing 46.51 s、实时 534.6 ms（Neuron 32 核为其 1.18×）。在 cookbook 自己的精度下，我们实测都比它的数字慢：INT8 Mini 慢 6–13%，W4A8 Pro 慢 14–18%。实时按语速送：Neuron Mini 490.0 ms，画面落后音频从 1.20 s 降到 0.95 s（`VIDU_BACKBONE_TP=4`：486.6 ms，1.30 s 降到 0.9 s）；H200 Mini 落后 0.6 s。Neuron 32 核 Pro 630.8 ms，落后从 1.50 s 涨到 3.79 s，与 H200 W4A8（1.3 s 涨到 3.8 s）相当。64 核两段流水（Pro 在 `--num-gpus 64` 时默认开启，也是这个规模唯一能跑的方式，`VIDU_RT_STAGES=0` 则拒绝启动；前 32 核跑 backbone、后 32 核跑 refine+decode，相邻 chunk 重叠）按语速 497.1 ms，落后稳定在 1.40–1.70 s，达到实时（注意 64 核是整台 trn2，4×H200 是半台 p5en；同一服务的第三个会话会在第 5 个 chunk 后卡一次约 2.7 s，该会话平均 655 ms，前后会话都没有），画面与 32 核平均 PSNR 90 dB。
 
 32 核实时 Avatar Pro 默认开启：每 rank 只路由自己的行（专家的 all-gather/reduce-scatter 只带本 rank 的行），滚动 K/V 历史存归一化后的值；`pro_prelude.py`（`VIDU_PRO_PRELUDE`）把每 chunk 的 host→device 拷贝合成一次、patch/音频 embedding 编成图；下一 chunk 的 refiner 噪声提前生成；上一 chunk 的回复等到本 chunk 排进 16 张 block 图后再发（最多 0.1 s，`VIDU_RT_REPLY_AFTER_SUBMIT`），避免回复线程持有 GIL 30–40 ms 卡住 block 提交。剩下的是设备时间：每 block 约 4.4 ms，其中 32 rank collective 约 1.1 ms 与计算串行（每 chunk 约 96 ms），refine+decode 约 147 ms。试过未采用：MoE 128 行分块、FP8 专家、int8 all-gather（820 ms）。
 
 Pro 的 MoE 在 block 图内跑 nkilib blockwise kernel。专家之后的 reduce-scatter 改为 out-of-place 补零（`torch.split` + `torch.cat`）：原来往零 buffer 切片赋值的写法与 MoE kernel 同图时被 neuronx-cc 编译错，Avatar Pro 从第二个 chunk 起漂到与 eager 只有 14–16 dB、画面崩坏，尽管每次图调用的输出都与逐算子执行一致；改后与 eager 23.2 dB，与两次正确 BF16 运行之间的差距相当。
 
-单芯片（4 个 NeuronCore，`--num-gpus 4 --tp-size 4`，cookbook 短输入：Editing 48 帧 832×1248、Avatar 49 帧 768×1376，seed 42；每个请求换新 prompt，五次热 HTTP 请求中位数，独占整机）：Editing 7.30 s、Avatar 6.97 s。实测 RTX PRO 6000（g7e.4xlarge，SGLang `fba287ba`，SDPA）：INT8 默认 5.14 / 4.81 s，BF16 6.88 / 6.19 s（cookbook 写 5.57 / 5.26 s）。Avatar 的 T5Gemma 在 device 上、MLP 权重为 e4m3（`text_fp8.py`，`VIDU_TEXT_FP8` 单芯片 Avatar Mini 默认 `mlp`；`kernels/fp8_weight_matmul.py`，BF16 行乘 SBUF 里反量化的权重），refiner 走 block graph（`VIDU_REFINER_BLOCK_GRAPH` 同样默认开，24 个 block 共用一张图，每核 23.73→20.69 GB）；675 token prompt 上 FP8 编码器最后一层与 BF16 差 9.3%（FP32 与 BF16 自身差 5.4%）。`VIDU_TEXT_ENCODER_HOST=1` 改回 host，为 8.90 s。单芯片上 backbone 与 refiner 的 FP8 MLP 走 `kernels/swiglu_fp8.py`（`VIDU_FP8_MLP_KERNEL` 默认 `swiglu`，`nkilib` 为 FLUX.3 原 kernel）：gate/up 权重做 stationary，PSUM 直接就是 down 的收缩布局，行 scale 取 L2 范数；refiner 每核 [8112, 4096]×2720 由 2.65 ms 降到 2.12 ms（FP8 峰值 61.3%→76.5%），单次调用最多 12288 行（再多会触发 PE 降频），更长的 window 自动切分。Editing 7.50→7.30 s，Avatar 不变；与 BF16 MLP 的视频距离与 nkilib 相当（Editing 29.9/29.6 dB，Avatar 21.5/23.5 dB）。这组输入是合成彩条，GPU 自己 INT8 与 BF16 都只差 28.9 dB（Editing）/ 16.9 dB（Avatar），PSNR 不能评画质；补齐与未补齐的单芯片视频看起来相同。
+单芯片（4 个 NeuronCore，`--num-gpus 4 --tp-size 4`，cookbook 短输入：Editing 48 帧 832×1248、Avatar 49 帧 768×1376，seed 42；每个请求换新 prompt，五次热 HTTP 请求中位数，独占整机）：Editing 7.30 s、Avatar 6.97 s。RTX PRO 6000：cookbook 为 INT8 5.57 / 5.26 s；实测（g7e.4xlarge，SGLang `fba287ba`，SDPA，同一进程）INT8 是最快设置，5.14 / 4.81 s（BF16 6.88 / 6.19 s），单芯片对实测为 1.42× / 1.45×。Avatar 的 T5Gemma 在 device 上、MLP 权重为 e4m3（`text_fp8.py`，`VIDU_TEXT_FP8` 单芯片 Avatar Mini 默认 `mlp`；`kernels/fp8_weight_matmul.py`，BF16 行乘 SBUF 里反量化的权重），refiner 走 block graph（`VIDU_REFINER_BLOCK_GRAPH` 同样默认开，24 个 block 共用一张图，每核 23.73→20.69 GB）；675 token prompt 上 FP8 编码器最后一层与 BF16 差 9.3%（FP32 与 BF16 自身差 5.4%）。`VIDU_TEXT_ENCODER_HOST=1` 改回 host，为 8.90 s。单芯片上 backbone 与 refiner 的 FP8 MLP 走 `kernels/swiglu_fp8.py`（`VIDU_FP8_MLP_KERNEL` 默认 `swiglu`，`nkilib` 为 FLUX.3 原 kernel）：gate/up 权重做 stationary，PSUM 直接就是 down 的收缩布局，行 scale 取 L2 范数；refiner 每核 [8112, 4096]×2720 由 2.65 ms 降到 2.12 ms（FP8 峰值 61.3%→76.5%），单次调用最多 12288 行（再多会触发 PE 降频），更长的 window 自动切分。Editing 7.50→7.30 s，Avatar 不变；与 BF16 MLP 的视频距离与 nkilib 相当（Editing 29.9/29.6 dB，Avatar 21.5/23.5 dB）。这组输入是合成彩条，GPU 自己 INT8 与 BF16 都只差 28.9 dB（Editing）/ 16.9 dB（Avatar），PSNR 不能评画质；补齐与未补齐的单芯片视频看起来相同。
 
 Caption 分桶（`caption_pad.py`，`VIDU_CAPTION_PAD` 默认开）：SGLang 把 T5Gemma 输出截到 prompt 自己的 token 数，这个长度是每张 backbone 图的维度，每个新长度都要重编 backbone（单芯片每请求 445–520 s）。Mini 的 caption 补到 `VIDU_CAPTION_BUCKETS`（32/128/256/768/2048/4096；cookbook 单芯片 prompt 6–27 token、4×H200 的 567–693，checkpoint 上限 4096）中下一个桶，补齐是精确的：每个 block 的 `c_qkv` 用原地更新的设备 mask 把补齐行置零，caption 的 K/V 放在每个 attention 的 key 最后（Editing 每步的 key 顺序重排），NKI attention（`nki_attention_trailing_zero_keys_masked`）只看零尾之前的 key（`kv_used_len` 运行时长度，与不补齐的 kernel 一样快）；T5Gemma 在 device 上时 token 也补到同一桶并带 attention mask。`tests/vidu_s3/test_caption_pad.py` 对照未补齐的 caption 验证。Pro 的 caption 尚未补齐。
 
