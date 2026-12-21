@@ -1702,3 +1702,40 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
   at 13 rows, 1/40 of the kill line; nothing on the host is worth moving.
 - **Closed**, nothing built. Next lever for this gap is the sampler inside the decode program (13-row topk_topp
   cost). Logs and scripts in /tmp/trf/joblogs/q3vl-dgap*.
+
+### 2026-12-21: the expert kernel past 16 rows (QWEN3_VL_LOWC_WIDE, fork branch q3vl-moe32-wide b046396)
+
+- Why the cap is 16: at 1-16 rows moe_lowc_bf16 holds the tokens twice in one 32-wide PE column tile (2T rows), so
+  that the transposed h is a block-diagonal down stationary and one matmul does both down halves. 2T <= 32 means
+  T <= 16 (kernel assert; sglang_model then sends the bucket to moe_block_tkg, which loads each token's 8 experts
+  separately: 26 rows is 208 expert loads against ~104 distinct experts).
+- Ceiling: distinct experts at random routing are 73 / 82 / 104 / 112 / 124 at 13 / 16 / 26 / 32 / 52 rows, so
+  the weight stream grows 1.4x from 13 to 26 rows, not 2x. With the tokens once a column tile (up to 32 rows), the
+  gate/up matmuls and weight intake per slot stay as at 13 rows; only the down matmuls double. Estimate ~75-85 us
+  a layer at 26 rows.
+- Built (opt-in, default off): QWEN3_VL_LOWC_WIDE=1. Above 16 rows, the tokens once in chunks of up to 32 rows,
+  one PE column tile each (two chunks above 32 rows, over the same loaded weights). The down stationary is built
+  as two blocks, [h; 0] and [0; h], one matmul per down half. LNC2 exchanges only the half each core stores.
+  sglang_model then runs lowc buckets up to 64 rows. At 16 rows and below the code path is unchanged. Constant fp8
+  scales only (the serving config), no double-row or per-column scales.
+- Microbench (one rank, fp8, ROUTE_EARLY, 4-to-8-layer slope, q3vl-mw32 on -59), us a layer:
+  - 13 rows: 59.97 off and 60.09 on, sha256 identical at 1, 4 and 8 layers.
+  - Wide at 26 / 32 / 52 rows: 71.6 / 70.7 / 100.2.
+  - moe_block_tkg at 26 / 32 rows: 256.8 / 312.0.
+  - Error against fp32: 4.72e-2 at 26 rows, 4.71e-2 at 32, 4.60e-2 at 52; 13 rows gives 4.72e-2 (all fp8 rounding).
+  - Slope estimate for the step: 26 rows 18.65 - 48 x (256.8 - 71.6) us = 9.8 ms, 32 rows ~10.1 ms. Kill line was 12.
+- Serving, split serving: prefill server on -72 and decode server on -59 (4 devices each, KV over EFA). Buckets
+  1 2 3 4 6 7 13 26, 26 running, 64k tokens. Control and wide decode servers run one after the other, same
+  plugin commit:
+  - Decode step at 13 rows: 8.03 control, 8.03 wide. At 26 rows: 18.66 control, **9.88 wide**.
+  - Chat tok/s a stream, 13 streams: 124.6 control, 124.4 wide. Mixed 13: 124.5 both.
+  - Chat tok/s a stream, 26 streams: 53.5 control, **101.0** wide (+89%). Aggregate 1312 -> ~2600 tok/s on the
+    4 decode chips. First token at 26 streams p50 114 -> 91 ms. Mixed 26: moderation 473 -> 276 ms.
+  - Gate: image gate passes, 3 cold runs identical, and matches the control (65 tokens). Greedy text 4/4 identical
+    to the control.
+  - Batched same-prompt check (not a gate): control 1/13 and 1/26 identical to the 1-stream answer; wide 3/13 and
+    2/26. The 26-row bucket now runs fp8 experts like the 13-row one.
+- **Confirmed**: 26 rows 18.66 -> 9.88 ms (estimate 9.8), and 13 streams unchanged. This lifts the 13-stream
+  verify estimate for speculative decoding: 26 rows ~9.9 ms instead of 18.65, which beats the 11.1 ms the
+  spec section assumed. Flag on branch q3vl-moe32-wide, not merged. Logs and scripts in
+  /tmp/trf/joblogs/q3vl-mw32*.
