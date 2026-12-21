@@ -668,9 +668,10 @@ class _LocalRun:
         self.ended = True
         backends.release(self.target)
         self.mark("done")
-        await self.session.close()
         if self.request.origin is not None:
             trace.put(_trace_item(self.request.origin, status, failure, self))
+        # a client that left cancels the stream, and its end runs under that cancellation: the close still completes
+        await asyncio.shield(self.session.close())
 
 
 async def _local(client: Request, request: _Request):
