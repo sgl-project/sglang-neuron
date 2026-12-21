@@ -417,7 +417,7 @@ def _register() -> None:
     if sampling.sampler_mode() in sampling.DRAWING_MODES:
         HookRegistry.register("sglang.srt.sampling.sampling_batch_info.SamplingBatchInfo.from_schedule_batch",
                               _sampling_info_with_seeds, HookType.AROUND)
-    # forced tool calls: the arguments may start with JSON whitespace (SGLANG_NEURON_TOOL_ARGS_WS=0 turns it off)
+    # SGLANG_NEURON_TOOL_ARGS_WS=1: forced tool calls' arguments may start with JSON whitespace
     from sglang_neuron.sglang_patches import tool_args_whitespace
 
     tool_args_whitespace.register(HookRegistry, HookType.AROUND)

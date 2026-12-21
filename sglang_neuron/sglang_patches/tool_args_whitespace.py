@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SGLANG_NEURON_TOOL_ARGS_WS (on by default; 0 turns it off): a forced tool call's arguments may start with JSON
-whitespace.
+"""SGLANG_NEURON_TOOL_ARGS_WS=1: a forced tool call's arguments may start with JSON whitespace.
 
 For a named or required tool choice SGLang builds a legacy structural tag per tool: a fixed begin (for the qwen parser
 ``<tool_call>\\n{"name":"<name>", "arguments":``), the arguments as a JSON schema (the tool's parameters when strict,
@@ -15,6 +14,12 @@ Here each tag of a legacy structural tag is compiled as XGrammar's own conversio
 sequence of JSON whitespace and the same JSON schema. Inside the JSON the grammar is unchanged; the whitespace takes
 SGLang's ``--constrained-json-max-whitespace-cnt`` bound when one is set. Structural tags in XGrammar's own format
 pass through unchanged.
+
+Off by default because it changes already-valid calls too: strict calls (held to the schema, so valid either way) now
+open with the model's `` {"`` and continue differently. On Qwen3-VL-30B-A3B (customer config, trn3 TP16, device
+grammar) non-strict forced calls with degenerate arguments (``{}``, a JSON string, missing fields, wrong types) went
+21/42 and 19/42 on two control servers -> 0/42 (1 and 13 streams, greedy and topk_topp); strict calls 0 either way.
+13-stream forced-call decode is unchanged (75.8-76.8 tok/s a stream).
 
 The device sampler (SGLANG_NEURON_DEVICE_GRAMMAR) masks with the bitmask this grammar fills on the host, so both
 samplers allow the same tokens.
@@ -34,7 +39,7 @@ _WS = "[ \\t\\n\\r]"
 
 
 def enabled() -> bool:
-    return os.environ.get(ENV, "1") == "1"
+    return os.environ.get(ENV, "0") == "1"
 
 
 def leading_whitespace(max_whitespace_cnt=None) -> str:
