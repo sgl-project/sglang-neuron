@@ -22,6 +22,71 @@ Resume by pasting the loop command below. It follows the e2e-latency-optimizatio
 - Moderation call about 115 ms end to end.
 - 13 streams per 4-chip replica.
 
+## Current best (2026-12-21, plugin 0661b6a, qwen3-vl d4da8bf)
+
+Recommended deployment, re-measured end to end with every merged win on: split serving, 1 prefill + 1 decode
+server, 4 chips each (TP16, LNC2, so 8 chips for the pair), the plugin balancer in front with
+`--prefill-first-token`. Prefill: SGLANG_NEURON_PD_PREFILL_FIRST_TOKEN=1. Decode:
+SGLANG_NEURON_DEVICE_GRAMMAR_ROW_SPLIT=1. Both: the customer config (SGLANG_NEURON_DEVICE_GRAMMAR=1,
+SGLANG_NEURON_SAMPLER=topk_topp, SGLANG_NEURON_SAMPLED_DECODE_O2=1, 32k context with
+SGLANG_NEURON_DECODE_CONTEXT_LADDER=2048,4096, QWEN3_VL_TOOL_NAME_EARLY=1, QWEN3_VL_VISION_GRID=1,18,32,
+`--tool-call-parser qwen`). Control: one normal 4-chip server with the same customer config, same node (-22),
+right after. Each cell is pass 1 / pass 2, medians.
+
+- Gates, split against normal (cache flushed before each): image 3 cold runs identical (67 tokens) and equal;
+  greedy text 4/4; constrained 13/13 streamed (enum, json_schema, forced, strict forced). No request errors.
+
+Plain chat, 1.2k in, 400 out, staggered (targets: first token 50-100 ms, 285 tok/s):
+
+| streams | split first token ms | split tok/s | normal first token ms | normal tok/s |
+|---|---|---|---|---|
+| 1 | 79 / 79 | 262 / 261 | 71 / 73 | 267 / 267 |
+| 6 | 83 / 84 | 158 / 159 | 73 / 79 | 142 / 142 |
+| 13 | 77 / 78 | 124 / 124 | 75 / 75 | 104 / 104 |
+
+Chat with the 512x295 JPEG, 400 out, all streams sent at once:
+
+| streams | split first token ms | split tok/s | normal first token ms | normal tok/s |
+|---|---|---|---|---|
+| 1 | 93 / 91 | 258 / 263 | 83 / 81 | 266 / 266 |
+| 6 | 104 / 108 | 157 / 157 | 334 / 252 | 150 / 150 |
+| 13 | 118 / 114 | 123 / 123 | 502 / 493 | 112 / 112 |
+
+Forced tool calls, staggered, greedy (first token ms; first argument ms; tok/s):
+
+| streams | split | normal |
+|---|---|---|
+| 1 | 93 / 90; 197 / 199; 166 / 167 | 84 / 82; 178 / 174; 172 / 176 |
+| 6 | 96 / 99; 266 / 278; 110 / 108 | 92 / 90; 246 / 249; 102 / 100 |
+| 13 | 100 / 100; 295 / 293; 93 / 93 | 93 / 92; 282 / 290; 75 / 74 |
+
+Forced tool calls, staggered, topk_topp (same columns):
+
+| streams | split | normal |
+|---|---|---|
+| 1 | 91 / 90; 196 / 202; 166 / 167 | 83 / 84; 178 / 188; 176 / 176 |
+| 6 | 97 / 98; 263 / 260; 116 / 116 | 88 / 91; 256 / 246; 104 / 100 |
+| 13 | 99 / 99; 297 / 292; 94 / 94 | 91 / 92; 316 / 281; 78 / 81 |
+
+Moderation, 522 in, 20 out, end to end ms (target ~115):
+
+| run | split | normal |
+|---|---|---|
+| alone, 1 stream | 142 / 143 | 126 / 126 |
+| 6 sent at once | 237 / 235 | 385 / 385 |
+| 13 sent at once | 524 / 523 | 704 / 695 |
+| one after another beside 5 chat streams | 197 / 196 (chat 160 tok/s) | 180 / 180 (chat 121) |
+| one after another beside 12 chat streams | 239 / 237 (chat 124 tok/s) | 213 / 213 (chat 90) |
+
+- Against the targets: first token is met for chat and tool calls at 1 / 6 / 13 streams on both (images sent 13
+  at once: split 114-118 ms, normal ~500). 285 tok/s is not met (best 262-267 at 1 stream). Moderation ~115 ms
+  is not met (126 normal, 142 split). 13 streams run with no errors on both.
+- What split serving buys over the normal server: chat +12% / +19% tok/s at 6 / 13 streams, forced tool calls at
+  13 streams +24% greedy and +20% topk_topp, image first token under load, and chat that keeps its pace beside
+  moderation (124 against 90 tok/s at 12 + 1). What it costs: twice the chips; first token +6..11 ms and first
+  argument +10..20 ms at 1 stream; 1 stream tok/s -2..6%; moderation +16 ms alone and +16..25 ms beside chat.
+- Scripts in /tmp/trf/joblogs/q3vl-cb-scripts, logs in /tmp/trf/joblogs/q3vl-cb-logs.
+
 ## Customer asks (2026-12-19): the loop's first priority
 
 The customer tested fork commit 92b5dac (TP16, 4 trn3 chips): greedy and topk_topp ran at 230 / 195 tok/s, about
@@ -1610,3 +1675,67 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
     positions [B, S]. Measure the whole verify step at 6 x 2 rows.
   - Add the EAGLE-3 worker under the plugin's seam, with the greedy-identical gate in serving.
   - Add grammar masks for the draft position (forced tool calls).
+
+### 2026-12-21: time between decode steps on the split decode server: closed (device idle ~8 us a step)
+
+- Question: the split decode server runs 124.4 / 159 / 266 tok/s a stream at 13 / 6 / 1 streams (8.04 / 6.29 / 3.76
+  ms a token), against device decode steps measured earlier at ~7.5 / ~5.8 / ~3.4 ms. Is ~0.4-0.5 ms a step idle
+  device time between steps (scheduling, output handling, launch, input upload)? Kill line: device idle under 0.3 ms
+  a step at 13 streams.
+- Layout: one pod on -95 (q3vl-dgap, 8 devices), prefill on cores 0-15, decode on 16-31, nixl, plugin balancer in
+  front; customer config, plugin vision (code = bb02192), qwen3-vl aef619c, cold node (weights and compile from
+  scratch, ~25 min). Two decode runs: host trace on rank 0 with spans on the split-decode loop (decode queue,
+  batch selection, request intake, sample launch); then the same plus the runtime's system profile on rank 0.
+- Speed unchanged by either trace: 266.0 / 158.9 / 124.3 and 265.5 / 159.1 / 124.3 tok/s at 1 / 6 / 13 streams.
+  Image gate 3 cold runs identical (65 tokens, the same answer as 1P1D); 4 greedy text answers as before.
+- Device (system trace, 8.13 s of the 13-stream level and its tail, both physical cores of rank 0): busy 99.66%.
+  13-row program: 926 runs, 8.040 ms each (median), gap to the next run 6-7 us median, 8-9 us mean. 6-row program
+  6.29 ms, 1-row program 3.75 ms, each 6-8 us gap median; the only larger gaps (1.5-2.5 ms, a few dozen) are the
+  batch-size changes as streams finish.
+- Host (13 rows, mean ms a step, the parts add up to 7.92 of the 7.99 ms period): the result 5.38, of which waiting
+  for the device 5.02 and streaming 0.17; the launch 2.10 (submit 0.70, input build the rest); batch selection
+  0.25; request intake 0.12; decode queue 0.07. No step of 1025 had a wait under 50 us; at 1 row 16 of 2044 did.
+  All host work runs while the device computes the previous step.
+- Reading: the step is device time. The 13-row customer-config program takes 8.04 ms on the device; the 7.5 ms
+  figure was the greedy sampler on an older build, so the extra ~0.5 ms is inside the program (the topk_topp
+  sampler and the grammar-on graph, by the 1-row sampler result; not split here). Idle between steps is ~0.008 ms
+  at 13 rows, 1/40 of the kill line; nothing on the host is worth moving.
+- **Closed**, nothing built. Next lever for this gap is the sampler inside the decode program (13-row topk_topp
+  cost). Logs and scripts in /tmp/trf/joblogs/q3vl-dgap*.
+
+### 2026-12-21: the expert kernel past 16 rows (QWEN3_VL_LOWC_WIDE, fork branch q3vl-moe32-wide b046396)
+
+- Why the cap is 16: at 1-16 rows moe_lowc_bf16 holds the tokens twice in one 32-wide PE column tile (2T rows), so
+  that the transposed h is a block-diagonal down stationary and one matmul does both down halves. 2T <= 32 means
+  T <= 16 (kernel assert; sglang_model then sends the bucket to moe_block_tkg, which loads each token's 8 experts
+  separately: 26 rows is 208 expert loads against ~104 distinct experts).
+- Ceiling: distinct experts at random routing are 73 / 82 / 104 / 112 / 124 at 13 / 16 / 26 / 32 / 52 rows, so
+  the weight stream grows 1.4x from 13 to 26 rows, not 2x. With the tokens once a column tile (up to 32 rows), the
+  gate/up matmuls and weight intake per slot stay as at 13 rows; only the down matmuls double. Estimate ~75-85 us
+  a layer at 26 rows.
+- Built (opt-in, default off): QWEN3_VL_LOWC_WIDE=1. Above 16 rows, the tokens once in chunks of up to 32 rows,
+  one PE column tile each (two chunks above 32 rows, over the same loaded weights). The down stationary is built
+  as two blocks, [h; 0] and [0; h], one matmul per down half. LNC2 exchanges only the half each core stores.
+  sglang_model then runs lowc buckets up to 64 rows. At 16 rows and below the code path is unchanged. Constant fp8
+  scales only (the serving config), no double-row or per-column scales.
+- Microbench (one rank, fp8, ROUTE_EARLY, 4-to-8-layer slope, q3vl-mw32 on -59), us a layer:
+  - 13 rows: 59.97 off and 60.09 on, sha256 identical at 1, 4 and 8 layers.
+  - Wide at 26 / 32 / 52 rows: 71.6 / 70.7 / 100.2.
+  - moe_block_tkg at 26 / 32 rows: 256.8 / 312.0.
+  - Error against fp32: 4.72e-2 at 26 rows, 4.71e-2 at 32, 4.60e-2 at 52; 13 rows gives 4.72e-2 (all fp8 rounding).
+  - Slope estimate for the step: 26 rows 18.65 - 48 x (256.8 - 71.6) us = 9.8 ms, 32 rows ~10.1 ms. Kill line was 12.
+- Serving, split serving: prefill server on -72 and decode server on -59 (4 devices each, KV over EFA). Buckets
+  1 2 3 4 6 7 13 26, 26 running, 64k tokens. Control and wide decode servers run one after the other, same
+  plugin commit:
+  - Decode step at 13 rows: 8.03 control, 8.03 wide. At 26 rows: 18.66 control, **9.88 wide**.
+  - Chat tok/s a stream, 13 streams: 124.6 control, 124.4 wide. Mixed 13: 124.5 both.
+  - Chat tok/s a stream, 26 streams: 53.5 control, **101.0** wide (+89%). Aggregate 1312 -> ~2600 tok/s on the
+    4 decode chips. First token at 26 streams p50 114 -> 91 ms. Mixed 26: moderation 473 -> 276 ms.
+  - Gate: image gate passes, 3 cold runs identical, and matches the control (65 tokens). Greedy text 4/4 identical
+    to the control.
+  - Batched same-prompt check (not a gate): control 1/13 and 1/26 identical to the 1-stream answer; wide 3/13 and
+    2/26. The 26-row bucket now runs fp8 experts like the 13-row one.
+- **Confirmed**: 26 rows 18.66 -> 9.88 ms (estimate 9.8), and 13 streams unchanged. This lifts the 13-stream
+  verify estimate for speculative decoding: 26 rows ~9.9 ms instead of 18.65, which beats the 11.1 ms the
+  spec section assumed. Flag on branch q3vl-moe32-wide, not merged. Logs and scripts in
+  /tmp/trf/joblogs/q3vl-mw32*.
