@@ -361,7 +361,7 @@ def _pipelined(mod):
         tok_next = nl.ndarray((TILE_SIZE, NB), dtype=nl.int32, buffer=nl.sbuf)
         exp_next = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
 
-        def body(i):
+        def one_block():
             nisa.tensor_scalar(dst=next_idx, data=block_idx, op0=nl.add, operand0=1)
             t_n = mod.load_token_indices_dynamic_block(token_position_to_id, next_idx, dims, skip_dma=skip_dma)
             nisa.tensor_copy(dst=tok_next, src=t_n)
@@ -428,6 +428,16 @@ def _pipelined(mod):
             if not nobar:
                 nisa.core_barrier(output, (0, 1))
             nisa.tensor_scalar(dst=block_idx, data=block_idx, op0=nl.add, operand0=1)
+
+        # SGLANG_NEURON_MOE_B128_UNROLL2=1: two blocks a loop iteration (the caller's conditions count block pairs and
+        # the mapping carries the empty blocks an odd count needs). The loop's back-edge drains every queue, so a
+        # block's exchange, store and next-block loads overlap only work inside the same iteration
+        unroll2 = os.environ.get("SGLANG_NEURON_MOE_B128_UNROLL2", "0") == "1"
+
+        def body(i):
+            one_block()
+            if unroll2:
+                one_block()
 
         nl.fori_loop(0, cond_reg, body)
         return output
