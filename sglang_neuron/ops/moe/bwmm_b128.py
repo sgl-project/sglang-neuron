@@ -343,8 +343,11 @@ def _pipelined(mod):
         cond_reg = nisa.register_alloc()
         if unroll2:
             # the loop runs ceil(filled / 2) iterations of two blocks; the second runs while block_idx < filled
+            # the filled blocks come first, so ceil(filled / 2) is the count of filled blocks at even positions
+            L = conditions.shape[0]
             pairs = nl.ndarray((1, 1), buffer=nl.sbuf, dtype=nl.int32)
-            nisa.tensor_scalar(dst=pairs, data=cond_sbuf, op0=nl.add, operand0=1, op1=nl.right_shift, operand1=1)
+            nisa.tensor_reduce(dst=pairs, data=conditions_sbuf.ap(pattern=[[L, 1], [2, (L + 1) // 2]], offset=0),
+                               op=nl.add, axis=1)
             nisa.register_load(cond_reg, pairs)
             second_flag = nl.ndarray((1, 1), buffer=nl.sbuf, dtype=nl.int32)
             second_reg = nisa.register_alloc()
