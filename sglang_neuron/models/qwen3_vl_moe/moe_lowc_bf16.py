@@ -37,10 +37,6 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
-try:  # QWEN3_VL_LOWC_DYN's branches
-    import nki.experimental as nexp
-except ImportError:  # pragma: no cover
-    nexp = None
 
 # QWEN3_VL_MOE_LOWC_SILU_EXP=1: silu from exp (read at trace time)
 SILU_EXP = os.environ.get("QWEN3_VL_MOE_LOWC_SILU_EXP", "0") == "1"
@@ -113,12 +109,13 @@ WIDE = os.environ.get("QWEN3_VL_LOWC_WIDE", "0") == "1"
 WIDE_MAX = 2 * CW
 # QWEN3_VL_LOWC_DYN=1 (read at trace time; default off): the tiles past the first fill of the main buffers (first slot
 # >= NRAW: the main tiles whose unused slots' loads are skipped, and every overflow tile) compute only when this core
-# has a routed expert in their first slot (nki.experimental.if_else on a flag row made from the slot matrix), nested
-# in slot order, so an unused tile and every tile after it run no gate/up, h or down at all. The overflow tiles go
+# has a routed expert in their first slot (0/1-trip nl.fori_loop on a flag row made from the slot matrix: the released
+# neuronx-cc has no runtime IF, NCC_ICFG019), so an unused tile runs no gate/up, h or down at all. The overflow tiles go
 # after the main tiles (no longer between the first ones). Unused slots add exact zeros today, so the output is
 # byte-identical to the default whenever no overflow slot is routed; with an overflow slot routed only the order of
 # the fp32 down sums changes. At 13 rows uniformly random routing reaches an overflow slot in ~1% of the layers.
-DYN = os.environ.get("QWEN3_VL_LOWC_DYN", "0") == "1"
+DYN_MODE = int(os.environ.get("QWEN3_VL_LOWC_DYN", "0"))  # 1: default PE order, two loops a tile; 2: one loop a tile
+DYN = DYN_MODE > 0
 
 
 def tile_slots(T):
@@ -589,7 +586,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     # overflow tile i follows main tile OVAT + i; two overflow buffers (alternating) when two overflow tiles are
     # adjacent in that order, else one
     order = [("m", t) for t in range(len(main))]
-    DY = DYN and nexp is not None and (len(ovf) > 0 or any(k0 >= NRAW for k0, _ in main))
+    DY = DYN and (len(ovf) > 0 or any(k0 >= NRAW for k0, _ in main))
     if DY:
         order += [("o", i) for i in range(len(ovf))]  # in slot order, after the main tiles
     else:
@@ -802,27 +799,41 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         nisa.tensor_copy(dst=used, src=ps_u, engine=nisa.engine.scalar)
         ND = sum(1 for kind, t in order if (main[t][0] if kind == "m" else ovf[t][0]) < NRAW)  # always-run tiles
 
-        def rest(i):
-            # tile i's gate/up is issued; the rest of the PE order, the next tile only if its first slot is routed
-            pre(i)
-            if i + 1 >= len(order):
-                dn_at(i)
-                return
+        def trips(i):  # 1 if tile i's first slot is routed on this core, else 0 (a 0/1-trip loop: no runtime IF)
             r = nisa.register_alloc()
-            nisa.register_load(r, used[0:1, tile(i + 1)[1] : tile(i + 1)[1] + 1])
+            nisa.register_load(r, used[0:1, tile(i)[1] : tile(i)[1] + 1])
+            return r
 
-            def taken():
+        if DYN_MODE == 2:
+            # each later tile's gate/up and down back to back in one 0/1-trip loop
+            for i in range(ND - 1):
+                pre(i)
                 gu_at(i + 1)
                 dn_at(i)
-                rest(i + 1)
-
-            nexp.if_else(r, taken, lambda: dn_at(i))
-
-        for i in range(ND - 1):
-            pre(i)
-            gu_at(i + 1)
-            dn_at(i)
-        rest(ND - 1)
+            pre(ND - 1)
+            dn_at(ND - 1)
+            for i in range(ND, len(order)):
+                def body(_it, i=i):
+                    pre(i)
+                    gu_at(i)
+                    dn_at(i)
+                nl.fori_loop(0, trips(i), body)
+        else:
+            # the default PE order (the next tile's gate/up before this tile's down); a later tile's gate/up and its
+            # down each in a 0/1-trip loop on the same register
+            regs = {}
+            for i in range(len(order)):
+                pre(i)
+                if i + 1 < len(order):
+                    if i + 1 >= ND:
+                        regs[i + 1] = trips(i + 1)
+                        nl.fori_loop(0, regs[i + 1], lambda _it, j=i + 1: gu_at(j))
+                    else:
+                        gu_at(i + 1)
+                if i >= ND:
+                    nl.fori_loop(0, regs[i], lambda _it, j=i: dn_at(j))
+                else:
+                    dn_at(i)
 
     out = nl.ndarray((T, H), dtype=x.dtype if OUT_BF16 else nl.float32, buffer=nl.shared_hbm)
     if WD:
