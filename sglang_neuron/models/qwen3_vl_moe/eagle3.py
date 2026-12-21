@@ -1,0 +1,476 @@
+# SPDX-License-Identifier: Apache-2.0
+"""EAGLE-3 speculative decoding for Qwen3-VL-30B-A3B (opt-in, default off): the draft head and its parts of the target's
+graphs. ``QWEN3_VL_SPEC_EAGLE3=<draft checkpoint dir>`` turns it on (an Eagle3LlamaForCausalLM head: one decoder layer
+on ``fc`` of the target's layer outputs 2 / 24 / 45 (HF hidden_states indices), a 32000-token draft vocabulary mapped
+to the target's by ``d2t``, the target's embedding); ``QWEN3_VL_SPEC_K`` drafts a step (default 2). The launch takes
+``--speculative-algorithm NEURON_EAGLE3`` (speculative/neuron_eagle3.py).
+
+Draft position ``p`` takes the target's feature at ``p`` and the embedding of token ``p + 1`` and predicts token
+``p + 2``; its K/V lives in a cache of its own, laid out like a target layer's and addressed by the same slots.
+
+- Prefill: every prompt row writes its draft K/V (``spec_next_ids``: each row's next token, -1 where it is not known
+  yet: the prompt's last row, whose K/V the first decode step writes). The last row's feature goes to the request's
+  row of the carry (``spec_carry_row``).
+- Decode (one verify step, ``Q = k + 1`` rows a request: the last token and the k drafts): the target scores the Q
+  rows, the drafts are accepted while they equal the target's (greedy) tokens, and the draft extends over the pending
+  row (position ``L - 2``: the carry's feature and the last token) and the Q rows (the target's features and tokens),
+  then chains k drafts from the last accepted row. Rows past the accepted ones write draft K/V the next step
+  overwrites before anything reads it.
+
+Each request's step state stays on the device, so the host launches the next step before it reads this one
+(SGLang's overlap schedule): ``state`` [CARRY_ROWS, 2 + k] int32 holds, at the request's row, its committed length L
+(with the last token, at L - 1), that last token and its k drafts (-1: none). The prefill writes a request's row (its
+length after the prompt and the token it samples, no drafts); each decode step reads its rows and writes the next
+step's. A host control row (``spec_ctrl``) overrides the state where it says fresh (padding rows: length 1, token 0).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+logger = logging.getLogger(__name__)
+
+DRAFT_ENV = "QWEN3_VL_SPEC_EAGLE3"
+K_ENV = "QWEN3_VL_SPEC_K"
+# the target's layer outputs the head reads (0-based layer index; HF hidden_states[i + 1])
+AUX_LAYERS = (1, 23, 44)
+# rows of the carry (SGLang request rows, plus the scratch row the padding writes)
+CARRY_ROWS = int(os.environ.get("QWEN3_VL_SPEC_CARRY_ROWS", "512"))
+IMAGE_TOKEN = 151655
+DTYPE = torch.bfloat16
+# request row -> its prefill chunk's next tokens (speculative/neuron_eagle3.py sets them; the runtime takes them)
+PREFILL_NEXT: dict = {}
+# request rows prefilled since the last decode step (their device drafts are none): the runtime forgets the drafts it
+# read for them
+PREFILLED: set = set()
+# QWEN3_VL_SPEC_GRAMMAR_DRAFTS (default 1): a grammar request verifies its drafts, each verify row masked by the grammar
+# advanced over the drafts before it; 0: a grammar request verifies no draft (one masked row)
+GRAMMAR_DRAFTS_ENV = "QWEN3_VL_SPEC_GRAMMAR_DRAFTS"
+
+
+def grammar_drafts() -> bool:
+    return os.environ.get(GRAMMAR_DRAFTS_ENV, "1") == "1"
+
+
+def draft_dir() -> str:
+    return os.environ.get(DRAFT_ENV, "")
+
+
+def enabled() -> bool:
+    return bool(draft_dir())
+
+
+def num_drafts() -> int:
+    k = int(os.environ.get(K_ENV, "2"))
+    if not 1 <= k <= 4:
+        raise ValueError(f"{K_ENV}={k}: 1 to 4 drafts a step")
+    return k
+
+
+# QWEN3_VL_SPEC_DRAFT_KERNEL=0: the head's decode attention in plain torch (default 1: the paged attention kernel)
+KERNEL_ENV = "QWEN3_VL_SPEC_DRAFT_KERNEL"
+K_ROWS_ENV = "QWEN3_VL_SPEC_K_ROWS"
+K_WIDE_ENV = "QWEN3_VL_SPEC_K_WIDE"
+
+
+def drafts_for(bucket: int) -> int:
+    """Drafts a step for a decode batch bucket: QWEN3_VL_SPEC_K up to QWEN3_VL_SPEC_K_ROWS rows (0: every bucket),
+    QWEN3_VL_SPEC_K_WIDE (default 1) above."""
+    k = num_drafts()
+    limit = int(os.environ.get(K_ROWS_ENV, "0"))
+    if limit <= 0 or bucket <= limit:
+        return k
+    wide = int(os.environ.get(K_WIDE_ENV, "1"))
+    if not 1 <= wide <= k:
+        raise ValueError(f"{K_WIDE_ENV}={wide}: 1 to {K_ENV}={k} drafts a step")
+    return wide
+
+
+# state and control columns: (length L, last token, then the drafts); the control's first column says where a row's
+# state comes from: the device's (CTRL_DEVICE), the control's own (CTRL_FRESH), or the device's with no drafts
+# (CTRL_NO_DRAFTS: a grammar request whose drafts the host does not know, so its mask covers its first row only)
+STATE_COLUMNS = 2
+CTRL_DEVICE, CTRL_FRESH, CTRL_NO_DRAFTS = 0, 1, 2
+
+
+def pad_control(rows: int, k: int) -> torch.Tensor:
+    """A step's host control [rows, 1 + STATE_COLUMNS + k] int32 for rows the host does not set: fresh, length 1,
+    token 0, no drafts (a padding row's step)."""
+    ctrl = torch.full((rows, 1 + STATE_COLUMNS + k), -1, dtype=torch.int32)
+    ctrl[:, :3] = torch.tensor([1, 1, 0], dtype=torch.int32)
+    return ctrl
+
+
+def scratch_row() -> int:
+    return CARRY_ROWS - 1
+
+
+def _rms(x, w, eps):
+    x32 = x.float()
+    return (w * (x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + eps)).to(x.dtype))
+
+
+def rope(t, cos, sin):
+    """t [R, h, d]; cos/sin [R, d / 2] (contiguous halves, the target's RotaryEmbedding)."""
+    d = t.shape[-1]
+    c = torch.cat([cos, cos], -1).unsqueeze(1).to(t.dtype)
+    s = torch.cat([sin, sin], -1).unsqueeze(1).to(t.dtype)
+    return t * c + torch.cat((-t[..., d // 2:], t[..., :d // 2]), dim=-1) * s
+
+
+class Eagle3Draft(nn.Module):
+    """The draft head at the target's attention TP: 32 / tp query heads, its 4 KV heads replicated to one a rank, the
+    MLP's intermediate and the draft vocabulary sharded, ``fc`` replicated."""
+
+    def __init__(self, path: str, tp_group):
+        super().__init__()
+        with open(os.path.join(path, "config.json")) as f:
+            cfg = json.load(f)
+        self.path = path
+        self.group = tp_group
+        tp = tp_group.world_size
+        self.H, self.d = int(cfg["hidden_size"]), int(cfg.get("head_dim", 128))
+        self.nh, self.nkv_total = int(cfg["num_attention_heads"]), int(cfg["num_key_value_heads"])
+        self.I, self.Vd = int(cfg["intermediate_size"]), int(cfg["draft_vocab_size"])
+        self.eps = float(cfg.get("rms_norm_eps", 1e-6))
+        if self.nh % tp or self.I % tp or self.Vd % tp or tp % self.nkv_total:
+            raise ValueError(f"{DRAFT_ENV}: the draft head does not shard over an attention TP of {tp}")
+        self.q, self.kv = self.nh // tp, 1
+        self.page = None  # the pool's page, at bind()
+        self.scale = self.d ** -0.5
+        H, d = self.H, self.d
+        z = lambda *s: nn.Parameter(torch.zeros(*s, dtype=DTYPE), requires_grad=False)  # noqa: E731
+        self.fc = z(3 * H, H)
+        self.in_norm, self.hid_norm, self.post_norm, self.norm = z(H), z(H), z(H), z(H)
+        self.w_qkv = z(2 * H, (self.q + 2) * d)
+        self.w_o = z(self.q * d, H)
+        self.w_gu = z(H, 2 * self.I // tp)
+        self.w_down = z(self.I // tp, H)
+        self.lm = z(H, self.Vd // tp)
+        self.register_buffer("d2t", torch.zeros(self.Vd, dtype=torch.int64), persistent=False)
+        # bound by bind(): the draft K/V ([pages, 1, page, d], a target layer's layout) and the carry [CARRY_ROWS, H]
+        self.k_cache = self.v_cache = self.carry = None
+
+    def load(self, rank: int, device) -> None:
+        from safetensors import safe_open
+
+        tp = self.group.world_size
+        H, d, q = self.H, self.d, self.q
+        f = safe_open(os.path.join(self.path, "model.safetensors"), "pt")
+        g = lambda k: f.get_tensor(k)  # noqa: E731
+        kvh = rank // (tp // self.nkv_total)
+        qw = g("midlayer.self_attn.q_proj.weight")[rank * q * d:(rank + 1) * q * d]
+        kw = g("midlayer.self_attn.k_proj.weight")[kvh * d:(kvh + 1) * d]
+        vw = g("midlayer.self_attn.v_proj.weight")[kvh * d:(kvh + 1) * d]
+        i = self.I // tp
+        vals = {
+            "fc": g("fc.weight").t(),
+            "in_norm": g("midlayer.input_layernorm.weight"), "hid_norm": g("midlayer.hidden_norm.weight"),
+            "post_norm": g("midlayer.post_attention_layernorm.weight"), "norm": g("norm.weight"),
+            "w_qkv": torch.cat([qw, kw, vw], 0).t(),
+            "w_o": g("midlayer.self_attn.o_proj.weight")[:, rank * q * d:(rank + 1) * q * d].t(),
+            "w_gu": torch.cat([g("midlayer.mlp.gate_proj.weight")[rank * i:(rank + 1) * i],
+                               g("midlayer.mlp.up_proj.weight")[rank * i:(rank + 1) * i]], 0).t(),
+            "w_down": g("midlayer.mlp.down_proj.weight")[:, rank * i:(rank + 1) * i].t(),
+            "lm": g("lm_head.weight")[rank * (self.Vd // tp):(rank + 1) * (self.Vd // tp)].t(),
+        }
+        for name, value in vals.items():
+            p = getattr(self, name)
+            if tuple(p.shape) != tuple(value.shape):
+                raise ValueError(f"{DRAFT_ENV}: {name} is {tuple(value.shape)}, the head wants {tuple(p.shape)}")
+            p.data = value.to(DTYPE).contiguous().to(device)
+        self.d2t = g("d2t").to(torch.int64).to(device)
+        logger.info("EAGLE-3 draft head from %s on rank %d: %d query heads, KV head %d, k = %d", self.path, rank, q, kvh,
+                    num_drafts())
+
+    def bind(self, k_like: torch.Tensor) -> None:
+        """Allocate the draft K/V like a target layer's cache, and the carry."""
+        self.page = int(k_like.shape[2])
+        shape = (k_like.shape[0], 1, self.page, self.d)
+        self.k_cache = torch.zeros(shape, dtype=k_like.dtype, device=k_like.device)
+        self.v_cache = torch.zeros(shape, dtype=k_like.dtype, device=k_like.device)
+        self.carry = torch.zeros(CARRY_ROWS, self.H, dtype=DTYPE, device=k_like.device)
+        self.state = torch.zeros(CARRY_ROWS, STATE_COLUMNS + num_drafts(), dtype=torch.int32, device=k_like.device)
+
+    def in_place_targets(self) -> dict:
+        return {"draft_k_cache": self.k_cache, "draft_v_cache": self.v_cache, "draft_carry": self.carry,
+                "draft_state": self.state}
+
+    # --- pieces -----------------------------------------------------------------------------------------------------
+    def features(self, aux: torch.Tensor) -> torch.Tensor:
+        """The target's [R, 3H] layer outputs to the head's hidden input [R, H]."""
+        return (aux.to(DTYPE) @ self.fc).to(DTYPE)
+
+    def inputs(self, emb: torch.Tensor, hid: torch.Tensor) -> torch.Tensor:
+        return torch.cat([_rms(emb, self.in_norm, self.eps), _rms(hid, self.hid_norm, self.eps)], -1)
+
+    def qkv(self, x, cos, sin):
+        qkv = x @ self.w_qkv
+        R, d, q = x.shape[0], self.d, self.q
+        qh = rope(qkv[:, :q * d].view(R, q, d), cos, sin)
+        k = rope(qkv[:, q * d:(q + 1) * d].view(R, 1, d), cos, sin)
+        v = qkv[:, (q + 1) * d:].view(R, 1, d)
+        return qh, k, v
+
+    def write_kv(self, k, v, slots):
+        d = self.d
+        idx = slots.reshape(-1).to(torch.int64)
+        self.k_cache.view(-1, d).index_copy_(0, idx, k.reshape(-1, d).to(self.k_cache.dtype))
+        self.v_cache.view(-1, d).index_copy_(0, idx, v.reshape(-1, d).to(self.v_cache.dtype))
+
+    def attend(self, x, cos, sin, table, slots, positions, S):
+        """The head's attention for B requests x S new rows [B * S, 2H] (request-major), at ``positions`` [B * S]
+        (consecutive per request) written to ``slots``: each row sees the request's draft K/V before its first new
+        row (``table`` [B, blocks]) and the new rows up to itself. Returns this rank's partial [B * S, H]."""
+        from sglang_neuron.parallel import collectives as nc
+
+        B, d, page = table.shape[0], self.d, self.page
+        if os.environ.get(KERNEL_ENV, "1") == "1":
+            # the target's paged decode attention kernel: reads the draft cache through the block table and writes the
+            # new rows' K/V in place (the torch path's cache gathers and scatter copy the whole draft cache)
+            from sglang_neuron.ops.attention.attention_decode_paged import attention_decode_paged, paged_verify_inputs
+
+            inputs = paged_verify_inputs(table, slots, positions, S, q_heads=self.q, page=page)
+            out = attention_decode_paged(
+                x.view(B, S, x.shape[-1]), w_qkv=self.w_qkv, bias_qkv=None, q_norm=None, k_norm=None,
+                norm_eps=self.eps, cos=cos.view(B, S, -1).permute(2, 0, 1).contiguous(),
+                sin=sin.view(B, S, -1).permute(2, 0, 1).contiguous(), k_cache=self.k_cache, v_cache=self.v_cache,
+                inputs=inputs, softmax_scale=self.scale, w_out=self.w_o)
+            return out.reshape(B * S, -1)
+        qh, k, v = self.qkv(x, cos, sin)
+        first = positions.view(B, S)[:, 0].to(torch.int64)
+        blocks = table.shape[1]
+        tab = table.to(torch.int64)
+        keys = self.k_cache.view(-1, page, d)[tab.clamp(min=0)].reshape(B, blocks * page, d)
+        vals = self.v_cache.view(-1, page, d)[tab.clamp(min=0)].reshape(B, blocks * page, d)
+        key_pos = torch.arange(blocks * page, device=x.device, dtype=torch.int64)
+        prior = (tab.repeat_interleave(page, dim=1) >= 0) & (key_pos[None, :] < first[:, None])     # [B, C]
+        causal = torch.ones(S, S, dtype=torch.bool, device=x.device).tril()                          # [s_q, s_k]
+        kk = torch.cat([keys, k.view(B, S, d).to(keys.dtype)], 1)                                     # [B, C + S, d]
+        vv = torch.cat([vals, v.view(B, S, d).to(vals.dtype)], 1)
+        vis = torch.cat([prior[:, None, :].expand(B, S, blocks * page), causal[None].expand(B, S, S)], -1)
+        qq = qh.view(B, S, self.q, d)
+        scores = torch.einsum("bsqd,bcd->bqsc", qq.float(), kk.float()) * self.scale
+        scores = scores.masked_fill(~vis[:, None], float("-inf"))
+        out = torch.einsum("bqsc,bcd->bsqd", torch.softmax(scores, -1), vv.float()).to(DTYPE)
+        self.write_kv(k, v, slots)
+        del nc
+        return out.reshape(B * S, self.q * d) @ self.w_o
+
+    def layer(self, emb, hid, cos, sin, table, slots, positions, S, rank):
+        """One head step over B x S rows: (pre-norm output h2 [R, H], draft token in the target's ids [R])."""
+        from sglang_neuron.parallel import collectives as nc
+
+        x = self.inputs(emb, hid)
+        h = nc.all_reduce(self.group, self.attend(x, cos, sin, table, slots, positions, S)) + hid
+        m = _rms(h, self.post_norm, self.eps)
+        gate, up = (m @ self.w_gu).chunk(2, dim=-1)
+        h2 = nc.all_reduce(self.group, (F.silu(gate) * up) @ self.w_down) + h
+        logits = (_rms(h2, self.norm, self.eps) @ self.lm).float()                                   # [R, Vd / tp]
+        return h2, self.argmax(logits, rank)
+
+    def argmax(self, logits, rank):
+        """The global draft argmax of each row's vocabulary shard (ties: the smallest id), mapped to target ids."""
+        from sglang_neuron.parallel import collectives as nc
+
+        width = logits.shape[-1]
+        m, i = logits.max(-1)
+        gid = i.to(torch.int64) + rank.to(torch.int64).reshape(1) * width
+        both = torch.stack([m, gid.float()], -1)                                                     # [R, 2]
+        allg = nc.all_gather(self.group, both.unsqueeze(0), dim=0)                                   # [tp, R, 2]
+        best = allg[..., 0].argmax(0)                                                                 # [R]
+        tok = allg[..., 1].gather(0, best.unsqueeze(0))[0].to(torch.int64)
+        return tok + self.d2t.index_select(0, tok)
+
+
+def verify_slots(block_table, positions, page):
+    """Each position's slot from its row's table ([B, blocks]; positions [B, S]); page 0 where the row has no page."""
+    col = (positions // page).clamp(max=block_table.shape[1] - 1).to(torch.int64)
+    blk = block_table.to(torch.int64).gather(1, col)
+    blk = torch.where(blk < 0, torch.zeros_like(blk), blk)
+    return blk * page + positions.to(torch.int64) % page
+
+
+class Eagle3Execution(nn.Module):
+    """The decode family's step under QWEN3_VL_SPEC_EAGLE3: verify, accept and draft in one graph (the module
+    docstring). Takes the decode's inputs plus ``spec_ctrl`` [B, 1 + STATE_COLUMNS + k] int32 (the host control:
+    fresh flag, then a fresh row's state) and ``spec_rows`` [B] int32 (each row's state and carry row); the host's
+    ``positions`` and ``rope_positions`` give only each row's RoPE shift. Returns ``token_ids`` [B, width] (the
+    accepted drafts and the new token, -1 after them; width: the widest step's k + 1) and ``spec_accept`` [B]."""
+
+    sampler_modes = ("greedy", "sampled", "topk_topp")
+
+    def __init__(self, graph: nn.Module, draft: Eagle3Draft):
+        super().__init__()
+        self.model_graph = graph
+        object.__setattr__(self, "draft", draft)  # outside the module tree, as in the graphs
+        self.group = graph.lm_head_tp_group
+        self.vocabulary_size = graph.config.vocab_size
+
+    def in_place_targets(self) -> dict:
+        return self.draft.in_place_targets()
+
+    def forward(self, input_ids, positions, attn_metadata, sampling_positions, rank, rope_positions=None,
+                spec_ctrl=None, spec_rows=None, **sampling):
+        from sglang_neuron import sampling as smp
+        from sglang_neuron.ops.attention.attention_decode_paged import paged_verify_inputs
+
+        g, dr = self.model_graph, self.draft
+        # SGLANG_NEURON_DEVICE_GRAMMAR: the grammar masks (all allowed without a grammar): one per verify row
+        # (QWEN3_VL_SPEC_GRAMMAR_DRAFTS, the grammar advanced over the row's drafts before it, so a draft is accepted
+        # only where it is the masked target's token), else one a request, whose control then says no drafts
+        vocab_mask = sampling.pop("sampling_vocab_mask", None)
+        k = spec_ctrl.shape[1] - 1 - STATE_COLUMNS
+        Q = k + 1
+        B = input_ids.shape[0]
+        H = dr.H
+        width = dr.state.shape[1] - STATE_COLUMNS + 1  # the server's tokens a request a step (the widest k + 1)
+        # each row's state: the device's, or the host control's where it says fresh
+        rows = spec_rows.to(torch.int64)
+        ctrl = spec_ctrl.to(torch.int64)
+        held = dr.state.index_select(0, rows).to(torch.int64)[:, :STATE_COLUMNS + k]
+        st = torch.where(ctrl[:, :1] == CTRL_FRESH, ctrl[:, 1:], held)
+        # a request that verifies no draft this step (a grammar request): its drafts are -1
+        st = torch.cat([st[:, :STATE_COLUMNS], torch.where(ctrl[:, :1] == CTRL_NO_DRAFTS,
+                                                            torch.full_like(st[:, STATE_COLUMNS:], -1),
+                                                            st[:, STATE_COLUMNS:])], 1)
+        delta = None if rope_positions is None else rope_positions - positions
+        positions = (st[:, 0] - 1).to(positions.dtype)
+        rope_positions = None if delta is None else positions.to(delta.dtype) + delta
+        input_ids = st[:, 1]
+        first = attn_metadata[g.layers[0].self_attn.name]
+        table, page = first["block_table_tensor"], first["block_size"]
+        step = torch.arange(Q, device=positions.device, dtype=positions.dtype)
+        drafts = st[:, STATE_COLUMNS:]
+        ids = torch.cat([input_ids.to(torch.int64).view(B, 1), drafts.clamp(min=0)], 1).reshape(-1)
+        pos = (positions.view(B, 1) + step.view(1, Q)).reshape(-1)
+        rope_pos = pos if rope_positions is None else (rope_positions.view(B, 1) + step.view(1, Q).to(
+            rope_positions.dtype)).reshape(-1)
+        slots = verify_slots(table, pos.view(B, Q), page).reshape(-1)
+        # the verify: Q rows a request through the target, every row's token
+        hidden = g.embed_tokens(ids, scatter_tokens=False, rank=rank)
+        cos, sin = g.rotary_emb(rope_pos)
+        attn = g.layers[0].self_attn
+        inputs = paged_verify_inputs(table, slots, pos, Q, q_heads=attn.num_heads, page=page)
+        hidden, aux = g.decode_stack(hidden, cos, sin, inputs, capture=AUX_LAYERS)
+        logits = g.verify_logits(g.norm(hidden), B * Q)
+        if vocab_mask is not None:
+            # QWEN3_VL_SPEC_GRAMMAR_DRAFTS: a mask per verify row [B * Q, shard]; else one a request, its first row's
+            per_row = vocab_mask if vocab_mask.shape[0] == B * Q else vocab_mask.repeat_interleave(Q, 0)
+            logits = smp.mask_vocab(logits, per_row)
+        temps = sampling.pop("sampling_temperatures", None)
+        if temps is None:
+            picked = smp.greedy_sharded_logits(logits, self.group, rank, self.vocabulary_size)
+        else:
+            # each verify row draws the token after it as a plain decode would at that position: the Gumbel-max
+            # draw keyed by (request seed, the row's input position), so the run accepts a draft exactly when it
+            # equals the token the plain decode draws there, and a seeded request's tokens are the plain decode's
+            def rep(x):
+                return x.repeat_interleave(Q, 0)
+
+            keys = smp.noise_row_keys(rep(sampling.pop("sampling_seeds")), pos)
+            filters = sampling.pop("sampling_filters", None)
+            if filters is None:
+                picked = smp.sample_sharded_logits(logits, self.group, rank, self.vocabulary_size, rep(temps), keys)
+            else:
+                picked = smp.sample_filtered_sharded_logits(logits, self.group, rank, self.vocabulary_size,
+                                                            rep(temps), keys, rep(filters))
+        t = picked["token_ids"].to(torch.int64).view(B, Q)
+        # greedy acceptance: the leading drafts equal to the target's tokens
+        match = (drafts == t[:, :k]).to(torch.int64)
+        run = match[:, 0]
+        acc = run
+        for j in range(1, k):
+            run = run * match[:, j]
+            acc = acc + run                                                                           # [B]
+        bonus = t.gather(1, acc.view(B, 1)).view(B)
+        # the draft over the pending row and the Q verify rows
+        feat = dr.features(torch.cat(aux, -1)).view(B, Q, H)
+        hid = torch.cat([dr.carry.index_select(0, rows).view(B, 1, H), feat], 1).reshape(-1, H)
+        emb_ids = torch.cat([input_ids.to(torch.int64).view(B, 1), t], 1).reshape(-1)
+        emb = g.embed_tokens(emb_ids, scatter_tokens=False, rank=rank)
+        dstep = torch.arange(Q + 1, device=positions.device, dtype=positions.dtype) - 1
+        dpos = (positions.view(B, 1) + dstep.view(1, Q + 1)).clamp(min=0)
+        drope = dpos if rope_positions is None else (rope_positions.view(B, 1) + dstep.view(1, Q + 1).to(
+            rope_positions.dtype)).clamp(min=0)
+        dcos, dsin = g.rotary_emb(drope.reshape(-1))
+        dslots = verify_slots(table, dpos, page).reshape(-1)
+        h2, tok = dr.layer(emb, hid, dcos, dsin, table, dslots, dpos.reshape(-1), Q + 1, rank)
+        sel = (acc + 1).view(B, 1)
+        d = tok.view(B, Q + 1).gather(1, sel).view(B)
+        h = h2.view(B, Q + 1, H).gather(1, sel.view(B, 1, 1).expand(B, 1, H)).view(B, H)
+        # the carry: the last accepted row's feature (the next step's pending row)
+        carried = feat.gather(1, acc.view(B, 1, 1).expand(B, 1, H)).view(B, H)
+        dr.carry.index_copy_(0, rows, carried)
+        out = [d]
+        for i in range(1, k):
+            cp = positions + acc.to(positions.dtype) + i
+            crope = cp if rope_positions is None else rope_positions + acc.to(rope_positions.dtype) + i
+            ccos, csin = g.rotary_emb(crope)
+            cslots = verify_slots(table, cp.view(B, 1), page).reshape(-1)
+            h, d = dr.layer(g.embed_tokens(d, scatter_tokens=False, rank=rank), h, ccos, csin, table, cslots, cp, 1,
+                            rank)
+            out.append(d)
+        nxt = torch.stack(out, 1)
+        pad = torch.full((B, width - Q), -1, dtype=torch.int64, device=t.device)
+        new = torch.cat([(st[:, 0] + acc + 1).view(B, 1), bonus.view(B, 1), nxt, pad], 1)
+        dr.state.index_copy_(0, rows, new.to(dr.state.dtype))
+        col = torch.arange(Q, device=t.device).view(1, Q)
+        # each request's accepted drafts and the new token, -1 after them, at the server's width
+        tokens = torch.cat([torch.where(col <= acc.view(B, 1), t, torch.full_like(t, -1)), pad], 1)
+        # The step's in-place updates of state it also reads (the step state, the carry) are graph outputs too: with
+        # the in-place write as their only use, the decode's state update did not land (every step re-read the
+        # prefill's state). spec_debug: each row's state in and out [B, 2, STATE_COLUMNS + k] (QWEN3_VL_SPEC_DEBUG)
+        dbg = torch.stack([st, new[:, :STATE_COLUMNS + k]], 1).to(torch.int32)
+        return {"token_ids": tokens.to(torch.int32), "logprobs": picked["logprobs"].view(B, Q)[:, 0],
+                "spec_accept": acc.to(torch.int32), "spec_debug": dbg, "spec_carry_rows": carried}
+
+
+def prefill_draft(graph, draft: Eagle3Draft, hid, input_ids, positions, cos, sin, attn_metadata, sampling_positions,
+                  rank, spec_next_ids, spec_carry_row):
+    """The prefill's draft K/V: each row's (feature, next token) projected and written at its slot (rows whose next
+    token is not known yet, ``spec_next_ids`` -1, and padding write slot 0), and the last row's feature to the carry.
+    ``hid`` [T, H] the head's hidden input of every row (``features``); cos/sin the rows' RoPE tables [T, d / 2]."""
+    first = attn_metadata[graph.layers[0].self_attn.name]
+    nxt = spec_next_ids.to(torch.int64)
+    vocab = graph.config.vocab_size
+    nxt_e = torch.where(nxt >= vocab, torch.full_like(nxt, IMAGE_TOKEN), nxt).clamp(min=0)
+    emb = graph.embed_tokens(nxt_e, scatter_tokens=False, rank=rank)
+    _, k, v = draft.qkv(draft.inputs(emb, hid), cos, sin)
+    slots = first["slot_mapping"].to(torch.int64)
+    slots = torch.where(nxt < 0, torch.zeros_like(slots), slots)
+    draft.write_kv(k, v, slots)
+    draft.carry.index_copy_(0, spec_carry_row.reshape(-1).to(torch.int64),
+                            hid.index_select(0, sampling_positions.reshape(-1).to(torch.int64)))
+
+
+class Eagle3PrefillExecution(nn.Module):
+    """The prefill family's step under QWEN3_VL_SPEC_EAGLE3: the graph and the device sampler (``inner``), then the
+    request's step state (its length after this chunk, the sampled token, no drafts) at ``spec_carry_row``."""
+
+    def __init__(self, inner: nn.Module, draft: Eagle3Draft):
+        super().__init__()
+        self.inner = inner
+        self.model_graph = inner.model_graph
+        object.__setattr__(self, "draft", draft)
+        self.sampler_modes = getattr(inner, "sampler_modes", ("greedy",))
+
+    def in_place_targets(self) -> dict:
+        return self.draft.in_place_targets()
+
+    def forward(self, **kwargs):
+        row = kwargs["spec_carry_row"].to(torch.int64).reshape(1)
+        last = kwargs["positions"].to(torch.int64).index_select(0, kwargs["sampling_positions"].to(torch.int64)[:1])
+        out = self.inner(**kwargs)
+        dr = self.draft
+        tok = out["token_ids"].to(torch.int64).reshape(-1)[:1]
+        new = torch.full((1, dr.state.shape[1]), -1, dtype=torch.int64, device=tok.device)
+        new = torch.cat([(last + 2).view(1, 1), tok.view(1, 1), new[:, STATE_COLUMNS:]], 1)
+        dr.state.index_copy_(0, row, new.to(dr.state.dtype))
+        return out
