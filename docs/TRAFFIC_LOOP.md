@@ -1921,3 +1921,37 @@ Three flags, each on fork branch q3vl-samp-tiled, tested in one pod against same
   a worker that adds more than ~1 ms of exposed host time a step loses the 13-stream margin.
 - Next, in order: the EAGLE-3 worker behind the plugin's speculative seam (k = 1 at 6 and 13 streams, k = 2 at
   1 stream), with the gate above; then grammar masks for the draft rows.
+
+### 1-row expert kernel split and fixes: closed (2026-12-21)
+
+The 1-row decode experts (moe_lowc_t1 with the customer settings: fp8 experts, OUT_BF16, NOX, RESID with the two
+attention rows) were split on one LNC2 rank, 8 layers chained in one graph, each layer's output feeding the next.
+Device profile, plugin vision bdf8fdb, node -72. One layer takes 16.7-17.0 us here (20.2 us in serving, which adds
+the all-reduce edges). Times are from the layer's x load:
+
+- Inputs land at 0.9 us (DMA latency). Residual adds and norm: 2.0 us, a chain of small ops.
+- Router: 1.5 us, 16 accumulating matmuls of 128 columns at ~94 ns each. Top-8: 0.7 us.
+- Expert ids to the first gate/up matmul: 2.4 us. That is the register loads (0.3-0.5 us each, one after another
+  on each queue), the DMA issue, and the first slot's 196 KB landing.
+- Gate/up: 3.4 us. Activation and transpose: 1.0 us. Down: 1.6 us, which is 8192 moving columns over 4 PE column
+  tiles, at their column rate. Cast and store: 1.0 us. Store to the next layer: 1.9 us.
+- Weight bytes: 1.18 MB a core. They land between 6.5 and 10.5 us, at ~300 GB/s on average and ~460 GB/s at peak,
+  spread over 16 DMA engines in 1.5 KB packets. At ~600 GB/s a core the ceiling is ~2 us.
+- The silu table load (1.3 us on Scalar) sits inside the Scalar queue's weight-DMA issue. Moving every DMA to Sync
+  does not change the layer, so that load is not on the critical path.
+
+Tried in the microbench (fork branch q3vl-e1-gut, unmerged). Every run was bit-identical to the control (same
+sha256 over 8 layers). Layer period against the control's 16.7-16.9 us:
+
+- Gate/up slots side by side in fewer PE tiles (QWEN3_VL_LOWC_T1_GUT, b34a9aa), so fewer and wider matmuls:
+  2 tiles 17.99 us, 1 tile 20.47 us. Refuted.
+- Affinity matmuls moved after gate/up in PE order (QWEN3_VL_LOWC_T1_AFFLATE): 16.80 us. Refuted.
+- Timing probes with wrong output: a 1-column stationary and 96 contraction rows. Gate/up stays at ~3.3 us. So it
+  is not bound by matmul count, width, stationary width or K. It is bound by weight arrival plus the column rate in
+  each tile.
+- Weight DMA queue maps on fp8: Q=s 16.91 us; Q=s with QD=a 16.96 and 17.62; SPLIT=0 17.05. Adding the GpSimd
+  queue is slower: Q=sap 17.03, Q=sp with QD=a 17.88, Q=ps with QD=a 18.93.
+
+**Closed.** No part of at least 3 us a layer can be moved without changing numerics. The ~0.8 ms a step over the
+ceiling is spread over serial fixed costs: DMA latency, register loads and chains of small ops. The router tile
+split (R4) gave no end-to-end gain before. No end-to-end A/B was run, because nothing passed the microbench.
