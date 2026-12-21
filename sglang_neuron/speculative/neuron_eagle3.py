@@ -233,7 +233,10 @@ def worker_class():
             clock = self.clock
             if clock.last_exit is not None:
                 clock.add("between", (t0 - clock.last_exit) * 1e3)
-            k, Q = self.k, self.k + 1
+            runtime = self.model._runtime_for("decode")
+            # QWEN3_VL_SPEC_K_ROWS: fewer drafts in wide batches; outputs keep the server's width (self.k + 1)
+            k = eagle3.drafts_for(runtime.buckets.seqs_bucket(len(batch.reqs)))
+            Q, width = k + 1, self.k + 1
             rows, lens, last, drafts, alloc = [], [], [], [], []
             for req in batch.reqs:
                 params = req.sampling_params
@@ -244,9 +247,8 @@ def worker_class():
                 rows.append(int(req.kv.req_pool_idx))
                 lens.append(L)
                 last.append(int(req.output_ids[-1]))
-                drafts.append(held[1] if held is not None and held[0] == L else [-1] * k)
+                drafts.append((held[1] + [-1] * k)[:k] if held is not None and held[0] == L else [-1] * k)
                 alloc.append(int(req.kv.kv_allocated_len))
-            runtime = self.model._runtime_for("decode")
             t1 = time.perf_counter()
             out = runtime.run_spec_step(rows, lens, last, drafts, self.req_to_token_pool.req_to_token.cpu()
                                         if self.req_to_token_pool.req_to_token.device.type != "cpu"
@@ -257,7 +259,8 @@ def worker_class():
             nxt = out["spec_drafts"].to(torch.int64)             # [n, k]
             n = len(rows)
             col = torch.arange(Q).view(1, Q)
-            ids = torch.where(col <= acc.view(n, 1), tokens, torch.full_like(tokens, -1))
+            ids = torch.full((n, width), -1, dtype=torch.int64)
+            ids[:, :Q] = torch.where(col <= acc.view(n, 1), tokens, torch.full_like(tokens, -1))
             new_lens = torch.tensor(lens, dtype=torch.int64) + acc + 1
             for i, req in enumerate(batch.reqs):
                 self.drafts[req.rid] = (int(new_lens[i]), nxt[i].tolist())
@@ -266,7 +269,7 @@ def worker_class():
             res = GenerationBatchResult(
                 logits_output=LogitsProcessorOutput(next_token_logits=None), next_token_ids=ids.reshape(-1),
                 accept_lens=(acc + 1).to(torch.int32), next_draft_input=placeholder_draft_input(),
-                speculative_num_draft_tokens=Q, new_seq_lens=new_lens, can_run_cuda_graph=False)
+                speculative_num_draft_tokens=width, new_seq_lens=new_lens, can_run_cuda_graph=False)
             t3 = time.perf_counter()
             clock.add("inputs", (t1 - t0) * 1e3)
             clock.add("step", (t2 - t1) * 1e3)

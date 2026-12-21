@@ -711,7 +711,7 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             # QWEN3_VL_SPEC_EAGLE3: each row's drafts (-1: none) and carry row; padding: no drafts, the scratch row
             from sglang_neuron.models.qwen3_vl_moe import eagle3
 
-            drafts = torch.full((bucket, eagle3.num_drafts()), -1, dtype=torch.int32)
+            drafts = torch.full((bucket, eagle3.drafts_for(bucket)), -1, dtype=torch.int32)
             rows = torch.full((bucket,), eagle3.scratch_row(), dtype=torch.int32)
             given = getattr(md, "spec_inputs", None)
             if given is not None:
@@ -721,7 +721,8 @@ class Qwen3VLRuntime(NeuronModelRuntime):
 
     def run_spec_step(self, req_rows, lengths, last_tokens, drafts, req_to_token, alloc_lens):
         """One QWEN3_VL_SPEC_EAGLE3 verify step of n requests (host-synchronous): their request rows, committed
-        lengths L (the last token, at L - 1, has no K/V yet), last tokens and drafts [n, k] (-1: none), from SGLang's
+        lengths L (the last token, at L - 1, has no K/V yet), last tokens and drafts [n, k] (-1: none; k is
+        eagle3.drafts_for(bucket)), from SGLang's
         req_to_token and allocated lengths. Returns the host outputs (eagle3.Eagle3Execution)."""
         from sglang_neuron.attention.backend import NeuronForwardMetadata
         from sglang_neuron.models.qwen3_vl_moe import eagle3
@@ -730,7 +731,8 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         page = self.block_size
         lens = torch.as_tensor(lengths, dtype=torch.long)
         alloc = torch.as_tensor(alloc_lens, dtype=torch.long)
-        k = eagle3.num_drafts()
+        bucket = self.buckets.seqs_bucket(n)
+        k = eagle3.drafts_for(bucket)
         if bool((alloc < lens + 2 * k + 1).any()):
             raise RuntimeError(f"{eagle3.DRAFT_ENV}: a request has {alloc.tolist()} slots for lengths {lens.tolist()}")
         blocks = int((alloc.max() + page - 1) // page)
@@ -746,7 +748,6 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         md.vl_rope = None
         md.spec_inputs = (torch.as_tensor(drafts, dtype=torch.int32).reshape(n, k),
                           torch.as_tensor(req_rows, dtype=torch.int32))
-        bucket = self.buckets.seqs_bucket(n)
         context = (self.buckets.decode_context(int(md.seq_lens.max()))
                    if len(self.buckets.decode_contexts) > 1 else None)
         kwargs = self.build_model_inputs(md, token_ids=torch.as_tensor(last_tokens, dtype=torch.int32), bucket=bucket,

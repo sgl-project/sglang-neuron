@@ -57,6 +57,23 @@ def num_drafts() -> int:
     return k
 
 
+K_ROWS_ENV = "QWEN3_VL_SPEC_K_ROWS"
+K_WIDE_ENV = "QWEN3_VL_SPEC_K_WIDE"
+
+
+def drafts_for(bucket: int) -> int:
+    """Drafts a step for a decode batch bucket: QWEN3_VL_SPEC_K up to QWEN3_VL_SPEC_K_ROWS rows (0: every bucket),
+    QWEN3_VL_SPEC_K_WIDE (default 1) above."""
+    k = num_drafts()
+    limit = int(os.environ.get(K_ROWS_ENV, "0"))
+    if limit <= 0 or bucket <= limit:
+        return k
+    wide = int(os.environ.get(K_WIDE_ENV, "1"))
+    if not 1 <= wide <= k:
+        raise ValueError(f"{K_WIDE_ENV}={wide}: 1 to {K_ENV}={k} drafts a step")
+    return wide
+
+
 def scratch_row() -> int:
     return CARRY_ROWS - 1
 
