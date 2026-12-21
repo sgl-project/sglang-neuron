@@ -436,7 +436,8 @@ def moe_experts_hybrid(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affinit
     if hybrid_b128_mode() in (2, 3):
         # one more block for the last block's prefetch: empty, and every block's expert a valid one
         kernel = _moe_hybrid_b128_pipelined
-        extra = 1
+        # UNROLL2: an odd count's last pair runs one empty block, which prefetches one more
+        extra = 2 if unroll2() else 1
         token_position_to_id = torch.cat([token_position_to_id, token_position_to_id.new_full((extra * block,), -1)])
         block_to_expert = torch.cat([block_to_expert, block_to_expert.new_zeros(extra)]).clamp(
             max=gate_up.shape[0] - 1)

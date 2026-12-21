@@ -349,8 +349,6 @@ def _pipelined(mod):
             nisa.tensor_reduce(dst=pairs, data=conditions_sbuf.ap(pattern=[[L, 1], [2, (L + 1) // 2]], offset=0),
                                op=nl.add, axis=1)
             nisa.register_load(cond_reg, pairs)
-            second_flag = nl.ndarray((1, 1), buffer=nl.sbuf, dtype=nl.int32)
-            second_reg = nisa.register_alloc()
         else:
             nisa.register_load(cond_reg, cond_sbuf)
         block_idx = nl.ndarray((1, 1), buffer=nl.sbuf, dtype=nl.int32)
@@ -441,15 +439,14 @@ def _pipelined(mod):
                 nisa.core_barrier(output, (0, 1))
             nisa.tensor_scalar(dst=block_idx, data=block_idx, op0=nl.add, operand0=1)
 
-        # SGLANG_NEURON_MOE_B128_UNROLL2=1: two blocks a loop iteration, the second in a 0/1-trip loop (skipped on
-        # an odd count's last iteration). The loop's back-edge drains every queue, so a block's exchange, store and
-        # next-block loads overlap only work inside the same iteration
+        # SGLANG_NEURON_MOE_B128_UNROLL2=1: two blocks a loop iteration. The loop's back-edge drains every queue, so a
+        # block's exchange, store and next-block loads overlap only work inside the same iteration
         def body(i):
             one_block()
             if unroll2:
-                nisa.tensor_tensor(dst=second_flag, data1=block_idx, data2=cond_sbuf, op=nl.less)
-                nisa.register_load(second_reg, second_flag)
-                nl.fori_loop(0, second_reg, lambda _j: one_block())
+                # always run: a 0/1-trip loop around it drains like a back-edge (39 us a block, no overlap left), so an
+                # odd count's last iteration runs one empty block (the mapping carries it; it loads and stores nothing)
+                one_block()
 
         nl.fori_loop(0, cond_reg, body)
         return output
