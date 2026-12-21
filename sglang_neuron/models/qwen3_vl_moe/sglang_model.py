@@ -621,6 +621,14 @@ class Qwen3VLRuntime(NeuronModelRuntime):
     graph (once per image; a later chunk of the prompt reuses its rows) and adds the chunk's M-RoPE positions and image
     row index; a decode adds each row's RoPE position (SGLang's M-RoPE decode position)."""
 
+    @property
+    def host_input_ids(self):
+        # QWEN3_VL_SPEC_EAGLE3: the decode step takes its tokens from its device state, not the token relay; its
+        # pending results are the host-ids mode's (a step of any row count, no fixed token width)
+        from sglang_neuron.models.qwen3_vl_moe import eagle3
+
+        return getattr(self, "graphs", None) == "decode" and eagle3.enabled()
+
     def run_prefill(self, fb, md, bucket=None, pp_proxy=None):
         from sglang_neuron.models.qwen3_vl_moe import vision
 
@@ -711,19 +719,19 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             # QWEN3_VL_SPEC_EAGLE3: each row's drafts (-1: none) and carry row; padding: no drafts, the scratch row
             from sglang_neuron.models.qwen3_vl_moe import eagle3
 
-            drafts = torch.full((bucket, eagle3.drafts_for(bucket)), -1, dtype=torch.int32)
+            ctrl = eagle3.pad_control(bucket, eagle3.drafts_for(bucket))
             rows = torch.full((bucket,), eagle3.scratch_row(), dtype=torch.int32)
             given = getattr(md, "spec_inputs", None)
             if given is not None:
-                drafts[:n], rows[:n] = given
-            out.update(spec_drafts=drafts, spec_rows=rows)
+                ctrl[:n], rows[:n] = given
+            out.update(spec_ctrl=ctrl, spec_rows=rows)
         return out
 
-    def run_spec_step(self, req_rows, lengths, last_tokens, drafts, req_to_token, alloc_lens):
-        """One QWEN3_VL_SPEC_EAGLE3 verify step of n requests (host-synchronous): their request rows, committed
-        lengths L (the last token, at L - 1, has no K/V yet), last tokens and drafts [n, k] (-1: none; k is
-        eagle3.drafts_for(bucket)), from SGLang's
-        req_to_token and allocated lengths. Returns the host outputs (eagle3.Eagle3Execution)."""
+    def run_spec_step(self, req_rows, lengths, rope_deltas, req_to_token, alloc_lens):
+        """Launch one QWEN3_VL_SPEC_EAGLE3 verify step of n requests: their request rows, the lengths the host has
+        committed (a step still in flight adds up to k + 1 more, which the device knows: eagle3's step state) and RoPE
+        shifts (M-RoPE: the shifted position less the text position), from SGLang's req_to_token and allocated lengths.
+        Returns the step's result (pending under async execution: its tokens [n, width], -1 after the accepted)."""
         from sglang_neuron.attention.backend import NeuronForwardMetadata
         from sglang_neuron.models.qwen3_vl_moe import eagle3
 
@@ -733,30 +741,27 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         alloc = torch.as_tensor(alloc_lens, dtype=torch.long)
         bucket = self.buckets.seqs_bucket(n)
         k = eagle3.drafts_for(bucket)
-        if bool((alloc < lens + 2 * k + 1).any()):
+        # the device's writes reach position L + 3k - 1 with a step in flight (L + k + 1 committed on the device, then
+        # its verify rows and its draft chain)
+        if bool((alloc < lens + 3 * k).any()):
             raise RuntimeError(f"{eagle3.DRAFT_ENV}: a request has {alloc.tolist()} slots for lengths {lens.tolist()}")
         blocks = int((alloc.max() + page - 1) // page)
         table = torch.full((n, blocks), -1, dtype=torch.int32)
-        slots = torch.zeros(n, dtype=torch.long)
         for i, row in enumerate(req_rows):
             nb = int((alloc[i] + page - 1) // page)
-            r = req_to_token[int(row)]
-            table[i, :nb] = (r[0:nb * page:page] // page).to(torch.int32)
-            slots[i] = int(r[int(lens[i]) - 1])
+            table[i, :nb] = (req_to_token[int(row)][0:nb * page:page] // page).to(torch.int32)
         md = NeuronForwardMetadata(is_prefill=False, batch_size=n, num_tokens=n, block_table=table,
-                                   slot_mapping=slots, seq_lens=lens + 2 * k + 1, positions=lens - 1, cached_seq_len=0)
-        md.vl_rope = None
-        md.spec_inputs = (torch.as_tensor(drafts, dtype=torch.int32).reshape(n, k),
-                          torch.as_tensor(req_rows, dtype=torch.int32))
+                                   slot_mapping=torch.zeros(n, dtype=torch.long), seq_lens=lens + 3 * k + 1,
+                                   positions=lens - 1, cached_seq_len=0)
+        md.vl_rope = lens - 1 + torch.as_tensor(rope_deltas, dtype=torch.long)
+        ctrl = eagle3.pad_control(n, k)
+        ctrl[:, 0] = 0  # every request's state is the device's
+        md.spec_inputs = (ctrl, torch.as_tensor(req_rows, dtype=torch.int32))
         context = (self.buckets.decode_context(int(md.seq_lens.max()))
                    if len(self.buckets.decode_contexts) > 1 else None)
-        kwargs = self.build_model_inputs(md, token_ids=torch.as_tensor(last_tokens, dtype=torch.int32), bucket=bucket,
+        kwargs = self.build_model_inputs(md, token_ids=torch.zeros(n, dtype=torch.int32), bucket=bucket,
                                          context=context)
-        res = self._run(kwargs, n_real=n, phase="decode")
-        sample = getattr(res, "neuron_sample", None)
-        if sample is None:
-            raise RuntimeError(f"{eagle3.DRAFT_ENV}: the verify step runs host-synchronous (--disable-overlap-schedule)")
-        return sample
+        return self._run(kwargs, n_real=n, phase="decode")
 
     def warmup_all(self):
         super().warmup_all()
@@ -842,6 +847,11 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3MoeForCausalLM):
                                    eagle3.Eagle3Draft(eagle3.draft_dir(), groups.get_neuron_attn_tp_group()))
             for graph in self.model_graphs.values():
                 object.__setattr__(graph, "spec_draft", self.spec_draft)
+            if "prefill" in self.execution_models:
+                pre = eagle3.Eagle3PrefillExecution(self.execution_models["prefill"], self.spec_draft)
+                if self.execution_model is self.execution_models["prefill"]:
+                    self.execution_model = pre
+                self.execution_models["prefill"] = pre
             if "decode" in self.execution_models:
                 spec = eagle3.Eagle3Execution(self.model_graphs["decode"], self.spec_draft)
                 if self.execution_model is self.execution_models["decode"]:

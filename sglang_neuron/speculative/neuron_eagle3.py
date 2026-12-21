@@ -2,15 +2,13 @@
 """``--speculative-algorithm NEURON_EAGLE3`` (opt-in): Qwen3-VL's EAGLE-3 chain draft, verified and drafted inside the
 decode family's graph (models/qwen3_vl_moe/eagle3.py, ``QWEN3_VL_SPEC_EAGLE3=<draft dir>``, ``QWEN3_VL_SPEC_K``).
 
-Stage 1 serves an aggregated server, host-synchronous (``--disable-overlap-schedule``), greedy requests without a
-grammar: each decode step reads the last step's tokens and drafts on the host and launches the next verify step with
-them. A prefill runs the target's own prefill (which also writes the prompt's draft K/V) with the chunk's next tokens.
-
-Each request keeps its drafts on the host, keyed by its request id and the length they were drafted for; a request
-whose length moved otherwise (its first step, a retraction) verifies no draft that step.
-
-The worker hands SGLang each step's accepted run padded to ``k + 1`` tokens a request and the accepted lengths, which
-SGLang's spec-v2 result processor commits.
+It serves an aggregated server under SGLang's overlap schedule, greedy requests without a grammar. A prefill runs the
+target's own prefill (which also writes the prompt's draft K/V and the request's step state) with the chunk's next
+tokens. A decode step's lengths, last tokens and drafts stay on the device (eagle3's step state), so the worker
+launches each step from the host's committed lengths, which lag the device's by the step in flight, and returns at
+once; the step's tokens (the accepted run and the new token, -1 after them, ``k + 1`` a request) reach the host when
+SGLang processes the step (async_execution.take_pending_sample, which reads the accepted lengths off them), and
+SGLang's spec-v2 result processor commits them.
 """
 
 from __future__ import annotations
@@ -51,8 +49,9 @@ def server_args_problems(server_args) -> list:
             problems.append(f"--{name.replace('_', '-')} {given} (the draft chain is {value})")
     if str(getattr(server_args, "disaggregation_mode", "null")) != "null":
         problems.append("a disaggregated server (stage 1 serves an aggregated server)")
-    if not getattr(server_args, "disable_overlap_schedule", False):
-        problems.append("the overlap schedule (stage 1 is host-synchronous: add --disable-overlap-schedule)")
+    if getattr(server_args, "disable_overlap_schedule", False):
+        problems.append("--disable-overlap-schedule (the step's results reach the host through the overlap "
+                        "schedule's deferred copy)")
     if getattr(server_args, "speculative_draft_model_path", None):
         problems.append(f"--speculative-draft-model-path (the head is {eagle3.DRAFT_ENV}'s)")
     return problems
@@ -104,7 +103,7 @@ def register() -> None:
         return
     except ValueError:
         pass
-    SpeculativeAlgorithm.register(ALGORITHM, supports_overlap=False, validate_server_args=validate_server_args,
+    SpeculativeAlgorithm.register(ALGORITHM, supports_overlap=True, validate_server_args=validate_server_args,
                                   spec_class=_spec_algo_class())(lambda server_args: worker_class())
 
 
@@ -122,6 +121,13 @@ def next_ids_of(req, start: int, n: int, vocab: int) -> list:
     return out
 
 
+def rope_delta(req) -> int:
+    """The request's M-RoPE decode shift (its shifted position less its text position; 0 for a text request)."""
+    mm = getattr(req, "multimodal_inputs", None)
+    delta = getattr(mm, "mrope_position_delta", None) if mm is not None else None
+    return 0 if delta is None else int(torch.as_tensor(delta).reshape(-1)[0])
+
+
 class StepClock:
     """Mean host times of the decode steps (``QWEN3_VL_SPEC_CLOCK=N``: log every N steps)."""
 
@@ -136,8 +142,7 @@ class StepClock:
         self.n += 1
         if self.every and self.n % self.every == 0:
             parts = " ".join(f"{k}={v / self.every:.3f}" for k, v in self.sums.items())
-            logger.info("[eagle3] %d steps: mean ms %s; tokens a request-step %.3f", self.n, parts,
-                        (self.accepted + self.rows) / max(1, self.rows))
+            logger.info("[eagle3] %d steps: mean ms %s; requests a step %.2f", self.n, parts, self.rows / self.every)
             self.sums, self.accepted, self.rows = {}, 0, 0
 
 
@@ -158,12 +163,9 @@ def worker_class():
             self.k = chain_shape()[0]
             self.speculative_num_steps, self.topk, self.speculative_num_draft_tokens = chain_shape()
             self.req_to_token_pool, self.token_to_kv_pool_allocator = target_worker.get_memory_pool()
-            # rid -> (length the drafts verify at, drafts)
-            self.drafts = {}
             self.vocab = int(target_worker.model_runner.model_config.vocab_size)
-            self.accept_cap = int(os.environ.get("QWEN3_VL_SPEC_ACCEPT_CAP", "-1"))
             self.clock = StepClock(int(os.environ.get("QWEN3_VL_SPEC_CLOCK", "0")))
-            logger.info("%s worker: k = %d, host-synchronous", ALGORITHM, self.k)
+            logger.info("%s worker: k = %d, the step state on the device", ALGORITHM, self.k)
 
         def init_cuda_graphs(self):
             return None
@@ -172,7 +174,7 @@ def worker_class():
             return None
 
         def note_request_finished(self, *, rid: str, natural_stop: bool) -> None:
-            self.drafts.pop(rid, None)
+            return None
 
         def block_accept_estimate_log_suffix(self):
             return None
@@ -209,7 +211,6 @@ def worker_class():
                 if req.grammar is not None:
                     raise ValueError(f"{ALGORITHM} stage 1 serves requests without a grammar")
                 eagle3.PREFILL_NEXT[int(req.kv.req_pool_idx)] = next_ids_of(req, int(start), int(n), self.vocab)
-                self.drafts.pop(req.rid, None)
             result = self._target_worker.forward_batch_generation(batch)
             result.next_draft_input = placeholder_draft_input()
             result.new_seq_lens = batch.seq_lens
@@ -225,63 +226,40 @@ def worker_class():
                                          can_run_cuda_graph=False)
 
         def _decode(self, batch):
-            from sglang.srt.layers.logits_processor import LogitsProcessorOutput
             from sglang.srt.managers.utils import GenerationBatchResult
-
-            from sglang_neuron.models.qwen3_vl_moe import eagle3
 
             t0 = time.perf_counter()
             clock = self.clock
             if clock.last_exit is not None:
                 clock.add("between", (t0 - clock.last_exit) * 1e3)
-            runtime = self.model._runtime_for("decode")
-            # QWEN3_VL_SPEC_K_ROWS: fewer drafts in wide batches; outputs keep the server's width (self.k + 1)
-            k = eagle3.drafts_for(runtime.buckets.seqs_bucket(len(batch.reqs)))
-            Q, width = k + 1, self.k + 1
-            rows, lens, last, drafts, alloc = [], [], [], [], []
+            rows, lens, deltas, alloc = [], [], [], []
             for req in batch.reqs:
                 params = req.sampling_params
                 if req.grammar is not None or float(params.temperature) > 0 and int(params.top_k) != 1:
-                    raise ValueError(f"{ALGORITHM} stage 1 verifies greedy requests without a grammar")
-                L = len(req.origin_input_ids) + len(req.output_ids)
-                held = self.drafts.get(req.rid)
+                    raise ValueError(f"{ALGORITHM} verifies greedy requests without a grammar")
                 rows.append(int(req.kv.req_pool_idx))
-                lens.append(L)
-                last.append(int(req.output_ids[-1]))
-                drafts.append((held[1] + [-1] * k)[:k] if held is not None and held[0] == L else [-1] * k)
+                lens.append(len(req.origin_input_ids) + len(req.output_ids))
+                deltas.append(rope_delta(req))
                 alloc.append(int(req.kv.kv_allocated_len))
+            runtime = self.model._runtime_for("decode")
+            req_to_token = self.req_to_token_pool.req_to_token
+            if req_to_token.device.type != "cpu":
+                req_to_token = req_to_token.cpu()
             t1 = time.perf_counter()
-            out = runtime.run_spec_step(rows, lens, last, drafts, self.req_to_token_pool.req_to_token.cpu()
-                                        if self.req_to_token_pool.req_to_token.device.type != "cpu"
-                                        else self.req_to_token_pool.req_to_token, alloc)
+            logits_output = runtime.run_spec_step(rows, lens, deltas, req_to_token, alloc)
             t2 = time.perf_counter()
-            tokens = out["spec_tokens"].to(torch.int64)          # [n, Q]
-            acc = out["spec_accept"].to(torch.int64)             # [n]
-            if self.accept_cap >= 0:
-                # QWEN3_VL_SPEC_ACCEPT_CAP (gate diagnostic): keep at most this many accepted drafts; with 0 every
-                # token is a verify step's first row, so its output tests that row against other rows' contents
-                acc = acc.clamp(max=self.accept_cap)
-            nxt = out["spec_drafts"].to(torch.int64)             # [n, k]
-            n = len(rows)
-            col = torch.arange(Q).view(1, Q)
-            ids = torch.full((n, width), -1, dtype=torch.int64)
-            ids[:, :Q] = torch.where(col <= acc.view(n, 1), tokens, torch.full_like(tokens, -1))
-            new_lens = torch.tensor(lens, dtype=torch.int64) + acc + 1
-            for i, req in enumerate(batch.reqs):
-                self.drafts[req.rid] = (int(new_lens[i]), nxt[i].tolist())
-            clock.accepted += int(acc.sum())
-            clock.rows += n
+            clock.rows += len(rows)
+            # the host's lengths lag the device's by the step in flight; publish them without waiting for it
             res = GenerationBatchResult(
-                logits_output=LogitsProcessorOutput(next_token_logits=None), next_token_ids=ids.reshape(-1),
-                accept_lens=(acc + 1).to(torch.int32), next_draft_input=placeholder_draft_input(),
-                speculative_num_draft_tokens=width, new_seq_lens=new_lens, can_run_cuda_graph=False)
+                logits_output=logits_output, next_token_ids=None, accept_lens=None,
+                next_draft_input=placeholder_draft_input(), speculative_num_draft_tokens=self.k + 1,
+                new_seq_lens=torch.tensor(lens, dtype=torch.int64), can_run_cuda_graph=True)
             t3 = time.perf_counter()
             clock.add("inputs", (t1 - t0) * 1e3)
-            clock.add("step", (t2 - t1) * 1e3)
+            clock.add("launch", (t2 - t1) * 1e3)
             clock.add("outputs", (t3 - t2) * 1e3)
             clock.last_exit = t3
             clock.done()
-            del eagle3
             return res
 
     _WORKER["cls"] = NeuronEagle3Worker

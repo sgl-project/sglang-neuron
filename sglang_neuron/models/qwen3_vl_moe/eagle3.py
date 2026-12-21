@@ -16,6 +16,12 @@ Draft position ``p`` takes the target's feature at ``p`` and the embedding of to
   row (position ``L - 2``: the carry's feature and the last token) and the Q rows (the target's features and tokens),
   then chains k drafts from the last accepted row. Rows past the accepted ones write draft K/V the next step
   overwrites before anything reads it.
+
+Each request's step state stays on the device, so the host launches the next step before it reads this one
+(SGLang's overlap schedule): ``state`` [CARRY_ROWS, 2 + k] int32 holds, at the request's row, its committed length L
+(with the last token, at L - 1), that last token and its k drafts (-1: none). The prefill writes a request's row (its
+length after the prompt and the token it samples, no drafts); each decode step reads its rows and writes the next
+step's. A host control row (``spec_ctrl``) overrides the state where it says fresh (padding rows: length 1, token 0).
 """
 
 from __future__ import annotations
@@ -74,6 +80,18 @@ def drafts_for(bucket: int) -> int:
     if not 1 <= wide <= k:
         raise ValueError(f"{K_WIDE_ENV}={wide}: 1 to {K_ENV}={k} drafts a step")
     return wide
+
+
+# state and control columns: (length L, last token, then the drafts); the control's first column is its fresh flag
+STATE_COLUMNS = 2
+
+
+def pad_control(rows: int, k: int) -> torch.Tensor:
+    """A step's host control [rows, 1 + STATE_COLUMNS + k] int32 for rows the host does not set: fresh, length 1,
+    token 0, no drafts (a padding row's step)."""
+    ctrl = torch.full((rows, 1 + STATE_COLUMNS + k), -1, dtype=torch.int32)
+    ctrl[:, :3] = torch.tensor([1, 1, 0], dtype=torch.int32)
+    return ctrl
 
 
 def scratch_row() -> int:
@@ -165,9 +183,11 @@ class Eagle3Draft(nn.Module):
         self.k_cache = torch.zeros(shape, dtype=k_like.dtype, device=k_like.device)
         self.v_cache = torch.zeros(shape, dtype=k_like.dtype, device=k_like.device)
         self.carry = torch.zeros(CARRY_ROWS, self.H, dtype=DTYPE, device=k_like.device)
+        self.state = torch.zeros(CARRY_ROWS, STATE_COLUMNS + num_drafts(), dtype=torch.int32, device=k_like.device)
 
     def in_place_targets(self) -> dict:
-        return {"draft_k_cache": self.k_cache, "draft_v_cache": self.v_cache, "draft_carry": self.carry}
+        return {"draft_k_cache": self.k_cache, "draft_v_cache": self.v_cache, "draft_carry": self.carry,
+                "draft_state": self.state}
 
     # --- pieces -----------------------------------------------------------------------------------------------------
     def features(self, aux: torch.Tensor) -> torch.Tensor:
@@ -266,9 +286,10 @@ def verify_slots(block_table, positions, page):
 
 class Eagle3Execution(nn.Module):
     """The decode family's step under QWEN3_VL_SPEC_EAGLE3: verify, accept and draft in one graph (the module
-    docstring). Takes the decode's inputs plus ``spec_drafts`` [B, k] int32 (-1: no draft) and ``spec_rows`` [B] int32
-    (each row's carry row). Returns the bonus tokens ``token_ids`` [B], ``spec_tokens`` [B, k + 1] (the target's token
-    after each verify row), ``spec_accept`` [B] (accepted drafts) and ``spec_drafts`` [B, k] (the next step's)."""
+    docstring). Takes the decode's inputs plus ``spec_ctrl`` [B, 1 + STATE_COLUMNS + k] int32 (the host control:
+    fresh flag, then a fresh row's state) and ``spec_rows`` [B] int32 (each row's state and carry row); the host's
+    ``positions`` and ``rope_positions`` give only each row's RoPE shift. Returns ``token_ids`` [B, width] (the
+    accepted drafts and the new token, -1 after them; width: the widest step's k + 1) and ``spec_accept`` [B]."""
 
     sampler_modes = ("greedy", "sampled", "topk_topp")
 
@@ -283,21 +304,31 @@ class Eagle3Execution(nn.Module):
         return self.draft.in_place_targets()
 
     def forward(self, input_ids, positions, attn_metadata, sampling_positions, rank, rope_positions=None,
-                spec_drafts=None, spec_rows=None, **sampling):
+                spec_ctrl=None, spec_rows=None, **sampling):
         from sglang_neuron import sampling as smp
         from sglang_neuron.ops.attention.attention_decode_paged import paged_verify_inputs
 
         g, dr = self.model_graph, self.draft
         if sampling.pop("sampling_vocab_mask", None) is not None:
             raise ValueError(f"{DRAFT_ENV}: grammar masks on draft rows are not served yet")
-        k = spec_drafts.shape[1]
+        k = spec_ctrl.shape[1] - 1 - STATE_COLUMNS
         Q = k + 1
         B = input_ids.shape[0]
         H = dr.H
+        width = dr.state.shape[1] - STATE_COLUMNS + 1  # the server's tokens a request a step (the widest k + 1)
+        # each row's state: the device's, or the host control's where it says fresh
+        rows = spec_rows.to(torch.int64)
+        ctrl = spec_ctrl.to(torch.int64)
+        held = dr.state.index_select(0, rows).to(torch.int64)[:, :STATE_COLUMNS + k]
+        st = torch.where(ctrl[:, :1] > 0, ctrl[:, 1:], held)
+        delta = None if rope_positions is None else rope_positions - positions
+        positions = (st[:, 0] - 1).to(positions.dtype)
+        rope_positions = None if delta is None else positions.to(delta.dtype) + delta
+        input_ids = st[:, 1]
         first = attn_metadata[g.layers[0].self_attn.name]
         table, page = first["block_table_tensor"], first["block_size"]
         step = torch.arange(Q, device=positions.device, dtype=positions.dtype)
-        drafts = spec_drafts.to(torch.int64)
+        drafts = st[:, STATE_COLUMNS:]
         ids = torch.cat([input_ids.to(torch.int64).view(B, 1), drafts.clamp(min=0)], 1).reshape(-1)
         pos = (positions.view(B, 1) + step.view(1, Q)).reshape(-1)
         rope_pos = pos if rope_positions is None else (rope_positions.view(B, 1) + step.view(1, Q).to(
@@ -322,7 +353,6 @@ class Eagle3Execution(nn.Module):
         bonus = t.gather(1, acc.view(B, 1)).view(B)
         # the draft over the pending row and the Q verify rows
         feat = dr.features(torch.cat(aux, -1)).view(B, Q, H)
-        rows = spec_rows.to(torch.int64)
         hid = torch.cat([dr.carry.index_select(0, rows).view(B, 1, H), feat], 1).reshape(-1, H)
         emb_ids = torch.cat([input_ids.to(torch.int64).view(B, 1), t], 1).reshape(-1)
         emb = g.embed_tokens(emb_ids, scatter_tokens=False, rank=rank)
@@ -347,9 +377,15 @@ class Eagle3Execution(nn.Module):
             h, d = dr.layer(g.embed_tokens(d, scatter_tokens=False, rank=rank), h, ccos, csin, table, cslots, cp, 1,
                             rank)
             out.append(d)
-        return {"token_ids": bonus.to(torch.int32), "logprobs": picked["logprobs"].view(B, Q)[:, 0],
-                "spec_tokens": t.to(torch.int32), "spec_accept": acc.to(torch.int32),
-                "spec_drafts": torch.stack(out, 1).to(torch.int32)}
+        nxt = torch.stack(out, 1)
+        pad = torch.full((B, width - Q), -1, dtype=torch.int64, device=t.device)
+        new = torch.cat([(st[:, 0] + acc + 1).view(B, 1), bonus.view(B, 1), nxt, pad], 1)
+        dr.state.index_copy_(0, rows, new.to(dr.state.dtype))
+        col = torch.arange(Q, device=t.device).view(1, Q)
+        # each request's accepted drafts and the new token, -1 after them, at the server's width
+        tokens = torch.cat([torch.where(col <= acc.view(B, 1), t, torch.full_like(t, -1)), pad], 1)
+        return {"token_ids": tokens.to(torch.int32), "logprobs": picked["logprobs"].view(B, Q)[:, 0],
+                "spec_accept": acc.to(torch.int32)}
 
 
 def prefill_draft(graph, draft: Eagle3Draft, hid, input_ids, positions, cos, sin, attn_metadata, sampling_positions,
@@ -368,3 +404,29 @@ def prefill_draft(graph, draft: Eagle3Draft, hid, input_ids, positions, cos, sin
     draft.write_kv(k, v, slots)
     draft.carry.index_copy_(0, spec_carry_row.reshape(-1).to(torch.int64),
                             hid.index_select(0, sampling_positions.reshape(-1).to(torch.int64)))
+
+
+class Eagle3PrefillExecution(nn.Module):
+    """The prefill family's step under QWEN3_VL_SPEC_EAGLE3: the graph and the device sampler (``inner``), then the
+    request's step state (its length after this chunk, the sampled token, no drafts) at ``spec_carry_row``."""
+
+    def __init__(self, inner: nn.Module, draft: Eagle3Draft):
+        super().__init__()
+        self.inner = inner
+        self.model_graph = inner.model_graph
+        object.__setattr__(self, "draft", draft)
+        self.sampler_modes = getattr(inner, "sampler_modes", ("greedy",))
+
+    def in_place_targets(self) -> dict:
+        return self.draft.in_place_targets()
+
+    def forward(self, **kwargs):
+        row = kwargs["spec_carry_row"].to(torch.int64).reshape(1)
+        last = kwargs["positions"].to(torch.int64).index_select(0, kwargs["sampling_positions"].to(torch.int64)[:1])
+        out = self.inner(**kwargs)
+        dr = self.draft
+        tok = out["token_ids"].to(torch.int64).reshape(-1)[:1]
+        new = torch.full((1, dr.state.shape[1]), -1, dtype=torch.int64, device=tok.device)
+        new = torch.cat([(last + 2).view(1, 1), tok.view(1, 1), new[:, STATE_COLUMNS:]], 1)
+        dr.state.index_copy_(0, row, new.to(dr.state.dtype))
+        return out
