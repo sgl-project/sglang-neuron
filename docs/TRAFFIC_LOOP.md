@@ -1800,3 +1800,32 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
   - **Refuted.**
 - The sampler (0.35 ms) is still the one piece larger than the 0.27 ms the 285 target needs. Outside it, no
   single hand-off or collective lever measured above 1%.
+
+### 2026-12-21: where the 13-row decode step's extra 0.5 ms goes (topk_topp sampler, grammar graph, greedy)
+
+- Profiles: q3vl-s13pf on -95, plugin vision bb02192 (fresh cache), rank 0, -O2. Two warm decode steps with all
+  13 rows full (13 concurrent requests, 1200 tokens each, ignore_eos, context ~320). Four servers in one pod:
+  - the customer config (topk_topp, device grammar on, early inputs);
+  - topk_topp with grammar off;
+  - greedy with grammar off;
+  - greedy with grammar on.
+  Tables are in /tmp/trf/joblogs/s13_*.txt.
+- Step time, profiled (second step), in that order: 8.01, 7.99, 7.46 and 7.53 ms. Unprofiled at 13 streams (400
+  tokens): 8.56, 8.51, 7.98 and 8.06 ms.
+- The 48 layers are the same in all four (7.32-7.35 ms):
+  - attention 57-58 us a layer, experts 65-66 us, two all-reduces of 14 us each.
+- Only the tail after the last expert layer changes: 660, 649, 127 and 199 us.
+- The customer tail is 533 us more than greedy without grammar:
+  - The LM head ends at +165 us against +60. Greedy without grammar loads the head's weights during the last
+    all-reduce. Under topk_topp, the Gumbel hash and the pad mask (sampling.py:129-151, :370-371) share Vector
+    and GpSimd with the head's copy-out.
+  - From the head's end to the all-gather: 291 us. This is the rest of the hash on 13 x 9.5k and the shard
+    top-256 pass (rotational_topk_utils.py).
+  - After the all-gather: 195 us. The pool top-256 over 4096 is ~100 us; the filter cumsum, the second draw and
+    the pick (sampling.py:433-448) are ~95 us.
+  - Ceiling: ~0.5 MB a rank, so ~50-80 us for the whole tail. All of the gap is instruction latency.
+- Device grammar graph: the mask apply (sampling.py:79, 57 us of instructions) mostly hides.
+  - Under topk_topp it adds 11 us to the tail (28 us to the step).
+  - Under greedy it adds 72 us: the head loses its early start and runs +40..+135 us.
+- No piece outside the sampler reaches the 0.2 ms line (the head's early start is worth ~35-75 us), so nothing
+  was built. The 0.5 ms belongs to the sampler work (fork branch q3vl-samp-tiled).
