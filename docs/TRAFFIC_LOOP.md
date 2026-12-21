@@ -1382,3 +1382,72 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
   to end (still ~140 against ~127 on the normal server, target ~115); left there: transfer ~2 ms, bootstrap ~2 ms,
   hop ~1 ms. Not wired for forced tool calls (the customer's), whose first chunk is a tool-call name with a
   per-server random id. Logs in /tmp/trf/joblogs/q3vl-pdt-*.
+
+### 2026-12-21: speculative decoding with a trained draft (EAGLE-3 head, Qwen3-0.6B): clears at 1 and 6 streams, not at 13
+
+- Question: can a trained draft lift per-stream decode toward 285 tok/s at 1 / 6 / 13 streams? Split-serving decode
+  today: 266 / 159 / 124 tok/s. Kill line: under +15% at 6 or 13 streams, and under 285 at 1 stream.
+- Drafts on Hugging Face:
+  - AngelSlim/Qwen3-VL-30B-A3B-Instruct_eagle3: trained for this model. One layer, draft vocab 32000, uses the
+    target's embedding.
+  - nm-testing/Speculator-Qwen3-30B-MOE-VL-Eagle3: trained for the FP8 checkpoint.
+  - EAGLE-3 heads for the text-only Qwen3-30B-A3B (RedHatAI, lmsys, Tengyunw and others): a different target, not
+    tried.
+  - Qwen3-0.6B as a standalone draft: same tokenizer.
+- Upstream SGLang in the image has EAGLE / EAGLE3 / STANDALONE / NGRAM / DFLASH, and Qwen3-VL captures EAGLE-3
+  features by default at layers 2 / 24 / 45 (AngelSlim trains on the same layers). The plugin serves speculative
+  decoding only through a model's own worker (model_executor/spec_worker.py). Only Kimi K3 declares one. Qwen3.5
+  has verify kernels to copy from (models/qwen35/kernels/giga/attn_verify.py, verify_stack.py).
+- Acceptance, measured offline (tools/spec/spec_accept.py on fork branch q3vl-spec-eagle3 2214fa2):
+  - Samples: greedy outputs from the device server (plugin bb02192, customer config, temperature 0), 1 pod on -72.
+    12 chat summaries of news articles (900-1150 tokens in, 256-400 out), 12 forced submit_report tool calls on the
+    same articles (400 out), and 4 + 4 of the bench's filler prompts.
+  - The target runs on CPU in bf16. Its argmax agrees with the device output on 95-99% of tokens; the device runs
+    fp8 experts. Drafts are chained, and each verify step emits accepted + 1 tokens.
+  - Tokens a verify step at k = 1 / 2 / 3 / 4 / 8, chat then tool calls:
+    - AngelSlim EAGLE-3: chat 1.53 / 1.78 / 1.90 / 1.95 / 2.01; tool calls 1.55 / 1.83 / 1.95 / 2.02 / 2.08.
+      The first draft token matches 54-56% of the time. AngelSlim's own vLLM numbers at k = 4 are 2.13-2.19 on
+      Alpaca and MT-bench, so the head itself is weak; this is not a bug in the simulation.
+    - Feature layers 3 / 25 / 46 instead: within 0.03.
+    - nm-testing EAGLE-3: 1.26-1.33 at every k.
+    - Qwen3-0.6B: chat 1.63 / 2.02 / 2.26 / 2.41 / 2.67; tool calls 1.66 / 2.08 / 2.35 / 2.52 / 2.84.
+  - Greedy only. With topk_topp sampling the acceptance will be lower.
+- Decode step by rows, measured (q3vl-spec-rows on -72, one 4-device unit, customer config, chat 1222 in / 400 out
+  at once, median of the server's 40-step decode windows with all rows running):
+  - rows 1 / 2 / 4 / 6 / 8 / 13 / 16: 3.77 / 4.56 / 5.34 / 6.32 / 6.99 / 8.06 / 8.77 ms (1 row 266 tok/s, 6 rows
+    158, 13 rows 124: the split-serving numbers).
+  - rows 26 / 32 / 52 / 64: 18.65 / 21.73 / 33.46 / 36.92 ms.
+  - Above 16 rows the experts leave moe_lowc_bf16 (the kernel asserts T <= 16) for moe_block_tkg, and the step
+    doubles. Compiling the new row graphs cost ~1 min each (32k context with the 2048/4096 rungs, or 4k context).
+- Draft head cost on device, measured (tools/spec/draft_head_bench.py: k chained steps in one graph, one core,
+  plain torch lowered by the compiler, no NKI):
+  - One TP16 rank's shard: 0.35 / 0.38 / 0.41 ms a step at 1 / 6 / 13 rows. Of that, 2048 tokens of draft KV is
+    ~0.04 ms. Collectives are not included (~0.03 ms more).
+  - Whole head on one core: 1.06-1.41 ms a step.
+  - The shard holds ~18 MB a rank (~15 us at HBM rate), so an NKI head could be ~0.1 ms.
+- Estimate: tok/s per stream = tokens a step / (verify step at streams x (k+1) rows + k draft steps). Tool calls
+  (the customer's) with AngelSlim, measured draft cost (0.40 ms a step), then an NKI head (0.1 ms):
+  - 1 stream: k = 1: 312 / 333; k = 2 (3 rows ~4.95 ms): 318 / 355; k = 3: 298 / 346. Against 266; clears 285.
+  - 6 streams: k = 1 (12 rows on the 13-row graph, 8.06 ms): 184 / 190 tok/s, +16% / +20% over 158.3. Chat:
+    +14.5% / +18%. At k >= 2 the rows go over 16, and it loses.
+  - 13 streams: k = 1 (26 rows): today 81 tok/s (-35%). If more than 16 rows cost the measured 13-to-16-row slope
+    (0.24 ms a row), 26 rows would take ~11.1 ms: 135-138 tok/s, +8-11%. Under the line.
+  - Qwen3-0.6B accepts more tokens, but runs 28 layers a draft step (~1 ms or more a step on TP16 by the
+    per-layer cost of the target). At 1 stream and k = 2 that is under 280, so it loses to the EAGLE-3 head.
+- **Clears at 1 and 6 streams (not refuted); 13 streams does not clear.** The 6-stream margin is thin: +14.5..16%
+  with today's compiler-lowered head, +18..20% with an NKI head.
+- Open risks, not measured:
+  - Forced tool calls need grammar masks for k + 1 positions a stream. The 13-row mask fill is 0.84 ms, so at 6
+    streams and k = 1 this can take the whole gain.
+  - Sampling acceptance under topk_topp.
+  - Verify rows of the same request need causal attention among the step's new rows (the Qwen3.5 attn_verify
+    pattern).
+- Build plan (opt-in, fork branch q3vl-spec-eagle3), smallest killer first:
+  1. Draft head as an NKI or fused graph at TP16. Kill if it costs over 0.4 ms a step at 6 rows.
+  2. Verify graph at 2 rows a stream (attention with causal new rows, lowc experts up to 16 rows, k + 1 sampler
+     rows). Gate: greedy output identical to the non-speculative greedy. Kill if 12 verify rows cost more than
+     the 8.06 ms 13-row decode.
+  3. Grammar masks for the draft position. Kill if the tool-call step at 6 streams gains under +15%.
+  4. A worker under the plugin's speculative seam (catalog speculative_algorithms EAGLE3 for Qwen3-VL), on for at
+    most 6 streams a server (at 13 the step is device-bound).
+  - Only the tools are on the branch so far (2214fa2). Logs in /tmp/trf/joblogs/q3vl-spec-*.
