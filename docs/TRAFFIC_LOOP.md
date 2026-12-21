@@ -2361,3 +2361,91 @@ Normal server, greedy, 6.4 in flight, 67 waited:
   two decode servers at the same rate) brings split to ~6 chips a replica.
 - Logs: /tmp/trf/joblogs/q3vl-mix-logs (replay logs and per-request JSON, server logs, balancer trace),
   scripts and pod files in /tmp/trf/joblogs/q3vl-mix-scripts.
+
+### 2026-12-21: split serving's low-load cost, split; short requests served whole on the prefill (q3vl-pdlo-local 4345195)
+
+- Question: on split serving (1 prefill + 1 decode server, 4 chips each) moderation alone takes 142 ms against 126 on
+  the normal server, chat at 1 stream 261-262 against 267 tok/s, first token 6-11 ms later, forced tool calls at 1
+  stream 166 against 176. Where does it go, and can the largest movable part go without losing the 6 / 13-stream win?
+- Layout: two 4-device pods on -59 (q3vl-pdlo-p prefill, q3vl-pdlo-d decode + balancers + client), plugin vision
+  7cb793d code plus trace rows (q3vl-pdlo-trace b8f4252: QWEN3_VL_TFT_TRACE now also writes, on every TP rank, the
+  prefill's KV send, each KV manager's room status (Bootstrapping, WaitingForInput, Transferring, Success) and the
+  decode's pop of the transferred request). Customer config as in Current best (prefill-first-token on, row split on
+  the decode). The normal server ran on the prefill pod's 4 devices, same code. The node was CPU-loaded by another
+  job (load 45-65 all session), so absolute numbers are slightly high; every comparison below is same-pod and
+  interleaved.
+- Moderation (534 in, 20 out), 42 traced calls on split serving against 28 on the normal server, median ms from the
+  client's send (split 139.5 / normal 128.5 end to end):
+  - Balancer hop: request reaches the server at 1.9 against 0.9 (+1.0).
+  - Tokenize and scheduler intake: the same (2.9 ms both); queued at 5.0 against 3.8.
+  - Bootstrap: the decode's destination pages reach the prefill at 6.0-6.3, the prefill pops the request from its
+    bootstrap queue and launches at 8.55 against 4.6 (+2.8; SGLang's bootstrap_duration 1.97 ms, queue 0.75).
+  - Prefill run: 49.7 against 50.2 ms; result at 58.25 against 54.75 (+3.5, all of it from the three parts above).
+  - First token: the prefill streams it (client 59.7 against 55.7).
+  - KV hand-off: kv_send 57.6-57.9 (all ranks), the transfer worker starts 58.0-58.4, WRITEs and status done on the
+    prefill 59.7-61.9 (first to last rank), status at the decode 60.1-62.3, decode pops the request at 62.9. 15 MB a
+    rank, 240 MB in all, 3.5-3.9 ms on the wire, 5.1 ms from send to pop.
+  - Decode admission and first decode step: pop 62.9 -> second token at the client 71.6 (8.7 ms; steady step 3.76).
+    On the normal server the second token comes 4.5 ms after the prefill result, because its first decode step is
+    launched before the prefill finishes. Split: 13.3 ms after the prefill result (+8.8).
+  - Steady decode, tokens 2-20: 3.77 against 3.85 ms a token (the same step; the normal one ran on the loaded host).
+  - Stream back through the balancer: 0.3-0.6 ms a chunk on both.
+  - Sum: +3.5 before the prefill result, +8.8 from the result to the second token, -1.4 in the steady tail = +11.0,
+    the measured 139.5 - 128.5.
+- Chat (1234 in, 400 out), 8 traced on split: arrive 2.3, prefill launch 12.5, result 78.6, first token 80.3; KV 30 MB a
+  rank (480 MB) on the wire 4.7-6.6 ms (transfer start 78.2-78.6, Success 82.9-84.8), pop 85.7, second token 94.8 (first
+  gap 14.5 ms against 3.4 on the normal server). Token 2 to 400: 3.76 ms a token.
+- KV ceiling: 480 MB / 100 GB/s (4 x 200 Gb/s EFA) = 4.8 ms + ~0.3 ms fixed (post and notification) for chat, 2.4 +
+  0.3 ms for moderation. Measured last rank 6.6 / 3.9 ms (74 / 62 GB/s): ~1.5 ms movable. Every KV head is held by 4
+  ranks (4 KV heads, TP16), so 3/4 of the bytes are copies; sending each head once and copying on the decode node
+  would cut the wire to ~1.2 / 0.6 ms (not built).
+- Why the 1-stream decode looks slower: it is not. The decode server's steady step is 3.76 ms, the normal server's
+  3.75-3.85. The bench's 1-stream tok/s counts from the first token, and on split serving the second token comes
+  14.5 ms after the first (KV hand-off + cold first decode step, no launch overlap with a prefill), against 3.4 on the
+  normal server: 1.5 s of decode at 3.76 ms plus 11 ms = -0.7%; the rest of the 261-262 vs 267 gap was the node.
+  No polling or transfer thread takes host time from the decode step (closed earlier: device busy 99.66%).
+- Largest movable part for moderation: the KV hand-off and the decode's cold start (8.8 ms), plus the bootstrap
+  (2.8 ms) that exists only to seat the request on the decode. Both go if the prefill serves a short request whole.
+- Change (opt-in, both off = today; fork branch q3vl-pdlo-local 4345195):
+  - Prefill: SGLANG_NEURON_PD_PREFILL_LOCAL=1 builds the decode graphs too (as a normal server does) and registers
+    sglang_patches/pd_prefill_local. A request whose bootstrap_host is `pd-local` skips the bootstrap queue; once the
+    prefill has nothing in flight (no pending forward, no chunked request, empty waiting queue), the scheduler runs
+    SGLang's own overlap loop with its role set to NULL (as SGLang's runtime role switch does) until those requests
+    finish, then goes back to its PD loop. A PD request arriving meanwhile goes to the bootstrap queue and waits (at
+    most the local request's remaining decode steps).
+  - Balancer: `--local-max-tokens N` sends a request with at most N output tokens (n = 1), when no prefill is
+    outstanding, to the prefill alone with that bootstrap host and passes its answer on. Everything else is unchanged.
+  - Cost: the prefill holds the decode graphs (the normal server's memory) and its warm-up compiles them (fresh cache
+    ~25 min on a loaded node).
+- A/B (same servers, the prefill with the flag; control balancer without `--local-max-tokens`, local balancer with 32;
+  order control, local, local, control, control, local; traffic bench `--stagger --mixed` 1 and 13 streams, 3 rounds;
+  forced tool calls `--concurrency 1 --stagger`, 3 rounds; 14 traced moderation calls; control / local):
+  - Moderation alone (14 calls): 140.8, 139.7, 139.3 / 130.3, 130.9, 130.8 ms (-9.3 against the best control; the
+    controls spread 1.5). In the bench: 140, 139, 141 / 132, 132, 131. Earlier pass of 4 pairs: 138-144 / 130-132.
+    Normal server, same pod: 128.4, 128.6.
+  - Moderation one after another beside 12 chat streams: 239, 231, 232 / 132, 133, 133 ms (p90 247 / 235-239, the
+    calls that arrive while a chat prefill is outstanding take the split path); chat beside it 124.0-124.1 on both.
+  - 13 moderation calls at once: 522, 522, 524 / 525, 524, 526 ms (one runs local, the rest split).
+  - Chat 1 stream: 264.4, 263.8, 263.5 / 264.5, 263.4, 264.8 tok/s, first token 80, 76, 76 / 76, 76, 77 ms (never
+    local: 400 out). 13 streams: 124.1, 124.0, 124.0 / 124.1, 124.0, 124.2, first token 80, 78, 78 / 78, 78, 78.
+  - Forced tool calls 1 stream: greedy 166.1, 167.7, 166.6 / 166.0, 166.7, 166.8 tok/s; topk_topp 166.7, 173.0, 167.5
+    / 167.8, 175.2, 165.7 (the 173 / 175 runs had an 18-token median answer). Never local (400 out).
+- Gates (cache flushed before each; control balancer = split path as reference):
+  - Local-length gate, 21 answers with max_tokens 32 that all took the local path: 4 text prompts non-streamed and
+    streamed, the enum probe, 4 json_schema, 4 forced and 4 strict forced tool calls: 21/21 identical to split serving.
+  - Image gate with 32 tokens (local, vision tower and decode on the prefill): 3 cold runs identical to split.
+  - Standard gates through the local balancer (not local, longer answers): image 3 cold runs identical (67 tokens),
+    greedy text 4/4, constrained 13/13 identical. No request errors.
+- **Confirmed** for moderation: -9 to -10 ms alone (kill line 5 ms) and -100 ms beside 12 chat streams, at 1.5-2 ms
+  over the normal server (the balancer hop and the local loop's entry). No change to chat or tool calls at any load,
+  which never take the path. Merged into vision b9aa05b, default off.
+- Greedy tail on the local path (prefill also with SGLANG_NEURON_SAMPLER_GREEDY_TAIL=1, its 18 more programs warmed):
+  moderation 130.9, 129.0 / control 140.3, 140.4 ms; steady step 3.86 ms, so the tail did not shorten the local decode
+  step as it does on the normal server (117-118 ms there). Not explained here; local-length gate still 21/21. With it
+  working, local moderation would reach ~120 against the ~115 target.
+- Not fixed: chat and forced tool calls at 1 stream keep their hand-off (first token +4 ms with the prefill's first
+  token, tool calls 166 against 176 tok/s). Serving them local when idle needs the local loop to run PD prefills between
+  its decode steps; without that a later request waits for the whole local answer. Next: that interleave, or the KV
+  hand-off itself (copies of each head, ~1.5 ms over the wire ceiling) and the decode's cold first step (~4.3 ms).
+- Logs in /tmp/trf/joblogs/q3vl-pdlo-*: q3vl-pdlo-run_{mctl,mloc,mn,cctl,cn}(.txt) traced runs and joins,
+  q3vl-pdlo-ab.log, q3vl-pdlo-gates.log, q3vl-pdlo-scripts.
