@@ -193,6 +193,95 @@ def _contig_gate_up_load(gate_or_up, gate_up_proj_weight, block_expert, cfg, num
     return load_dst
 
 
+# Opt-in changes to the head of each hybrid-kernel block (SGLANG_NEURON_MOE_HYBRID_HWDGE=1 needed). In the shipped
+# block's profile the first ~11 us are serial software-DGE DMAs on GpSimd (two token-index tiles and the expert index,
+# then the hidden-row, old-row and affinity gathers, ~1.3-1.7 us of GpSimd each) before the first transpose.
+# SGLANG_NEURON_MOE_HYBRID_IDX_HWDGE=1: the block's token-index and expert-index loads (one runtime start address each,
+#   no gather) on a hardware DGE queue (=2: the Scalar engine's), off GpSimd. Exact: the same values.
+# SGLANG_NEURON_MOE_HYBRID_OWN_ROWS=1: each core gathers the old output rows and the affinities of only its own 128-row
+#   half of the block (the half it combines and stores); the library gathers both halves and reads one. Exact.
+HYBRID_IDX_HWDGE_ENV = "SGLANG_NEURON_MOE_HYBRID_IDX_HWDGE"
+HYBRID_OWN_ROWS_ENV = "SGLANG_NEURON_MOE_HYBRID_OWN_ROWS"
+
+
+def _env(name: str) -> str:
+    import os
+    return os.environ.get(name, "0") or "0"
+
+
+def _head_patches(mod):
+    """{name: replacement} for the library module's head functions under the flags above."""
+    import nki.isa as nisa
+    from nkilib.core.moe.moe_cte import moe_cte_utils as utils
+
+    T = mod.TILE_SIZE
+    out = {}
+    idx = _env(HYBRID_IDX_HWDGE_ENV)
+    if idx != "0":
+        kw = {"dge_mode": nisa.dge_mode.hwdge}
+        if idx == "2":
+            kw["engine"] = nisa.engine.scalar
+
+        def load_token_indices_dynamic_block(token_position_to_id, block_idx, dims, skip_dma=mod.SkipMode()):
+            local = nl.ndarray((T, dims.NUM_B_TILES), dtype=token_position_to_id.dtype, buffer=nl.sbuf)
+            total = int(token_position_to_id.shape[0])
+            r = token_position_to_id.reshape((total // dims.B, dims.B))
+            for b in range(dims.NUM_B_TILES):
+                nisa.dma_copy(dst=local[0:T, b],
+                              src=r.ap(pattern=[[1, T], [1, 1]], offset=T * b, scalar_offset=block_idx, indirect_dim=0),
+                              oob_mode=nisa.oob_mode.skip if skip_dma.skip_token else nisa.oob_mode.error, **kw)
+            return local
+
+        def load_dynamic_block_expert(block_to_expert, block_idx):
+            e = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+            nisa.dma_copy(e.ap([[1, 1], [1, 1]]), block_to_expert.ap([[1, 1], [1, 1]], scalar_offset=block_idx), **kw)
+            return e
+
+        out["load_token_indices_dynamic_block"] = load_token_indices_dynamic_block
+        out["load_dynamic_block_expert"] = load_dynamic_block_expert
+    if _env(HYBRID_OWN_ROWS_ENV) == "1":
+        def load_old_block(output, token_indices, NUM_TILES, dtype, skip_dma=mod.SkipMode(), shard_id=None,
+                           token_indices_offset=0):
+            mod.kernel_assert(shard_id is None and token_indices_offset == 0 and NUM_TILES == 2,
+                              "own-row old block: two 128-row tiles, one a core")
+            sid = nl.program_id(axis=0)
+            H = output.shape[-1]
+            lst = [nl.ndarray((T, H), dtype=dtype, buffer=nl.sbuf) for _ in range(NUM_TILES)]
+            if skip_dma.skip_token:
+                nisa.memset(value=0, dst=lst[sid][0:T, 0:H])
+            m = nl.ndarray((T, 1), dtype=token_indices.dtype, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=m, src=token_indices[0:T, sid:sid + 1])
+            nisa.dma_copy(dst=lst[sid][0:T, 0:H],
+                          src=output.ap(pattern=[[H, T], [1, H]], offset=0, vector_offset=m, indirect_dim=0),
+                          oob_mode=nisa.oob_mode.skip if skip_dma.skip_token else nisa.oob_mode.error)
+            return lst
+
+        def calculate_expert_affinities(expert_affinities_masked, token_indices, block_expert, E, NUM_TILES, dtype,
+                                        skip_dma=mod.SkipMode(), token_indices_offset=0, sbm=None, cast_to_f32=False):
+            mod.kernel_assert(sbm is None and token_indices_offset == 0 and NUM_TILES == 2,
+                              "own-row affinities: two 128-row tiles, one a core")
+            sid = nl.program_id(axis=0)
+            v = nl.ndarray((T, 1), dtype=nl.int32, buffer=nl.sbuf)
+            utils.stream_shuffle_broadcast(block_expert, v)
+            addr = nl.ndarray((T, 1), dtype=nl.int32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=addr, op0=nl.multiply, data=token_indices[0:T, sid:sid + 1], operand0=E)
+            nisa.tensor_tensor(dst=addr, data1=addr, op=nl.add, data2=v)
+            if skip_dma.skip_token:
+                nisa.tensor_scalar(dst=addr, data=addr, op0=nl.maximum, operand0=-1)
+            buf = nl.ndarray((T, NUM_TILES), dtype=nl.float32 if cast_to_f32 else dtype, buffer=nl.sbuf)
+            if skip_dma.skip_token:
+                nisa.memset(value=0, dst=buf)
+            cols = expert_affinities_masked.shape[1]
+            nisa.dma_copy(dst=buf[0:T, sid:sid + 1],
+                          src=expert_affinities_masked.ap(pattern=[[cols, T], [1, 1]], offset=0, vector_offset=addr),
+                          oob_mode=nisa.oob_mode.skip if skip_dma.skip_token else nisa.oob_mode.error)
+            return [buf[0:T, t:t + 1] for t in range(NUM_TILES)]
+
+        out["load_old_block"] = load_old_block
+        out["calculate_expert_affinities"] = calculate_expert_affinities
+    return out
+
+
 @contextlib.contextmanager
 def hybrid_weight_hwdge(mod=None):
     """While the hybrid kernel traces: its two weight-load functions issue their dma_copy on hardware DGE. ``mod``:
@@ -222,6 +311,10 @@ def hybrid_weight_hwdge(mod=None):
     mod.nisa = proxy
     for name, fn in originals.items():
         setattr(mod, name, scoped(fn))
+    head = _head_patches(mod)
+    head_orig = {name: getattr(mod, name) for name in head}
+    for name, fn in head.items():
+        setattr(mod, name, fn)
     if gu_contig():
         if hasattr(mod, "_b128_prefetched"):
             # the 128-token copy's loader keeps its prefetched-tiles check and loads through this
@@ -235,6 +328,9 @@ def hybrid_weight_hwdge(mod=None):
         for name, fn in originals.items():
             setattr(mod, name, fn)
         mod._gup_contig_loader = None
+        for name, fn in head_orig.items():
+            setattr(mod, name, fn)
+        print(f"MoE hybrid head patches traced: {sorted(head)}", file=sys.stderr, flush=True)
         print(f"MoE hybrid hwdge traced: {proxy.calls} weight dma_copy -> hwdge, gate/up contiguous {int(gu_contig())}",
               file=sys.stderr, flush=True)
 
