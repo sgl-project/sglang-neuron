@@ -66,6 +66,12 @@ class ModelHost(NeuronModel):
         # a prefilling role keeps its forwards on the chunk grid the segmented kernel's tiles are compiled for
         segmented_prefill_cache_policy(self.phase)
         phases = ("prefill", "decode") if self.phase == "all" else (self.phase,)
+        if self.phase == "prefill":
+            from sglang_neuron.sglang_patches import pd_prefill_local
+
+            if pd_prefill_local.enabled():
+                # a PD prefill that serves short requests whole runs their decode steps too
+                phases = ("prefill", "decode")
         # Built on the host: load_weights replaces each parameter with its device tensor, so the weights reach the
         # device once. Building on the device would hold two copies at the peak and leave no room for the LNC2
         # scratchpad at the top of HBM, and the NEFF load would fail.
