@@ -2950,3 +2950,46 @@ End to end, one normal 4-chip server (customer config, TP16 LNC2, node -72): con
 - Stopped here: the prefill pod was moved off -22 for a training run and no node had 4 devices for it. The decode
   pod keeps compiling 052855c on -95. Logs in /tmp/trf/joblogs/q3vl-pdkv-run_{mctl,cctl,mloc}(.txt) and
   q3vl-pdkv-state-p, scripts in /tmp/trf/joblogs/q3vl-pdkv-scripts.
+### 2026-12-21: fused sampled decode tail (SGLANG_NEURON_SAMPLER_FUSED): exact, +1.3%, refuted
+
+- Goal: bring the sampled tail (topk_topp, 510 us at 1 row, 660 us at 13) toward the greedy tail (161 / 127 us).
+  Branch q3vl-sfused-1 (1edf408 kernels and flag, 157ec26 noise skip); nothing merged.
+- What was built, both opt-in (SGLANG_NEURON_SAMPLER_FUSED=1, or a list of shard / pool):
+  - one NKI kernel per rank that does the temperature scale, the Gumbel hash noise and the first max in one pass
+    (sampling_fused.shard_score_max). It runs in place of the XLA hash, score and first max.
+  - one NKI kernel after the all-gather for the top-p keep mask, the second draw and the pick
+    (sampling_fused.pool_filter_pick).
+- Exactness, measured on device:
+  - the shard kernel is bitwise equal to the XLA score and first max on every trial at 1 and 13 rows. On device,
+    ScalarE log equals XLA's torch.log bit for bit, and the int32 multiply by an immediate on Vector wraps exactly.
+  - the whole sampler at 13 rows with 16 simulated ranks: 0 token differences in 39 draws. The logprobs differ in the
+    last bit in 12 cases, because XLA's logsumexp rounds differently in the new graph.
+  - the pool kernel is exact on 20 trials each at 1 and 13 rows.
+  - end to end, every fused server matched the control: image gate identical, seeded sampled answers 12/12 x 3,
+    13/13 forced tool calls, text gate identical.
+- Why the top-k stays: the rotational top-256 orders ties by data and layout, not by index, because
+  nc_match_replace8 assigns tied indices in reverse within each max8 round. bf16 logits tie often, so any other
+  top-k (or a smaller k) changes the kept set when a tie group straddles the boundary. Both top-k passes
+  (~100 us each) stay as they are, and they are most of what is left.
+- Microbench:
+  - shard kernel: ~20 us at 1 row, ~37 us at 13 rows. The XLA hash path alone costs ~430 us.
+  - shard-stage graph at 13 rows: 335-367 us down to 224-261 us. At 1 row it is about equal.
+  - pool kernel: ~22 us, no faster than the XLA ops it replaces (7-24 us).
+  - So the tail moves by about 110 us at 13 rows and by about nothing at 1 row.
+- End to end, customer config, one pod on node 59, interleaved, sampled requests (T 0.7, top_p 0.8, top_k 20):
+  - 1 stream p50: fused 276.7 / 263.9 / 268.9 / 261.4 / 260.5, shard kernel only 271.4.
+    Controls: 260.7 / 267.0 / 261.3. Means 266.3 against 263.0, +1.3%, within the run-to-run spread.
+  - 6 streams: fused 140.4-144.2, controls 141.2-143.3.
+  - 13 streams p50: fused 102.3-102.9 (six runs), controls 101.2-101.6 (three runs). +1.3%, consistent, and in line
+    with ~110 us out of a ~9.9 ms step.
+  - The first control ran during a node CPU spike (198 tok/s greedy) and is left out. Node load was 15-170 through
+    the other runs, and the late pair (fused 261.4, control 261.3) ran at load ~150.
+- Noise skip (157ec26: skip the shard-stage noise when every sampled row is filtered, since the pool draws again)
+  failed the decode warm-up in serving. The NKI dynamic loop (register_alloc plus dynamic_range on a [1,1] int32
+  flag) breaks the fake-tensor trace with "Invalid attribute value for the key value ... arith.constant
+  (std::bad_cast)". Closed by estimate rather than fixed: the noise is ~10-15 us of the 37 us kernel, under 0.2%
+  of a step.
+- **Refuted** under the +3% line at 1 and at 13 streams. The tail that is left is the two exact top-k passes, the
+  all-gather and the launch. Another 3% needs a top-k that keeps the rotational tie order, which no
+  index-ordered kernel does.
+- Logs in /tmp/trf/joblogs/q3vl-sf-logs (servers, runs, gate dumps) and q3vl-sf-scripts.
