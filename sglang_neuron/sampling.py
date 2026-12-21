@@ -334,8 +334,12 @@ def sample_sharded_logits(logits, group, rank, vocabulary_size, temperatures, ro
     if not 0 <= top_logprobs <= logits.shape[-1]:
         raise ValueError("top_logprobs must fit in a local vocabulary shard")
     rows, width = logits.shape
-    logits, sampled, inverse, score = _tempered_scores(logits, rank, vocabulary_size, temperatures, row_keys)
-    value, local_id = _first_max(score)
+    if _fused_shard(logits):
+        logits, sampled, inverse, value, local_id = _fused_tempered_first_max(logits, rank, vocabulary_size,
+                                                                          temperatures, row_keys)
+    else:
+        logits, sampled, inverse, score = _tempered_scores(logits, rank, vocabulary_size, temperatures, row_keys)
+        value, local_id = _first_max(score)
     token = local_id + rank.to(torch.int64) * width
     raw = logits.gather(1, local_id)
     scale = torch.ones_like(inverse) if return_original_logprob() else inverse
@@ -376,6 +380,42 @@ def _tempered_scores(logits, rank, vocabulary_size, temperatures, row_keys):
     noise = gumbel_noise(row_keys, ids.to(torch.int32))
     score = torch.where(sampled, logits * inverse + noise, logits)
     return logits, sampled, inverse, score
+
+
+def _fused_shard(logits) -> bool:
+    """Whether this shard's tempered scores and their first maximum run as one NKI kernel (SGLANG_NEURON_SAMPLER_FUSED,
+    sampling_fused.shard_score_max)."""
+    from sglang_neuron import sampling_fused
+
+    rows, width = logits.shape
+    return ("shard" in sampling_fused.enabled() and logits.device.type != "cpu"
+            and sampling_fused.supports(rows, width, sampling_fused.cores()))
+
+
+def _fused_pool(vals) -> bool:
+    """Whether the topk_topp filter and draw on the sorted pool run as one NKI kernel (SGLANG_NEURON_SAMPLER_FUSED,
+    sampling_fused.pool_filter_pick)."""
+    from sglang_neuron import sampling_fused
+
+    rows, k = vals.shape
+    return ("pool" in sampling_fused.enabled() and vals.device.type != "cpu"
+            and sampling_fused.pool_supports(rows, k, sampling_fused.cores()))
+
+
+def _fused_tempered_first_max(logits, rank, vocabulary_size, temperatures, row_keys):
+    """_tempered_scores and _first_max of its score with the score and its maximum from sampling_fused (the same values
+    and indices): (masked fp32 logits, sampled, inverse, best score [R, 1], its first shard index [R, 1] int64)."""
+    from sglang_neuron import sampling_fused
+
+    rows, width = logits.shape
+    ids = torch.arange(width, dtype=torch.int64, device=logits.device) + rank.to(torch.int64) * width
+    logits = logits.float().masked_fill(ids.unsqueeze(0) >= vocabulary_size, float("-inf"))
+    temperature = temperatures.reshape(rows, 1).to(torch.float32)
+    sampled = temperature > 0
+    inverse = torch.where(sampled, 1.0 / torch.where(sampled, temperature, torch.ones_like(temperature)),
+                          torch.ones_like(temperature))
+    value, local_id = sampling_fused.fused_first_max(logits, rank, row_keys, inverse, sampled)
+    return logits, sampled, inverse, value, local_id
 
 
 def greedy_tail() -> bool:
@@ -432,7 +472,23 @@ def sample_filtered_sharded_logits(logits, group, rank, vocabulary_size, tempera
     candidates = TOP_K_MAX if candidates is None else candidates
     if not 0 <= top_logprobs <= candidates <= width:
         raise ValueError(f"need top_logprobs ({top_logprobs}) <= candidates ({candidates}) <= shard width ({width})")
-    logits, sampled, inverse, score = _tempered_scores(logits, rank, vocabulary_size, temperatures, row_keys)
+    payload, sampled, inverse, scale = _filtered_shard_payload(logits, rank, vocabulary_size, temperatures, row_keys,
+                                                               candidates)
+    gathered = neuron_collectives.all_gather(group, payload, dim=-1)
+    per_rank = gathered.reshape(rows, group.world_size, 5 + 2 * candidates)
+    return _filtered_pick(per_rank, vocabulary_size, sampled, inverse, scale, row_keys, filters, top_logprobs)
+
+
+def _filtered_shard_payload(logits, rank, vocabulary_size, temperatures, row_keys, candidates):
+    """sample_filtered_sharded_logits' shard stage: (this rank's gather payload [R, 5 + 2 * candidates], sampled,
+    inverse, scale)."""
+    rows, width = logits.shape
+    fused = _fused_shard(logits)
+    if fused:
+        logits, sampled, inverse, value, local_id = _fused_tempered_first_max(logits, rank, vocabulary_size,
+                                                                          temperatures, row_keys)
+    else:
+        logits, sampled, inverse, score = _tempered_scores(logits, rank, vocabulary_size, temperatures, row_keys)
     # Shard candidates via the NKI rotational top-k, on the fp32 masked logits (the values the merge
     # uses). fp32 selects the rotational kernel deliberately: the GpSIMD nisa.topk kernel deadlocks
     # when co-resident with this op's vector work in one NEFF (hangs the GPSIMD engine mid-NEFF,
@@ -440,7 +496,8 @@ def sample_filtered_sharded_logits(logits, group, rank, vocabulary_size, tempera
     # torch.topk values.
     pool_vals, pool_ids = _pool_topk(logits, candidates)
     pool_ids = pool_ids.to(torch.int64)
-    value, local_id = _first_max(score)
+    if not fused:
+        value, local_id = _first_max(score)
     token = local_id + rank.to(torch.int64) * width
     raw = logits.gather(1, local_id)
     original = return_original_logprob()
@@ -449,8 +506,13 @@ def sample_filtered_sharded_logits(logits, group, rank, vocabulary_size, tempera
     tempered_lse = torch.logsumexp(logits * inverse, dim=-1, keepdim=True) if original else lse
     payload = [value, token.float(), raw, lse, tempered_lse, pool_vals,
                (pool_ids + rank.to(torch.int64) * width).float()]
-    gathered = neuron_collectives.all_gather(group, torch.cat(payload, dim=-1), dim=-1)
-    per_rank = gathered.reshape(rows, group.world_size, 5 + 2 * candidates)
+    return torch.cat(payload, dim=-1), sampled, inverse, scale
+
+
+def _filtered_pick(per_rank, vocabulary_size, sampled, inverse, scale, row_keys, filters, top_logprobs):
+    """sample_filtered_sharded_logits after the gather: per_rank [R, world, 5 + 2 * candidates]."""
+    rows = per_rank.shape[0]
+    candidates = (per_rank.shape[2] - 5) // 2
     _, unfiltered_token, winner = _shard_winner(per_rank, vocabulary_size)
     unfiltered_raw = per_rank[:, :, 2].masked_fill(~winner, float("-inf")).amax(dim=-1, keepdim=True)
     global_lse = torch.logsumexp(per_rank[:, :, 3], dim=-1)
@@ -458,16 +520,24 @@ def sample_filtered_sharded_logits(logits, group, rank, vocabulary_size, tempera
     vals, order = _pool_topk(per_rank[:, :, 5:5 + candidates].reshape(rows, -1).contiguous(), candidates)
     order = order.to(torch.int64)
     pool_tokens = per_rank[:, :, 5 + candidates:].reshape(rows, -1).gather(1, order)
-    probs = torch.exp(vals * inverse - global_tempered_lse)
-    strictly_before = torch.ones(candidates, candidates, dtype=torch.float32, device=logits.device).triu(1)
-    exclusive = probs @ strictly_before
-    top_k, top_p, min_p = filters[:, 0:1], filters[:, 1:2], filters[:, 2:3]
-    pool_rank = torch.arange(candidates, dtype=torch.float32, device=logits.device).unsqueeze(0)
-    keep = (pool_rank < top_k) & (exclusive <= top_p) & (probs >= min_p * probs[:, :1])
-    pool_score = torch.where(keep, vals * inverse + gumbel_noise(row_keys, pool_tokens.to(torch.int32)),
-                             torch.full_like(vals, float("-inf")))
-    _, pool_token = _max_smallest_id(pool_score, pool_tokens, vocabulary_size - 1)
-    pool_raw = vals.masked_fill(pool_tokens != pool_token, float("-inf")).amax(dim=-1, keepdim=True)
+    if _fused_pool(vals):
+        # SGLANG_NEURON_SAMPLER_FUSED: the filter and the draw below in one NKI kernel (the same token and logit)
+        from sglang_neuron import sampling_fused
+
+        pool_token, pool_raw = sampling_fused.fused_pool_pick(vals, pool_tokens, inverse, global_tempered_lse,
+                                                              filters, row_keys)
+        top_k, top_p, min_p = filters[:, 0:1], filters[:, 1:2], filters[:, 2:3]
+    else:
+        probs = torch.exp(vals * inverse - global_tempered_lse)
+        strictly_before = torch.ones(candidates, candidates, dtype=torch.float32, device=per_rank.device).triu(1)
+        exclusive = probs @ strictly_before
+        top_k, top_p, min_p = filters[:, 0:1], filters[:, 1:2], filters[:, 2:3]
+        pool_rank = torch.arange(candidates, dtype=torch.float32, device=per_rank.device).unsqueeze(0)
+        keep = (pool_rank < top_k) & (exclusive <= top_p) & (probs >= min_p * probs[:, :1])
+        pool_score = torch.where(keep, vals * inverse + gumbel_noise(row_keys, pool_tokens.to(torch.int32)),
+                                 torch.full_like(vals, float("-inf")))
+        _, pool_token = _max_smallest_id(pool_score, pool_tokens, vocabulary_size - 1)
+        pool_raw = vals.masked_fill(pool_tokens != pool_token, float("-inf")).amax(dim=-1, keepdim=True)
     restricted = sampled & ((top_k < TOP_K_ALL) | (top_p < 1) | (min_p > 0))
     token_ids = torch.where(restricted, pool_token, unfiltered_token).squeeze(1)
     raw_token = torch.where(restricted, pool_raw, unfiltered_raw).squeeze(1)

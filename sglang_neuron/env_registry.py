@@ -30,6 +30,7 @@ KNOBS: dict = {
     "SGLANG_NEURON_SAMPLED_DECODE_O2": CONFIG,
     "SGLANG_NEURON_SAMPLER_GREEDY_TAIL": CONFIG,
     "SGLANG_NEURON_SAMPLER_GREEDY_TAIL_MAX_ROWS": CONFIG,
+    "SGLANG_NEURON_SAMPLER_FUSED": CONFIG,
     # a PD prefill streams each streamed request's first token while its KV moves (sglang_patches/pd_prefill_first_token)
     "SGLANG_NEURON_PD_PREFILL_FIRST_TOKEN": CONFIG,
     # a PD prefill serves the balancer's short requests whole, prefill and decode (sglang_patches/pd_prefill_local)
