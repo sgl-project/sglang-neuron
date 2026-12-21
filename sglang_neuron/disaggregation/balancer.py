@@ -37,10 +37,12 @@ key; the balancer checks none. ``--trace-file PATH`` appends one JSON line per r
 
 The prefill's first token (``--prefill-first-token``, opt-in). A prefill server launched with
 SGLANG_NEURON_PD_PREFILL_FIRST_TOKEN=1 streams a request's first token as soon as its prefill has sampled it, while
-the KV still moves to the decode. For a streamed chat request that names no tools, stop strings, logprobs or n > 1,
+the KV still moves to the decode. For a streamed chat request with no stop strings, logprobs or n > 1, and tools only with a named tool_choice,
 the balancer then sends the client the prefill's opening chunk and first text chunk, if they come before the decode's
 first event, and passes on the decode's stream without its opening chunk and without the text the client already has
-(sse.without_prefix). The client gets the same text about one KV transfer earlier. Both halves carry one rid, so
+(sse.without_prefix). A forced tool call (a tool_choice that names one function, served with QWEN3_VL_TOOL_NAME_EARLY)
+works the same way on the call's opening chunk, its id and name: the decode's own opening of the call loses its name
+and id (sse.without_first_name). The client gets the same answer about one KV transfer earlier. Both halves carry one rid, so
 every chunk names the same id. A request whose first token came from the prefill is not run again after a later
 failure: the decode's failure ends its stream as an error event. Every other request keeps the path above.
 
@@ -285,6 +287,7 @@ class _Attempt:
             raise
         self.chunks = None
         self.first_source: Optional[str] = None
+        self.first_kind: Optional[str] = None  # content or name: what the prefill's first chunk held
         self.p_task = asyncio.ensure_future(self._half("p", backends.prefill[self.server], prefill_body))
         self.d_task = asyncio.ensure_future(self._half("d", backends.decode[self.decode], decode_body))
 
@@ -368,7 +371,10 @@ class _Attempt:
             if error is not None:
                 return b"", None, _Failure.of_event("prefill", error, status)
             kind, text = sse.first_token_text(line) if line != sse.DONE else ("other", None)
-            if kind == "content":
+            if kind == "name" and not _named_tool_choice(self.request.body):
+                break
+            if kind in ("content", "name"):
+                self.first_kind = kind
                 return bytes(held) + (b"" if raw.endswith(b"\n\n") else b"\n"), text, None
             if kind != "role":
                 break
@@ -697,21 +703,31 @@ async def _stream(request: _Request, attempt: _Attempt):
         await attempt.end(status, failure)
 
 
-# the chat request fields that make a request keep the decode's first token: its chunks then carry more than text, or
-# its text may be cut after the first token (stop strings), or there are several answers
-EARLY_REFUSING_FIELDS = ("tools", "functions", "tool_choice", "function_call", "stop", "logprobs", "top_logprobs",
-                         "response_format", "separate_reasoning", "return_hidden_states", "chat_template_kwargs")
+# the chat request fields that make a request keep the decode's first token: its text may be cut after the first token
+# (stop strings), its chunks carry more than the first token's text or call (logprobs, reasoning), or there are
+# several answers
+EARLY_REFUSING_FIELDS = ("functions", "function_call", "stop", "logprobs", "top_logprobs", "separate_reasoning",
+                         "return_hidden_states", "chat_template_kwargs")
+
+
+def _named_tool_choice(body: dict) -> bool:
+    choice = body.get("tool_choice")
+    return (isinstance(choice, dict) and choice.get("type") == "function"
+            and isinstance(choice.get("function"), dict) and bool(choice["function"].get("name")))
 
 
 def _prefill_first_token_eligible(endpoint: str, body: dict) -> bool:
     """Whether a request may take its first token from the prefill (--prefill-first-token): a streamed chat request
-    with one answer, none of EARLY_REFUSING_FIELDS and no usage in every chunk."""
+    with one answer and none of EARLY_REFUSING_FIELDS, whose tools, if any, come with a tool_choice naming one of them
+    (a forced call, whose first chunk is the call's opening; a call the model may or may not make is held back by the
+    tool-call parser, and the prefill's finish could flush what it holds)."""
     if endpoint != "v1/chat/completions" or not body.get("stream") or body.get("n") not in (None, 1):
         return False
     if any(body.get(name) not in (None, False, [], {}) for name in EARLY_REFUSING_FIELDS):
         return False
-    options = body.get("stream_options")
-    return not (isinstance(options, dict) and options.get("continuous_usage_stats"))
+    if body.get("tools") or body.get("tool_choice") not in (None, "none", "auto"):
+        return bool(body.get("tools")) and _named_tool_choice(body)
+    return True
 
 
 async def _stream_early(request: _Request, attempt: _Attempt):
@@ -760,7 +776,11 @@ async def _stream_early(request: _Request, attempt: _Attempt):
                 failure = _Failure.of_event("decode", sse.stream_error(line), None)
                 yield line + b"\n\n"
                 continue
-            out, prefix, mismatch = sse.without_prefix(line, prefix)
+            if attempt.first_kind == "name":
+                out, opened, mismatch = sse.without_first_name(line, text)
+                prefix = "" if opened else prefix
+            else:
+                out, prefix, mismatch = sse.without_prefix(line, prefix)
             if mismatch:
                 log.warning("%s: the decode's stream does not start with the prefill's first token %r: %s",
                             request.endpoint, text, line[:300])
