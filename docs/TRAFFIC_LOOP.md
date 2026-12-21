@@ -3200,3 +3200,53 @@ counted as control 1). Cells p50 / p90:
   padding) would pack 3 x 1.2k into 4096.
 - Logs /tmp/trf/joblogs/q3vl-pack-logs (servers, ab_*, gate_*, bg_*, pf32_*, pc2_*), scripts in
   /tmp/trf/joblogs/q3vl-pack-scripts.
+
+### 2026-12-21: prefill attention and router split; the token-to-expert mapping in one kernel (SGLANG_NEURON_MOE_BLOCK_MAP, merged 3cdb82c, default off)
+
+- Microbench of one rank (TP16 shapes: 2 query heads, 1 KV head, 8 local experts), 8 layers chained, device time
+  from the profile. Ceilings use the measured matmul rate (~44.5 TFLOP/s bf16 per physical core).
+- Attention at 1024 tokens, 197 us a layer:
+  - flash kernel (segmented 33 + attention_cte 23 + semaphore-only 51 + idle 16) ~120 us, against a ceiling of ~10;
+  - QKV with norms and RoPE (already fused in qkv_cte) 32 us, against 24;
+  - output projection ~9 us, against 12.
+  - The flash kernel is the largest gap, ~110 us a layer. Its fix is plain attention_cte on the chunk's own K and V
+    when no prior is cached: 127 against 201 us a layer at 1024, 225 against 282 at 2048. That is -3.6 / -2.7 ms a
+    prefill. It is not byte-equal (rel. RMS 0.2% after 8 layers), and it needs a second prefill program per bucket
+    for prefix-cached prompts; extra programs have crashed warmup before. Not built.
+- Router and mapping at 1024 (2048), us a layer:
+  - router matmul and softmax 9.8 (14.7), ceiling ~6 (12);
+  - top-k 5.1 (7.4) and affinities 3.9 (4.9);
+  - find_nonzero_indices 8.8 (22.0), cumsum, block_to_expert and conditions 28.9 (37.3), indexed_flatten 10.4 (12.2);
+  - idle and semaphores between these calls 38.6 (57.3).
+  - The mapping's ceiling is ~5 us: one GpSimd nonzero_with_count compacts all 8 experts at once.
+- Build (fork branch q3vl-pfar-map, sglang_neuron/ops/moe/block_map.py): one NKI kernel on one core does the work.
+  - One nonzero_with_count over the 8 experts.
+  - Block counts and first blocks from a triangular matmul.
+  - Each block's 256 token slots gathered from the experts' lists by one indirect DMA.
+  - block_to_expert and the conditions computed in the same kernel.
+  - An earlier form that wrote the lists in order, each over the last one's tail, spent 29 us in 8 serialized DMAs.
+- Microbench: mapping byte-equal to build_blockwise_mapping on 10 routings. These cover uniform, two hot experts,
+  every token on one expert, an empty rank, empty experts, and 512 / 1024 / 2048 tokens. Router and mapping
+  132 -> 79 us a layer at 1024, 183 -> 108 at 2048 (about -2.5 / -3.6 ms a prefill).
+- End to end, node 59, customer settings, one server at a time, first token at 1 stream (12 requests a run, medians):
+
+  | run | chat | moderation | image |
+  |---|---|---|---|
+  | controls (4) | 76.8 / 77.3 / 76.0 / 76.3 | 58.8 / 59.3 / 59.0 / 58.9 | 85.8 / 83.8 / 82.8 / 83.1 |
+  | candidate (3) | 72.3 / 76.8 / 70.8 | 54.3 / 57.7 / 52.4 | 77.6 / 85.2 / 76.0 |
+
+  - Median of runs: chat -4.3 ms, moderation -4.6, image -6.6.
+  - A fourth candidate run (79.3 / 64.7 / 88.6) is left out: its moderation end to end rose 126 -> 158 ms. That
+    slowed decode too, which the change does not touch, while another pod started on the node.
+  - Host trace, traced pair, prefill launch to result: chat 67.9 -> 64.0 ms, moderation 52.3 -> 47.4, image
+    66.5 -> 61.9.
+- Gates on every candidate and control: image gate identical (3 cold runs and the cached prefix), 4/4 greedy text
+  answers identical, 13/13 forced tool calls identical.
+- **Win** over the 3 ms line on moderation and image, and over 2 ms on chat. Merged into fork vision 3cdb82c with
+  the flag default off. It is listed, commented, in the qwen3-vl job yaml (cbff270).
+- Left: flash attention for fresh prefills (above), and the router's XLA top-k and affinities (~10 us a layer).
+  These could move into the kernel, but the fp32 sum order of the top-8 weights would have to match XLA's to stay
+  byte-equal.
+- Logs in /tmp/trf/joblogs/q3vl-pfar-logs (microbench and profile logs; b/ has the A/B: ab_*, ttft_*, gate_*,
+  tr_mapd and tr_ctld host traces) and /tmp/trf/joblogs/q3vl-pfar-scripts (pfar_bench.py, map_test.py, pq_own.py,
+  pf_dev.py, pod_b.yaml, seq_ab.sh).
