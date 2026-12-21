@@ -112,10 +112,23 @@ class _HwdgeNisa:
         return getattr(self._nisa, name)
 
     def dma_copy(self, *args, **kwargs):
+        if self.active and _no_weights():
+            self.calls += 1
+            return None
         if self.active and kwargs.get("dge_mode") is None:
             kwargs["dge_mode"] = self._nisa.dge_mode.hwdge
             self.calls += 1
         return self._nisa.dma_copy(*args, **kwargs)
+
+
+# SGLANG_NEURON_MOE_HYBRID_NO_WEIGHTS=1: measurement only, wrong output. The expert weight loads are not issued, so a
+# block's time without its weight stream bounds what any weight-load change can save.
+HYBRID_NO_WEIGHTS_ENV = "SGLANG_NEURON_MOE_HYBRID_NO_WEIGHTS"
+
+
+def _no_weights() -> bool:
+    import os
+    return os.environ.get(HYBRID_NO_WEIGHTS_ENV, "0") == "1"
 
 
 @contextlib.contextmanager
