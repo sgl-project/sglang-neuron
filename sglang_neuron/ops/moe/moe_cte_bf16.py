@@ -131,6 +131,68 @@ def _no_weights() -> bool:
     return os.environ.get(HYBRID_NO_WEIGHTS_ENV, "0") == "1"
 
 
+# SGLANG_NEURON_MOE_HYBRID_GU_CONTIG=1 (opt-in, needs SGLANG_NEURON_MOE_HYBRID_HWDGE=1): the prefill experts' gate/up
+# weights are stored so that each core's SBUF partition reads one contiguous run per H group. The library loads one
+# expert's gate/up shard as 16 DMAs of [128 H rows, 2, I / 2]: a 768-byte run per partition and per gate/up at I 768,
+# which the DMA engines move at ~290 GB/s a core (4.7 MB of weights a block from 7 to 23 us, 768-byte packets). Here
+# [E, H, 2, I] is stored as [E, core, partition, H tile, 2, I / 2] (gate_up_to_contig; same shape [E, H, 2, I] to the
+# kernel), and the loader issues one DMA per 512-row H group with a 6 KiB run per partition. Exact: the same bytes
+# land in the same SBUF tiles.
+HYBRID_GU_CONTIG_ENV = "SGLANG_NEURON_MOE_HYBRID_GU_CONTIG"
+_P = 128
+
+
+def gu_contig() -> bool:
+    import os
+    return os.environ.get(HYBRID_GU_CONTIG_ENV, "0") == "1"
+
+
+def gate_up_to_contig(w: Tensor, shards: int = 2) -> Tensor:
+    """[E, H, 2, I] -> the same shape holding [E, shard, p, H / 128, 2, I / shards] (row h = 128 * tile + p)."""
+    e, h, two, i = w.shape
+    v = w.reshape(e, h // _P, _P, two, shards, i // shards)                 # e, tile, p, g, s, i
+    return v.permute(0, 4, 2, 1, 3, 5).contiguous().reshape(e, h, two, i)
+
+
+def gate_up_from_contig(w: Tensor, shards: int = 2) -> Tensor:
+    """gate_up_to_contig's inverse."""
+    e, h, two, i = w.shape
+    v = w.reshape(e, shards, _P, h // _P, two, i // shards)                 # e, s, p, tile, g, i
+    return v.permute(0, 3, 2, 4, 1, 5).contiguous().reshape(e, h, two, i)
+
+
+def _contig_gate_up_load(gate_or_up, gate_up_proj_weight, block_expert, cfg, num_shards, shard_id, load_dst=None):
+    """load_gate_up_proj_weights_shard_intermediate for the gate_up_to_contig layout (fused gate/up load only): one
+    hardware-DGE DMA per 512-row H group, [128, 4 * 2 * I_shard] with one contiguous run per partition."""
+    import nki.isa as nisa
+    from nkilib.core.moe.moe_cte import bwmm_shard_on_I as lib
+    from nkilib.core.utils.kernel_assert import kernel_assert
+
+    kernel_assert(cfg.fuse_gate_and_up_load and gate_or_up == 0, "contiguous gate/up needs the fused gate/up load")
+    _, H, _, I = gate_up_proj_weight.shape
+    Is = I // num_shards
+    h_inner = lib.PSUM_SIZE // lib.TILE_SIZE
+    h_outer = lib.div_ceil(H, lib.PSUM_SIZE)
+    kernel_assert(lib.TILE_SIZE == _P and H % lib.PSUM_SIZE == 0, f"contiguous gate/up needs H % 512 == 0, got {H}")
+    tiles = H // _P
+    run = h_inner * 2 * Is                                                  # elements a partition per H group
+    if load_dst is None:
+        load_dst = [nl.ndarray((_P, h_inner, 2, Is), dtype=cfg.weight_dtype, buffer=nl.sbuf) for _ in range(h_outer)]
+    for h_i in range(h_outer):
+        nisa.dma_copy(
+            dst=load_dst[h_i].reshape((_P, run)),
+            src=gate_up_proj_weight.ap(
+                pattern=[[tiles * 2 * Is, _P], [1, run]],
+                offset=shard_id * (_P * tiles * 2 * Is) + h_i * run,
+                scalar_offset=block_expert,
+                indirect_dim=0,
+            ),
+            oob_mode=nisa.oob_mode.error,
+            dge_mode=nisa.dge_mode.hwdge,
+        )
+    return load_dst
+
+
 @contextlib.contextmanager
 def hybrid_weight_hwdge(mod=None):
     """While the hybrid kernel traces: its two weight-load functions issue their dma_copy on hardware DGE. ``mod``:
@@ -160,13 +222,21 @@ def hybrid_weight_hwdge(mod=None):
     mod.nisa = proxy
     for name, fn in originals.items():
         setattr(mod, name, scoped(fn))
+    if gu_contig():
+        if hasattr(mod, "_b128_prefetched"):
+            # the 128-token copy's loader keeps its prefetched-tiles check and loads through this
+            mod._gup_contig_loader = _contig_gate_up_load
+        else:
+            mod.load_gate_up_proj_weights_shard_intermediate = _contig_gate_up_load
     try:
         yield
     finally:
         mod.nisa = nisa
         for name, fn in originals.items():
             setattr(mod, name, fn)
-        print(f"MoE hybrid hwdge traced: {proxy.calls} weight dma_copy -> hwdge", file=sys.stderr, flush=True)
+        mod._gup_contig_loader = None
+        print(f"MoE hybrid hwdge traced: {proxy.calls} weight dma_copy -> hwdge, gate/up contiguous {int(gu_contig())}",
+              file=sys.stderr, flush=True)
 
 
 @nki.jit(mode="trace")
@@ -245,6 +315,8 @@ def moe_experts_hybrid(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affinit
     0.4% against moe_experts_blockwise on random routing)."""
     if not can_run_kernel(hidden):
         # the torch path's blocks are BLOCK_SIZE rows
+        if gu_contig():
+            gate_up = gate_up_from_contig(gate_up)
         return moe_experts_blockwise(hidden, gate_up=gate_up, down=down, affinities=affinities, top_k=top_k,
                                      padding_mask=padding_mask)
     tokens = hidden.shape[0]

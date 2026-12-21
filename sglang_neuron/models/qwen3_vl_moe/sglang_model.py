@@ -261,9 +261,13 @@ class FusedExpertsMoE(SparseMoE):
         mine = slice(lo, lo + self.ep_local)
         self.gate_up_ep = nn.Parameter(torch.empty(self.ep_local, hidden, 2, intermediate, dtype=DTYPE))
         self.down_ep = nn.Parameter(torch.empty(self.ep_local, intermediate, hidden, dtype=DTYPE))
-        # [E, H, 2I] -> [E / TP, H, 2, I]; [E, I, H] -> [E / TP, I, H]
-        set_weight_loader(self.gate_up_ep, SafetensorsWeightLoader(transform=lambda sl, rank: torch.stack(
-            [sl[0][mine, :, :intermediate], sl[0][mine, :, intermediate:]], dim=2)))
+        # [E, H, 2I] -> [E / TP, H, 2, I]; [E, I, H] -> [E / TP, I, H]. SGLANG_NEURON_MOE_HYBRID_GU_CONTIG=1 stores the
+        # gate/up in the kernel's contiguous per-core layout (ops/moe/moe_cte_bf16.gate_up_to_contig)
+        from sglang_neuron.ops.moe.moe_cte_bf16 import gate_up_to_contig, gu_contig
+
+        relayout = gate_up_to_contig if gu_contig() else (lambda w: w)
+        set_weight_loader(self.gate_up_ep, SafetensorsWeightLoader(transform=lambda sl, rank: relayout(torch.stack(
+            [sl[0][mine, :, :intermediate], sl[0][mine, :, intermediate:]], dim=2))))
         set_weight_loader(self.down_ep, SafetensorsWeightLoader(transform=lambda sl, rank: sl[0][mine]))
 
     def _ep_prefill_forward(self, x, real):

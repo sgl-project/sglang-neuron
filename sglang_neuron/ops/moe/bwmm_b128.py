@@ -157,7 +157,8 @@ def _install(mod):
     def gup_load(gate_or_up, gate_up_proj_weight, block_expert, cfg, num_shards, shard_id, load_dst=None):
         if "gup" in prefetched:
             return prefetched["gup"]
-        return original_gup_load(gate_or_up, gate_up_proj_weight, block_expert, cfg, num_shards, shard_id, load_dst)
+        base = getattr(mod, "_gup_contig_loader", None) or original_gup_load
+        return base(gate_or_up, gate_up_proj_weight, block_expert, cfg, num_shards, shard_id, load_dst)
 
     mod.load_gate_up_proj_weights_shard_intermediate = gup_load
     mod._b128_prefetched = prefetched
