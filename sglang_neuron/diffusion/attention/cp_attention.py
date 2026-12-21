@@ -4,7 +4,7 @@
 import nki
 import nki.language as nl
 import torch
-from nkilib.core.attention.attention_cte import attention_cte
+from nkilib.core.attention.attention_cte import _attention_cte, attention_cte
 from nkilib.core.output_projection.output_projection_cte import output_projection_cte
 from nkilib.core.utils.common_types import QuantizationType
 
@@ -46,6 +46,29 @@ def _attention_kernel(q, k, v):
 # precompile package that attribute comes back as _Missing and the guard fails. Launches at the
 # configured LNC, 1 or 2.
 _attention_launch = wrap_nki_kernel(_attention_kernel, supported_lnc=(1, 2))
+
+
+
+@nki.jit
+def _attention_used_kernel(q, k, v, used):
+    """:func:`_attention_kernel` over the first ``used`` keys only (``used``: ``[1]`` int32, a runtime value)."""
+    return _attention_cte(
+        q=q,
+        k=k,
+        v=v,
+        scale=1.0,
+        causal_mask=False,
+        tp_q=True,
+        tp_k=True,
+        tp_out=True,
+        cache_softmax=False,
+        softmax_dtype=nl.float32,
+        mm_out_dtype=nl.float32,
+        kv_used_len=used,
+    )
+
+
+_attention_used_launch = wrap_nki_kernel(_attention_used_kernel, supported_lnc=(1, 2))
 
 
 MAX_O_PROJ_HEADS = 17
@@ -179,6 +202,34 @@ def _torch_attention(query, key, value, scale):
     scores = torch.matmul(query.float() * scale, key.float().transpose(-2, -1))
     attn = torch.softmax(scores, dim=-1)
     return torch.matmul(attn, value.float()).to(query.dtype)
+
+
+def _zero_key_rows(key):
+    """``[..., S_k]`` True where a key row is exactly zero."""
+    return key.abs().amax(-1) == 0
+
+
+def nki_attention_trailing_zero_keys_masked(query, key, value, scale, tail):
+    """:func:`nki_attention` without the key rows that are exactly zero among the last ``tail`` (a padded caption's
+    padding, ``vidu_s3.caption_pad``, which puts the caption last).
+
+    The kernel attends the first ``S_k - zeros`` keys (``kv_used_len``, a runtime length), so the padding is masked
+    as if absent; a call without trailing zero keys attends them all.
+    """
+    B, N, S_q, D = query.shape
+    S_k = key.shape[2]
+    rows = key[0, 0, max(S_k - tail, 0):]  # every head and batch row pads the same keys
+    used = S_k - _zero_key_rows(rows).sum(dtype=torch.int32)
+    if not _can_use_attention_kernel(query, key, value):
+        scores = torch.matmul(query.float() * scale, key.float().transpose(-2, -1))
+        visible = torch.arange(S_k, device=key.device) < used
+        scores = scores.masked_fill(~visible, float("-inf"))
+        out = torch.matmul(torch.softmax(scores, dim=-1), value.float()).to(query.dtype)
+        return out.transpose(2, 3).contiguous()
+    q_3d = (query.reshape(B * N, S_q, D) * scale).contiguous()
+    k_3d = key.reshape(B * N, S_k, D).contiguous()
+    v_3d = value.reshape(B * N, S_k, D).contiguous()
+    return _attention_used_launch(q_3d, k_3d, v_3d, used.reshape(1)).reshape(B, N, D, S_q)
 
 
 def nki_attention(query, key, value, scale):

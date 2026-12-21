@@ -524,10 +524,24 @@ def register_shard_replica_groups(ctx: SpatialShardContext, group) -> None:
     """
     from sglang_neuron.diffusion.neuron_api import register_process_group_replica_groups
 
-    register_process_group_replica_groups(group.group_name, [list(range(ctx.world))])
+    register_process_group_replica_groups(
+        group.group_name, _grid_blocks(group, ctx.world) or [list(range(ctx.world))]
+    )
     for sub, partition in ((ctx.row_group, ctx.row_partition), (ctx.col_group, ctx.col_partition)):
         if sub is not None:
             register_process_group_replica_groups(sub.group_name, [list(p) for p in partition])
+
+
+def _grid_blocks(group, size: int) -> list[list[int]] | None:
+    """The world's blocks of ``size`` consecutive ranks when ``group`` is one of them and the world has several
+    (a pipeline with one grid per block); otherwise None."""
+    import torch.distributed as dist
+
+    world = dist.get_world_size()
+    ranks = sorted(dist.get_process_group_ranks(group))
+    if world == size or world % size or ranks != list(range(ranks[0], ranks[0] + size)) or ranks[0] % size:
+        return None
+    return [list(range(start, start + size)) for start in range(0, world, size)]
 
 
 class ShardedWanDecoderFrame(torch.nn.Module):
