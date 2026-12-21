@@ -123,6 +123,8 @@ KNOBS: dict = {
     "SGLANG_NEURON_CC_EXTRA_PREFILL": DEBUG,
     # the prefill MoE hybrid kernel's weight loads on hardware DGE (ops/moe/moe_cte_bf16.hybrid_weight_hwdge)
     "SGLANG_NEURON_MOE_HYBRID_HWDGE": DEBUG,
+    # the prefill MoE token-to-block mapping in one NKI kernel (ops/moe/block_map)
+    "SGLANG_NEURON_MOE_BLOCK_MAP": DEBUG,
     # the prior-KV segment tile of a prefill bucket that is not a supported tile (graph_runner.prefill_kv_tile)
     "SGLANG_NEURON_PREFILL_KV_TILE": DEBUG,
     "SGLANG_NEURON_DECODE_CONTEXTS": DEBUG,
