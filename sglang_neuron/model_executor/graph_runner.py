@@ -1316,6 +1316,17 @@ class NeuronModelRuntime:
         entries = [GrammarRow(row=i, grammar=g) for i, g in enumerate(grammars)
                    if g and not g.finished and not g.is_terminated()]
         if entries:
+            from sglang_neuron import grammar_rows
+
+            if grammar_rows.enabled():
+                # SGLANG_NEURON_DEVICE_GRAMMAR_ROW_SPLIT=1: the host's TP ranks fill the rows together
+                shared = getattr(self, "_grammar_rows", None)
+                if shared is None:
+                    shared = self._grammar_rows = grammar_rows.SharedGrammarRows(
+                        self.tp_group.cpu_group, self.tp_rank, self.tp_size,
+                        max(64, int(self.buckets.num_seqs_buckets[-1])), int(mask.shape[1]))
+                md.grammar_bitmask = shared.fill(first, entries, rows)
+                return
             first.fill_vocab_mask_batched(entries, mask)
             md.grammar_bitmask = mask
 
