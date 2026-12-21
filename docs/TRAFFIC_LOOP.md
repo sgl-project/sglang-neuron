@@ -2535,3 +2535,42 @@ Normal server, greedy, 6.4 in flight, 67 waited:
 - Note: the pod shared node -22 with other jobs.
 - In the qwen3-vl job yaml the flag is listed, commented, under the device-grammar customer settings.
 - Logs in /tmp/trf/joblogs/q3vl-gws-logs (run_*, gate_*, tv_*, chk*, replay*, mask_chk, scripts/).
+
+### 2026-12-21: prefill expert load balance across ranks measured; placement, replication and packing closed
+
+- Question: the EP prefill gives each rank 8 whole experts, and the busiest rank sets each layer's time. Is the loss
+  to uneven routing worth a fix?
+- Routing, measured: Hugging Face Qwen3-VL-MoE on the pod's CPU (bf16, 8 threads), each MoE layer routed as the
+  device does it (fp32 softmax, top-8). Prompts as the benches send them: chat 1233 tokens, moderation 533, image chat
+  1139; 3 of each, which route almost the same (the bench filler repeats).
+  - Chat: the hottest expert gets a median 605 tokens a layer (up to 1026 of 1233); 17 experts get none. The busiest
+    rank has 2.0x the mean rank's tokens. Moderation 1.9x, image 1.8x.
+  - Blocks a layer (an expert's tokens in 256-token blocks): chat 121.6 in all, 7.60 per rank on average, 10.29 on the
+    busiest rank. Moderation 6.65 / 8.15, image 8.11 / 9.54. Rank 0 sits at the mean (7.54 at chat).
+- Per-rank timing: the hybrid expert kernel on one core with each rank's measured token counts, all 48 layers x 16
+  ranks (one graph per bucket, the loop runs only filled blocks).
+  - Cost: 38.8-40.2 us a block. Token count adds almost nothing (0.015 us a token).
+  - Busiest rank minus mean, summed over 48 layers: chat 6.3 ms, moderation 3.3, image 3.1. The block model gives 5.1 /
+    2.9 / 2.7; the timing run's max of 16 noisy samples reads high.
+  - Check against serving: the block model predicts rank 0's wait for the slowest rank at ~109 us a layer at 2048
+    (measured 115) and ~58 at 1024 (measured 42). It also predicts the refuted 128-token blocks at +2.6 ms (2048) and
+    -1.3 ms (1024); serving measured +2.6 and -1.7.
+- What a fix can remove. No layout can beat the block floor: at least ceil(blocks / 16) on the busiest rank, and
+  never less than the largest expert.
+  - Best per-prompt placement (an oracle): chat -4.4 ms, moderation -2.0, image -1.6.
+  - One static placement fitted on all three kinds (8 experts a rank, greedy per layer):
+    - in the block model: chat -4.2, moderation -1.8, image -1.5;
+    - in the timing run: busiest-rank sum chat 33.8 -> 29.5 ms, moderation 26.3 -> 24.7, image 32.1 -> 32.7 (noise).
+    - Fitted without chat, it saves chat only 1.4 ms: the gain does not carry to unseen text.
+  - Replicating the hottest experts: the floor is already the rank average (chat 7.6 blocks -> 8). Splitting a hot
+    expert does not reduce the total, so it adds nothing over placement.
+  - Packing cold experts into one block: each expert still needs its own weights and matmuls, so this is the
+    128-token block idea again. 128-token blocks plus a static placement: chat -4.3, moderation -3.2, image -2.2.
+- Exactness: moving an expert to another rank changes which rank's bf16 partial carries its term before the
+  all-reduce, so no placement is byte-equal by construction.
+- **Closed, nothing built.** The loss is real (chat about 5-6 ms of busiest-rank time a prefill), but the most any
+  layout can remove is 4.4 ms on chat and 2-3 ms on moderation and image. That is under the 5 ms line with an oracle,
+  and none of it is byte-equal. The cost is in each block (~40 us against ~8 us of weight intake), not in how the
+  blocks are spread.
+- Logs in /tmp/trf/joblogs/q3vl-pfbal-logs (route.json, rankb.json, rankb.log, an_*.txt) and
+  /tmp/trf/joblogs/q3vl-pfbal-scripts (route_stats.py, rank_bench.py, an1-4.py, pod.yaml).
