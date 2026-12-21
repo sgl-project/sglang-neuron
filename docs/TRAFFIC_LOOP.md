@@ -2490,3 +2490,48 @@ Normal server, greedy, 6.4 in flight, 67 waited:
   routing.
 - Logs in /tmp/trf/joblogs/q3vl-pfk-logs (seg_ctl, seg_b128, ins_ctl, blk_bench, it_bb128) and
   /tmp/trf/joblogs/q3vl-pfk-scripts.
+
+### 2026-12-21: forced tool calls could not start their arguments with a space; fixed behind SGLANG_NEURON_TOOL_ARGS_WS=1 (q3vl-gws-ws 1655321, merged)
+
+- Cause: the host grammar, not the device. For a named tool choice SGLang (upstream main too) builds a legacy
+  structural tag: begin `<tool_call>\n{"name":"submit_report", "arguments":`, the arguments as a JSON schema (`{}`
+  when the tool is not strict), end `}\n</tool_call>`. XGrammar's JSON grammar has no whitespace before the root
+  value, so after `"arguments":` the token ` {"` is masked off. That is the model's own format and its top token.
+  - Non-strict: the any-JSON grammar still allows 314 tokens there. Greedy and sampled calls fall into `":{"` (a
+    JSON string), `{}`, or objects with wrong types.
+  - Strict: only 7 tokens are allowed there, all opening an object, so the calls stay valid.
+  - The device sampler masks with the host bitmask, so it inherits the bug. It is not the cause.
+- Fix (sglang_neuron/sglang_patches/tool_args_whitespace.py): each legacy tag is compiled as XGrammar's own
+  conversion of it, with JSON whitespace (`[ \t\n\r]*`, bounded by `--constrained-json-max-whitespace-cnt` when set)
+  before the same JSON schema. On CPU along a valid path, the masks differ only at the arguments' first token, which
+  now also allows whitespace.
+- Behind a flag (default off) because it changes already-valid calls. Strict calls now open with ` {"` and
+  continue differently: 0 of 4 streamed strict gate answers identical to control, though all are valid.
+- Customer config on one 4-chip server (device grammar, topk_topp, -O2, qwen parser). Servers ran in this order:
+  control, fix, control. Each call was checked for parsable JSON, an object, all 5 fields and the right types:
+
+  | non-strict calls with bad arguments | control 1 | fix | control 2 |
+  |---|---|---|---|
+  | 1 stream greedy / topk_topp (8 each) | 1 / 6 | 0 / 0 | 1 / 6 |
+  | 13 streams greedy / topk_topp (13 each) | 5 / 9 | 0 / 0 | 4 / 8 |
+  | total of 42 | 21 | 0 | 19 |
+
+  - Strict calls: 0 of 42 bad on every server.
+  - One call per server stopped at the 800-token limit with no tool call: fix, non-strict and strict; control 2,
+    strict. Streamed again with 1600 tokens, these were valid JSON of 316 and 1256 tokens.
+  - Streamed constrained gate, non-strict calls: 2/4 `{}` on both controls, 4/4 valid with the fix.
+- Device grammar against the host grammar: a fresh server with the fix served 16 forced calls through /generate
+  with output ids. Every token of all 16 is allowed by a CPU matcher of the same grammar. The CPU matcher's
+  allowed-token counts in TP rank 0's vocabulary shard equal the server's logged counts on all 40 logged steps.
+  The old grammar rejects all 16 at the ` {"` token.
+- Other gates with the fix, compared with control 1: image gate identical (3 cold runs, 67 tokens), plain greedy
+  text 4/4 identical, json_schema and enum answers identical. Control 2 also had 12/13 constrained answers identical
+  to control 1, the one difference being a non-strict call.
+- Forced-call speed, tok/s a stream p50 (control 1 / fix / control 2):
+  - 13 streams greedy: 76.1 / 75.8 / 76.8. 13 streams topk_topp: 87.0 / 76.8 / 75.8.
+  - Control 1's topk_topp figure is high because many of its calls collapsed to 17-18 tokens.
+  - 1 stream greedy 167.6 / 177.6 / 166.9, topk_topp 171.2 / 170.4 / 173.7.
+  - The fix does not change decode speed.
+- Note: the pod shared node -22 with other jobs.
+- In the qwen3-vl job yaml the flag is listed, commented, under the device-grammar customer settings.
+- Logs in /tmp/trf/joblogs/q3vl-gws-logs (run_*, gate_*, tv_*, chk*, replay*, mask_chk, scripts/).
