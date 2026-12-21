@@ -2000,3 +2000,87 @@ split (R4) gave no end-to-end gain before. No end-to-end A/B was run, because no
   the greedy tail (118 ms), ~3 ms more to the 115 target can come only from several host pieces together (fences,
   prepare_for_extend, input builds, about 1 ms each), or from speculative decoding at 1 stream (19 steps at ~5.1 ms
   for ~2.9 tokens each would be ~35 ms instead of 71, an estimate).
+
+### 2026-12-21: draft shape for speculative decoding by traffic kind: chain of 2 at 1 stream, chain of 1 at 13; trees and prompt lookup do not pay
+
+- Question: how many drafts, and which tree shape, should the EAGLE-3 worker (fork branch q3vl-spec-eagle3) run at
+  1, 6 and 13 streams on each traffic kind?
+- Method (fork branch q3vl-acc-shapes 42b838f, tools/spec/shape_eval.py and shape_cost.py):
+  - Target on CPU in bf16, AngelSlim EAGLE-3 head, teacher-forced on greedy outputs, as spec_accept.py.
+  - For every verify start, the draft walks the true next 5 tokens. At each depth it records the true token's rank
+    in its ranking. That scores any chain or tree offline (only nodes on the true path can be accepted).
+  - Samples:
+    - Chat and unconstrained tool calls: the 12 + 12 device samples of the earlier acceptance run.
+    - Forced tool calls (5 non-strict + 5 strict, 400 out): generated on CPU under the served structural tag
+      (`<tool_call>\n{"name":"submit_report", "arguments":` + JSON + `}\n</tool_call>`), replayed through
+      xgrammar per position.
+    - Text plus image (11 samples): COCO, ChartQA and TextVQA JPEGs at 512 px, plus a 700-token report, 216-400
+      out.
+    - Moderation (20 samples): a JSON classifier prompt over ~420 tokens of a report, 489 in, 20 out.
+  - Greedy only. The earlier sampled run (topk_topp) matched greedy within 0.03.
+  - Pod q3vl-acc-cpu (CPU only, -59). Logs in /tmp/trf/joblogs/q3vl-acc-logs.
+  - Check: chains 1 / 2 / 3 on the device tool samples give 1.556 / 1.837 / 1.960, against 1.55 / 1.83 / 1.95
+    from the earlier run.
+- Tokens a verify step, chains 1 / 2 / 3 / 4:
+  - chat 1.53 / 1.79 / 1.90 / 1.96;
+  - image 1.61 / 1.93 / 2.09 / 2.17;
+  - moderation 1.65 / 2.09 / 2.18 / 2.25;
+  - forced tool calls 1.58 / 1.87 / 2.01 / 2.08, or 1.59 / 1.89 / 2.03 / 2.11 with the grammar mask applied to the
+    draft.
+- The draft is not ranked first often enough for side branches to pay:
+  - First draft token ranked first 57.8%, second 11.3%, third 4.6%.
+  - Branches at the first position only: 2 branches 1.64-1.74, 3 branches 1.69-1.79. That is under the chain of 2
+    (1.79-2.09) at the same rows.
+  - Best trees by node budget, picked from the pooled rank paths: up to 3 nodes the best tree is the chain. At 4
+    nodes it is the chain of 3 plus a second choice at the first position: chat 2.03, image 2.23, tool calls 2.16
+    masked.
+- By output position:
+  - Flat over the output for chat, image and tool calls. Chain of 3: 1.86-2.20 at 0-15, 1.85-2.11 later.
+  - Two exceptions:
+    - The forced call's opening, with the mask: chain of 2 2.43, chain of 4 3.60 at positions 0-15.
+    - Moderation's JSON head: 2.27 at 0-15, 1.27 after.
+- Grammar:
+  - A draft the grammar forbids cannot match the true token, so raw drafts are already scored as rejected.
+  - Masking the draft's logits gains +0.01 to +0.03 tokens a step, all in the call's opening.
+  - Only 1 position per call is fully forced: the opening string can be tokenized in several ways.
+- Prompt lookup (no model; longest suffix of 4 down to 2 tokens; the latest earlier match in prompt plus output):
+  - Alone, 1 draft: chat 1.14, image 1.06, tool calls 1.15, moderation 1.21. With 1-token suffixes: 1.11-1.28.
+  - Matches 25-47% of the time. The arguments paraphrase the report rather than copy it.
+  - Alone it is at or under plain decode: 1 stream 229-262 vs 267; 13 streams 118-135 vs 124.
+  - Fallback (use the lookup when the EAGLE top-1 probability is under 0.2-0.6): within ±0.02 tokens a step.
+  - One more lookup branch beside the EAGLE chain: +0.02-0.05 tokens a step for one more row, a loss at every
+    load.
+- tok/s a stream, device-bound: tokens a step / (verify step + draft forwards).
+  - Measured verify steps (QWEN3_VL_LOWC_WIDE=1): 1x3 5.00 ms, 6x2 7.04, 6x3 8.11, 13x2 8.93, 13x3 10.53; plain
+    3.74 / 6.29 / 8.05.
+  - Draft forward 0.18 / 0.22 / 0.28 ms at 1 / 6 / 13 rows (measured).
+  - Estimates, marked *:
+    - Other row counts on one stream: the plain-decode row sweep + 0.05 ms (1x2 4.61, 1x4 5.39, 1x5 5.88).
+    - Above 16 rows: the wide kernel's microbench, 26 and 32 rows flat and +0.71 ms a step for each further group
+      of 16 rows, plus 0.065 ms a row (fit from 13x2 to 13x3): 6x4 8.50, 6x5 8.89, 13x4 12.09, 13x5 13.65.
+    - Draft forwards at other row counts are linear.
+  - Results, 1 / 6 / 13 streams, against plain 267 / 159 / 124:
+
+  | kind | chain 1 | chain 2 | chain 3 | 4-node tree |
+  |---|---|---|---|---|
+  | chat | 319* / 211 / 166 | 333 / 209 / 161 | 320* / 207* / 147* | 316* / 212* / 140* |
+  | image | 336* / 221 / 175 | 359 / 225 / 174 | 353* / 229* / 162* | 347* / 233* / 154* |
+  | moderation | 345* / 228 / 179 | 390 / 244 / 188 | 368* / 238* / 169* | 342* / 230* / 152* |
+  | forced tool calls, masked draft | 331* / 218 / 172 | 353 / 221 / 171 | 342* / 222* / 157* | 337* / 226* / 149* |
+
+- **Best shape by load (same on every kind):**
+  - 1 stream: the chain of 2 (3 rows), 333-390 tok/s from measured costs. That clears 285.
+  - 6 streams: the chain of 1 or 2 (measured, within 1-2% of each other). The chain of 2 is ahead on image and
+    moderation (+2% / +7%), within 1% on tool calls. The 4-node tree is +1-3% on estimated costs only, inside
+    the estimate's error, and not worth building first.
+  - 13 streams: the chain of 1 (2 rows), 166-179. The chain of 2 is -1..-3% on chat and tool calls and +5% on
+    moderation.
+  - So the worker needs chains of 1 and 2 picked by batch size: 2 up to about 6 streams, 1 above. Mask the draft
+    with the grammar on forced calls (+1%). No trees, and no prompt-lookup draft or fallback.
+- Moderation at 1 stream (estimate): 19 decode steps of 3.74 ms (71 ms) become ~9.1 verify steps of 5.36 ms
+  (~49 ms), about -22 ms end to end (normal server 126 -> ~104 ms, under the 115 target).
+- Side finding: non-strict forced calls under this grammar cannot start the arguments with a space (the model's
+  preferred ` {"`). In 1 of 12 CPU runs, greedy produced the string `":{"` as the arguments (18 tokens). The
+  device gate dump has 2 of 4 forced calls with `{}` arguments (17 tokens). Strict calls are not affected.
+- Not covered: the worker's host time a step, and the host cost of the grammar for k + 1 positions (today's
+  forced calls run 166 / 110 / 93 tok/s against 267 / 159 / 124 for chat, from host grammar time).
