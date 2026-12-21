@@ -339,8 +339,18 @@ def _pipelined(mod):
         conditions_sbuf = nl.ndarray((1, conditions.shape[0]), buffer=nl.sbuf, dtype=nl.int32)
         nisa.dma_copy(dst=conditions_sbuf, src=conditions.reshape((1, conditions.shape[0])))
         nisa.tensor_reduce(dst=cond_sbuf, data=conditions_sbuf, op=nl.add, axis=1)
+        unroll2 = os.environ.get("SGLANG_NEURON_MOE_B128_UNROLL2", "0") == "1"
         cond_reg = nisa.register_alloc()
-        nisa.register_load(cond_reg, cond_sbuf)
+        if unroll2:
+            # the loop runs ceil(filled / 2) iterations of two blocks; the second runs while block_idx < filled
+            # the filled blocks come first, so ceil(filled / 2) is the count of filled blocks at even positions
+            L = conditions.shape[0]
+            pairs = nl.ndarray((1, 1), buffer=nl.sbuf, dtype=nl.int32)
+            nisa.tensor_reduce(dst=pairs, data=conditions_sbuf.ap(pattern=[[L, 1], [2, (L + 1) // 2]], offset=0),
+                               op=nl.add, axis=1)
+            nisa.register_load(cond_reg, pairs)
+        else:
+            nisa.register_load(cond_reg, cond_sbuf)
         block_idx = nl.ndarray((1, 1), buffer=nl.sbuf, dtype=nl.int32)
         nisa.memset(block_idx, value=0)
         next_idx = nl.ndarray((1, 1), buffer=nl.sbuf, dtype=nl.int32)
@@ -429,14 +439,13 @@ def _pipelined(mod):
                 nisa.core_barrier(output, (0, 1))
             nisa.tensor_scalar(dst=block_idx, data=block_idx, op0=nl.add, operand0=1)
 
-        # SGLANG_NEURON_MOE_B128_UNROLL2=1: two blocks a loop iteration (the caller's conditions count block pairs and
-        # the mapping carries the empty blocks an odd count needs). The loop's back-edge drains every queue, so a
+        # SGLANG_NEURON_MOE_B128_UNROLL2=1: two blocks a loop iteration. The loop's back-edge drains every queue, so a
         # block's exchange, store and next-block loads overlap only work inside the same iteration
-        unroll2 = os.environ.get("SGLANG_NEURON_MOE_B128_UNROLL2", "0") == "1"
-
         def body(i):
             one_block()
             if unroll2:
+                # always run: a 0/1-trip loop around it drains like a back-edge (39 us a block, no overlap left), so an
+                # odd count's last iteration runs one empty block (the mapping carries it; it loads and stores nothing)
                 one_block()
 
         nl.fori_loop(0, cond_reg, body)
