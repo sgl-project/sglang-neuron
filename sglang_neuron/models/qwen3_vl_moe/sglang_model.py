@@ -72,6 +72,8 @@ LOWC_ENV = "QWEN3_VL_MOE_LOWC_DECODE"
 LOWC_MIN_ENV = "QWEN3_VL_MOE_LOWC_MIN_TOKENS"
 # QWEN3_VL_MOE_LOWC_MAX_TOKENS (default 16): the largest decode bucket that runs moe_lowc_bf16; larger buckets keep
 # moe_block_tkg (e.g. 8: a 13-row bucket on moe_block_tkg, the 1- to 8-row buckets on moe_lowc)
+# QWEN3_VL_LOWC_WIDE=1 (opt-in, read by moe_lowc_bf16 too): buckets of 17 to 64 rows run moe_lowc_bf16's wide layout
+# (MAX_TOKENS' default becomes 64)
 LOWC_MAX_ENV = "QWEN3_VL_MOE_LOWC_MAX_TOKENS"
 # opt-in on top of it: the 1-token bucket runs moe_lowc_t1 (same weights; laid out for one token)
 LOWC_T1_ENV = "QWEN3_VL_MOE_LOWC_T1"
@@ -385,7 +387,10 @@ class FusedBlockMoE(FusedExpertsMoE):
         from sglang_neuron.models.qwen3_vl_moe import selective
         from sglang_neuron.parallel import collectives as neuron_collectives
 
-        if self.lowc and int(os.environ.get(LOWC_MIN_ENV, "8")) <= x.shape[0] <= min(16, int(os.environ.get(LOWC_MAX_ENV, "16"))) \
+        # QWEN3_VL_LOWC_WIDE=1 (moe_lowc_bf16's wide layout): buckets up to 64 rows (LOWC_MAX's default 64)
+        wide = os.environ.get("QWEN3_VL_LOWC_WIDE", "0") == "1"
+        top = 64 if wide else 16
+        if self.lowc and int(os.environ.get(LOWC_MIN_ENV, "8")) <= x.shape[0] <= min(top, int(os.environ.get(LOWC_MAX_ENV, str(top)))) \
                 and self.top_k == 8 \
                 and self.norm_topk_prob:
             from sglang_neuron.backend.stack import wrap_nki
