@@ -2993,3 +2993,115 @@ End to end, one normal 4-chip server (customer config, TP16 LNC2, node -72): con
   all-gather and the launch. Another 3% needs a top-k that keeps the rotational tie order, which no
   index-ordered kernel does.
 - Logs in /tmp/trf/joblogs/q3vl-sf-logs (servers, runs, gate dumps) and q3vl-sf-scripts.
+
+### 2026-12-21: where a moderation call's time goes under the customer mix; short-request scheduling (q3vl-modmix-short)
+
+- Question: under the mixed replay (219d8bd: Poisson 1.955 requests/s, chat 40 / image 20 / tool 20 / moderation 20,
+  ~6 in flight, cap 13), a moderation call takes 259-267 ms at p50. Split it into measured parts, find the largest
+  movable one and test it. Kill line: moderation p50 -20% under the mix, chat decode and first token p50 within 3%.
+- Layout: normal server, one 4-device pod on -9 (q3vl-modmix-n). Split serving, prefill and decode pods of 4 devices
+  on -72 (q3vl-modmix-p, -d), the full stack (prefill first token, grammar row split on the decode, QWEN3_VL_LOWC_WIDE,
+  greedy tail on both). Split control = that stack plus the merged short-request path (SGLANG_NEURON_PD_PREFILL_LOCAL=1,
+  balancer `--local-max-tokens 32`, b9aa05b). Plugin q3vl-modmix-short 5119991 / 5a16782 (vision 6a811f0 plus the
+  two flags below, off in every control), caches copied from 09ed50d / c1e9a31 and re-stamped. Greedy, the same
+  driver, rate and arrival seed as 219d8bd. Every request is tagged for QWEN3_VL_TFT_TRACE and TP0's host trace,
+  and the client stamps every chunk. The traces cost ~1% (normal p50 270 against 264-267 untraced).
+- How the parts add up: each batch owns the wall time from the previous batch's result to its own result on TP0
+  (a prefill shows in the decode step after it, which waits for it). The parts partition arrival to end of stream,
+  so they add up exactly. The step count checks it: 20.0 a call (the first token, then 19).
+
+Normal server, 238 calls, 600 s (ms, mean / p50 / p90; e2e 270 at p50):
+
+| part | mean | p50 | p90 |
+|---|---|---|---|
+| wait for a slot (cap 13) | 27.4 | 0.2 | 0.3 |
+| client to scheduler | 13.4 | 9.0 | 16.3 |
+| wait behind other prefills / other queue | 0.6 / 1.3 | 0 / 1.2 | 0 / 1.5 |
+| own prefill to first token | 54.8 | 52.7 | 54.4 |
+| 20 decode steps at the batch's rows | 188.0 | 201.4 | 215.1 |
+| decode stalled by other prefills | 29.5 | 0 | 114.3 |
+| stream end | 0.1 | 0.1 | 0.1 |
+
+- The decode steps are the bulk: 10 ms a step. The call decodes beside 5-13 other rows. Step p50 by rows, server-wide:
+  1: 3.8, 2: 5.0, 3: 5.3, 4: 7.6, 5: 8.8, 6: 8.9, 7: 9.5, 8-13: 10.5-10.8 ms (8-12 pad to the 13-row graph;
+  the grammar rows of tool calls lengthen every step from 4 rows up). Alone, a step is 3.76 ms.
+- Prefill stalls: 84 of 238 calls are hit (0.53 prefills a call). They cost 29.5 ms on average but 0 at p50, so
+  they set p90, not p50.
+- Client to scheduler: 9.0 ms against 3.5 alone. HTTP, template and tokenize take 2.5 ms. Handing the request to
+  the scheduler takes 6.4 ms p50 (0.7 alone): the scheduler takes in requests only between its steps, and a step is
+  ~10 ms (55 ms for a prefill). Its own prefill does not wait for others in practice (queue 1.9 ms mean).
+
+Split serving with the short-request path, 238 calls, 600 s (e2e 136 at p50, p90 275):
+- 196 calls (82%) ran whole on the prefill. Their parts at p50: client to scheduler 5.4, queue 1.6, prefill to
+  first token 54.4, 20 one-row decode steps 73.2 (3.7 ms a step), end 0.1. Total 135.
+- 42 calls (18%) arrived while a prefill was outstanding and took the split path, at 284 ms p50. Their parts: queue
+  behind other prefills 8.1, prefill to first token 61.0, hand-off 7.7, 20 decode steps at 2-6 rows 182.0. These calls
+  are the p90.
+- Split before the short-request path (219d8bd): 261 ms p50. Merging that path is what moved split p50 (-48%).
+
+- Largest movable parts. Decode steps at the batch's rows are not movable by scheduling on one server: a short call
+  must step with every running row, or slow them all down. Prefill stalls (normal, 29.5 ms mean) and the 18% split
+  fallbacks (split) both move p90 only. Priority for short prefills has nothing to take: queue 0.6 ms (normal),
+  1.6 (split). Two changes, opt-in, default off:
+  - Normal server: SGLANG_NEURON_SHORT_FIRST=32 puts requests with max_new_tokens <= 32 first in the waiting queue.
+    SGLANG_NEURON_SHORT_HOLD_MS=200 holds a long prefill back while a short request decodes, for at most 200 ms a
+    stretch, and never for a waiting short request or a chunked prefill
+    (sglang_patches/short_request_first.py).
+  - Split: balancer `--local-max-outstanding 1` sends a short request to the prefill alone when at most one prefill
+    or local run is outstanding, not only when none is. It then waits there behind that one, instead of taking
+    the hand-off and a 6-row decode.
+
+A/B, 300 s runs, control and candidate alternated in the same pods (the 600 s control cut to its first 300 s
+counted as control 1). Cells p50 / p90:
+
+| run | mod e2e ms | chat first token ms | chat tok/s | tool tok/s |
+|---|---|---|---|---|
+| split control 1 / 2 / 3 | 135/273, 135/291, 136/289 | 84/116, 84/114, 84/119 | 116.9, 117.3, 119.0 | 114.7, 111.0, 111.4 |
+| split local-max-outstanding 1, runs 1 / 2 | 134/157, 134/163 | 84/123, 85/123 | 123.0, 121.1 | 115.0, 114.0 |
+| normal control 1 / 2 / 3 | 270/377, 267/327, 277/350 | 80/117, 79/109, 83/115 | 89.0, 96.8, 90.0 | 87.5, 93.9, 88.6 |
+| normal short first + hold, runs 1 / 2 | 265/314, 265/321 | 81/134, 81/133 | 94.1, 92.3 | 89.9, 90.4 |
+
+- Split, local-max-outstanding 1: 110 of 111 short requests ran local, against 91-92 in the controls.
+  - Moderation p50 -1%. Below the 20% line: p50 calls were already local.
+  - Moderation p90 -44% (160 against 273-291 ms). p99 223-231 against 352-362.
+  - Chat decode +3-4% at p50 (fewer rows on the decode server), first token p50 +0-1 ms, chat first token p90
+    +4-9 ms.
+  - Split of its calls at p50: queue behind other prefills 1.6 (p90 8.6-9.9), prefill 54.0, local decode 72.0;
+    total 134; p90 171.
+  - Gates through the candidate balancer, compared with the control balancer: image 3 cold runs identical,
+    text 4/4, constrained 13/13.
+  - Moderation sent alone and right behind a chat prefill: 8/8 identical on the repeat. On the first pass, the first
+    two answers sent alone (the control's path) differed from every later answer of the same prompts. That is a
+    cold-start difference on the local path, not this change's waiting path.
+- Normal, short first + hold:
+  - Moderation p50 -1..4% (265, 265 against 267-277). p90 -2..17% (314-321 against 327-377).
+  - Chat first token p90 +15-22% (133-134 against 109-117), images 128-159 against 98-100: a long prefill waits
+    up to 200 ms behind a short call.
+  - Decode inside control noise (89.0-96.8). Image gate and text 4/4 identical.
+  - Constrained answers on each fresh start: candidate run 1 13/13 identical to controls 2 and 3. Candidate run 2
+    11/13 against them, which fails the gate. The reference control, taken on the long-running server, differs
+    from every fresh start by 1 of 13.
+- **Refuted under the kill line.** Neither change moves moderation p50 20%: at p50 the call meets no prefill stall,
+  no queue and no hand-off.
+  - The split balancer change is a clean tail win (p90 -44%, chat decode +3%, gates pass) and is left on fork
+    branch q3vl-modmix-short 5a16782, not merged.
+  - The normal-server hold costs chat first-token p90 for a p90-only gain; not worth it.
+- What is left to 115 ms at p50:
+  - Split (134 ms): prefill 54 (the moderation prefill bucket, another helper's work), 20 local steps at 3.6 ms
+    (sampler tail, speculative decoding), intake ~5.
+  - Normal (265-270 ms): the 20 steps at 5-13 rows (~200 ms). Only fewer rows beside the call (the split path) or
+    cheaper grammar rows move them.
+- The ~10 s slow stretch in the 219d8bd split greedy run (35-55 tok/s a stream, 13 rows):
+  - What the old logs show: the decode logged 40 steps a line about once a second at 13 rows, i.e. ~25 ms a step
+    against ~11 normally, from 18:30:20 to 18:30:35 UTC.
+  - It was not a recompile (no new graph), not an error and not a retraction.
+  - The burst's KV transfers ran at 2.0-2.1 GB/s a rank against 4.1 in the rest of the run, with prefill forward
+    durations of 100-122 ms against ~80. So the prefill and the decode slowed together.
+  - That run's pods were on -9, which also hosts another session's 8-device training job.
+  - The same arrival sequence on -72 (this run, burst at 376-392 s) kept every stream at 104+ tok/s (normal server
+    on -9: 81+).
+  - Not reproduced: a node-level stall on -9 that hit both servers at once, not a property of the arrival burst.
+    The short-request path also changes what the decode carries in that burst, so this is not a clean repeat.
+- Logs: /tmp/trf/joblogs/q3vl-modmix-logs (replay JSON with per-chunk stamps, TP0 host and tft traces of the traced
+  controls, split joins), scripts in q3vl-modmix-scripts (mix_replay.py with rids and stamps, modsplit.py,
+  abtable.py, localwait_gate.py, start/stop/sequence scripts).
