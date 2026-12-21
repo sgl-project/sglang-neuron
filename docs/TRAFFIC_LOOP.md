@@ -3150,3 +3150,53 @@ counted as control 1). Cells p50 / p90:
   per-chunk stamps, a fixed prompt set and an image burst option, stall_scan.py (gaps over 1 s and slow seconds),
   ht_steps.py (per-second decode steps from the host trace) and hostmon.py (node-wide load, CPU busy, CPU pressure,
   disk writes and EFA counters a second, with our processes' CPU and involuntary switches).
+
+### 2026-12-21: packed prefill for bursts (SGLANG_NEURON_PREFILL_PACK, q3vl-pack-a cca477d): -23% text, -18% image, not byte-equal
+
+- Question: when 13 requests arrive together, can several of them share one prefill forward and take 20% or more
+  off the burst's mean first token, with no 1-stream regression?
+- Why one request per prefill today: general_plugin._one_request_per_prefill (AROUND PrefillAdder.add_one_req)
+  refuses every request after a pass's first. SGLang's batch prefill is not turned off by a flag; that hook does it, and
+  graph_runner.build_model_inputs asserts one request. The prefill graph takes one [1, W] block table, one [1, 1]
+  prior, one LM-head row. nkilib attention_segmented_cte attends one sequence a call, with no varlen or block-diagonal
+  mask. Everything else in the graph is token-wise: the embedding, QKV with its KV writes at each token's slot, norms,
+  MoE routing, the SP collectives and M-RoPE.
+- Built (opt-in, default off; fork branch q3vl-pack-a, cca477d): SGLANG_NEURON_PREFILL_PACK=K takes up to K waiting
+  requests that each fit one segment whole. SGLANG_NEURON_PREFILL_PACK_SEGMENT=S sets the segment (default the chunk;
+  1536 uses 512-token prior tiles). The graph is k x S tokens for k = 2..K. Request j sits at the start of segment j.
+  The attention runs once per segment over that request's table row and prior. The MoE real-token mask comes from the
+  slots (padding sits inside the token axis). Each request's image rows are joined in the graph, with its index offset
+  by its block. There is one LM-head and sampler row per request. A pass with one request runs today's graphs.
+- Device finding: in one graph, a torch.cat of two attention-kernel outputs gives back the first segment's rows wrong
+  (rel. RMS 1.27 against 0.003; scripts/packattn_check.py). The two outputs returned separately are exact, and so is a
+  cat after each segment's output projection, which the plugin now does.
+- Microbench (normal 4-chip server on -95, first token after the request that ran alone): one 2048 prefill ~67 ms. A
+  pack takes +94 ms for 2 x 2048, +112 for 3 x 2048, +139 for 4 x 2048 and +128 for 4 x 1536, so about 32-35 ms a
+  request against ~55-60 alone.
+- Rows are not byte-equal. The burst's first request runs alone and is byte-equal. Packed requests' first-token logprob
+  differs by 0.008-0.33, and the answer read from the packed KV differs. Cause: the row-to-rank split of the SP
+  reduce-scatter and the hybrid MoE block layout both follow the token count, so the sums round in another order.
+  Against CPU fp32 (/refs, the 4 text prompts, prefill packed, answer decoded alone over its KV):
+  - first-token |dlogprob|: packed 0.0015-0.22, alone 0-0.22. Same size.
+  - answers: code_review, tool_call and summary agree with fp32 for as many tokens as alone does. support_chat, whose
+    fp32 margin is 0.18 at its first token, diverges at token 0 or 31 instead of matching all 128.
+  - 13 distinct prompts sent at once, answers identical to each alone: 5/13 and 5/13 packed, against 9, 7, 6 and 9 of
+    13 on the controls, where only the batched decode differs.
+- A/B, same pod, plugin cca477d (control: same commit, flag unset). Two control servers and one candidate server
+  (PACK=4, SEGMENT=1536), plus an earlier candidate at 75374d6 (PACK=4, segment 2048). 4 bursts a point per pass,
+  scripts burst.py and ab.sh:
+  - 13 text requests at once, mean first token: control 410.4 / 413.0 / 414.1 / 413.9; 4 x 1536: 314.8 / 313.6 /
+    318.7 (-23.5%); 4 x 2048: 338.6 / 341.7 (-17%). Last request 750 -> 466-477.
+  - 13 image requests at once: control 494.2 / 495.9 / 498.7 / 490.2; 4 x 1536: 381.0 / 401.4 / 436.6 (-17.9%, spread
+    373-486); 4 x 2048: 447.1 / 416.6. Last request 825 -> 523-581. Each image's tower still runs alone (~10 ms).
+  - 2 at once: no change (the first arrives alone, so nothing packs). 4 at once: mean unchanged (157 vs 155-160), last
+    185 vs 242-246.
+  - 1 stream: chat first token 75-77 vs 74-77 ms at 263-265 vs 261-266 tok/s; moderation 128-137 vs 128-129 ms; image
+    83-87 vs 83-87 ms. No regression.
+  - Gates (sequential, so nothing packs): image gate PASS, text greedy 4/4 identical, 13/13 constrained identical.
+- Verdict: text passes the 20% line; image misses it at -18% (noisy). Neither is byte-equal. **Not merged.** It waits
+  for the teacher-forced CPU fp32 gate in burst mode (packed arm against the control arm). If it passes, image can still
+  gain from the tower calls leaving the path, and split serving is the same prefill path. A varlen kernel (no segment
+  padding) would pack 3 x 1.2k into 4096.
+- Logs /tmp/trf/joblogs/q3vl-pack-logs (servers, ab_*, gate_*, bg_*, pf32_*, pc2_*), scripts in
+  /tmp/trf/joblogs/q3vl-pack-scripts.
