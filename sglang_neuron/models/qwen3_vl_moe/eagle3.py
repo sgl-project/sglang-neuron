@@ -367,7 +367,8 @@ class Eagle3Execution(nn.Module):
         d = tok.view(B, Q + 1).gather(1, sel).view(B)
         h = h2.view(B, Q + 1, H).gather(1, sel.view(B, 1, 1).expand(B, 1, H)).view(B, H)
         # the carry: the last accepted row's feature (the next step's pending row)
-        dr.carry.index_copy_(0, rows, feat.gather(1, acc.view(B, 1, 1).expand(B, 1, H)).view(B, H))
+        carried = feat.gather(1, acc.view(B, 1, 1).expand(B, 1, H)).view(B, H)
+        dr.carry.index_copy_(0, rows, carried)
         out = [d]
         for i in range(1, k):
             cp = positions + acc.to(positions.dtype) + i
@@ -384,10 +385,12 @@ class Eagle3Execution(nn.Module):
         col = torch.arange(Q, device=t.device).view(1, Q)
         # each request's accepted drafts and the new token, -1 after them, at the server's width
         tokens = torch.cat([torch.where(col <= acc.view(B, 1), t, torch.full_like(t, -1)), pad], 1)
-        # QWEN3_VL_SPEC_DEBUG (debug): each row's state in and out, [B, 2, STATE_COLUMNS + k]
+        # The step's in-place updates of state it also reads (the step state, the carry) are graph outputs too: with
+        # the in-place write as their only use, the decode's state update did not land (every step re-read the
+        # prefill's state). spec_debug: each row's state in and out [B, 2, STATE_COLUMNS + k] (QWEN3_VL_SPEC_DEBUG)
         dbg = torch.stack([st, new[:, :STATE_COLUMNS + k]], 1).to(torch.int32)
         return {"token_ids": tokens.to(torch.int32), "logprobs": picked["logprobs"].view(B, Q)[:, 0],
-                "spec_accept": acc.to(torch.int32), "spec_debug": dbg}
+                "spec_accept": acc.to(torch.int32), "spec_debug": dbg, "spec_carry_rows": carried}
 
 
 def prefill_draft(graph, draft: Eagle3Draft, hid, input_ids, positions, cos, sin, attn_metadata, sampling_positions,
