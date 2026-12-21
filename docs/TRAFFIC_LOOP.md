@@ -3250,3 +3250,177 @@ counted as control 1). Cells p50 / p90:
 - Logs in /tmp/trf/joblogs/q3vl-pfar-logs (microbench and profile logs; b/ has the A/B: ab_*, ttft_*, gate_*,
   tr_mapd and tr_ctld host traces) and /tmp/trf/joblogs/q3vl-pfar-scripts (pfar_bench.py, map_test.py, pq_own.py,
   pf_dev.py, pod_b.yaml, seq_ab.sh).
+
+### 2026-12-21: the 13-row expert kernel stack, overflow spacing + residual add + bf16 output (merged 2ff94de, default off, +4.6% at 13 streams)
+
+The stack: QWEN3_VL_LOWC_OVSTEP=1 (from the 13-row profile entry above) with the 6-row helper's QWEN3_VL_LOWC_RESID=1
+and QWEN3_VL_MOE_LOWC_OUT_BF16=1 (q3vl-r6-resid). It ran on branch q3vl-e13-stack, one pod on node 9, beside a
+training pod. Node load (1-minute loadavg) went from 22 to 600 during the runs; it is logged next to each run.
+
+Microbench (one rank, 8 chained layers, 13 rows; sha256 of every flag identical to the control):
+- control 60.46 / 60.43 us a layer; OVSTEP=1 57.67.
+- Router weights on the Scalar queue (QWEN3_VL_LOWC_RWQ=a): 58.12, slower. Dropped.
+- Two flags did not compile, so they were dropped and reverted:
+  - exchanging only the other core's half rows (XCH26): sendrecv needs a partition start of 0/32/64/96, and this
+    one starts at 13;
+  - the affinity chain on GpSimd (AFFQ): scalar_tensor_tensor takes no engine argument.
+- 6 rows, everything on: 44.59 vs 44.70.
+
+End to end, one normal 4-chip server (customer config), control and candidate strictly alternating in one pod:
+
+| run | node load at start | 13-row step | 13 streams | 6 streams | 1 stream (tok/s) |
+|---|---|---|---|---|---|
+| control 1 | 100 | 8.56 ms | 100.6 | 136.4 | 250.6 |
+| stack 1 | 125 | 8.24 | 105.3 | 145.8 | 267.4 |
+| control 2 | 28 to 600 | 8.55 | 100.4 | 141.7 | 264.6 |
+| stack 2 | 115 | 8.21 | 105.0 | 144.6 | 263.5 |
+
+- 13 streams +4.6% in both pairs, just under the +5% line. 6 streams +2% in the second pair (the first pair's +7% is
+  partly load). 1 stream is flat: the first control ran while the node was busiest.
+- Gates: the image gate (3 cold runs, 67 tokens) and greedy text 4/4 were identical in every run.
+- Forced tool calls: the first stack run gave 12/13. One forced call ("tool" 3) diverged about 30 tokens in
+  ("multiple critical" vs "key operational").
+- Determinism check, one server each, all gates rerun: stack 3 more times, 13/13 each; control twice, 12/13 then 13/13.
+- The control's miss is on the same call, with a byte-identical alternate answer. So this is a near-tie in the
+  shared path that flips run to run without the flags: 1 run in 4 for the control, 1 in 5 for the stack. It is
+  not a numeric change from the stack.
+- Verdict: exact against the control on these prompts. Merged into vision 2ff94de with all three flags off, and
+  listed commented in the qwen3-vl vision job yaml (09adbe7).
+  - Kept on purpose although under the +5% line: about +4.6% at 13 streams, with no cost at 1 and 6.
+  - QWEN3_VL_LOWC_WIDE refuses OUT_BF16, so the three flags do not go with WIDE.
+- The refuted opt-ins from the profile entry also ride along, default off: DYN, FIRST, TSO and OVAT.
+- Logs: /tmp/trf/joblogs/q3vl-e13-logs/stk (ab_*, gate_*, g13_*, cache/e13stk/summary.txt and det.txt).
+  Scripts: /tmp/trf/joblogs/q3vl-e13-scripts (run_stack.sh, run_stack_e2e.sh, det.sh, tt.py; tt.py is an unrun
+  teacher-forced scorer for the 13 constrained answers).
+
+### 2026-12-21: teacher-forced fp32 gate for the 1536 prefill bucket and for packed multi-request prefill
+
+- Question: the 1536 prefill graph (SGLANG_NEURON_PREFILL_EXTRA_BUCKETS=1536, q3vl-mpf-bucket b69a777) and packed
+  prefill (SGLANG_NEURON_PREFILL_PACK=4, SGLANG_NEURON_PREFILL_PACK_SEGMENT=1536, q3vl-pack-a cca477d) both change
+  greedy answers at near-ties. Is either one no worse than control against the CPU fp32 reference?
+- Layout: one 4-device pod on -95 (moved off -22 for the training run). Every arm is compiled fresh with
+  SGLANG_NEURON_MAX_TOP_LOGPROBS=20 (cache dir <commit>-tl20) and runs on the customer config with chunk 2048. The
+  arms, one after another: control vision 8385125, 1536 (b69a777), packed control (cca477d, flags unset), packed
+  (cca477d). Scripts in /tmp/trf/joblogs/q3vl-mpf-scripts (tg.sh, tgburst.py, paired.py, pairedb.py,
+  g13valid.py, seq.sh), logs in q3vl-mpf-tg-logs.
+- References: the four ~1.2k-token text prompts of the 2026-12-19 gate and a new CPU fp32 reference for the image
+  prompt at the served 512x288 size. The old one was at 512x512, so it would not match the server. The new one is
+  image_cat_512x295_512x288, 67 tokens; it was made on a CPU-only pod with TORCH_DEVICE_BACKEND_AUTOLOAD=0 and
+  8 threads. 418 tokens in all.
+- Two ways of running the gate:
+  - Alone: sglang_vision_client.py teacher, one segment at a time, cache flushed.
+  - Burst (tgburst.py): each round flushes the cache, sends a blocker, then the next segment of every unfinished prompt
+    together with fillers, 13 requests at once. The packed server packed them: 9 prefills of 4 requests, 2 of 3 and
+    2 of 2; the packed control had none.
+- Teacher-forced top-1 agreement and cross-entropy (CE) per token. "Paired" is the 1536 or packed arm's CE minus its
+  control's, token by token, with a bootstrap 95% interval:
+
+| arm | alone top-1 | alone CE | burst top-1 | burst CE |
+|---|---|---|---|---|
+| control 8385125 | 417/418 | 0.1547 | 415/418 | 0.1547 |
+| 1536 | 414/418 | 0.1563 (paired +0.0016, -0.0032..+0.0064) | 416/418 | 0.1554 (paired +0.0008, -0.0040..+0.0052) |
+| packed control cca477d | 417/418 | 0.1547 | 417/418 | 0.1538 |
+| packed | 417/418 (identical: nothing packs alone) | 0.1547 | 415/418 | 0.1552 (paired +0.0014, -0.0037..+0.0063) |
+
+  - Noise floor: the two controls under the same burst differ by -0.0009 (-0.0042..+0.0024), with top-1 at 415 and
+    417. Alone they are identical.
+  - 1536's three extra disagreements alone are near-ties: image token 8 '-fr' -> ' sunglasses' (server -0.86, reference
+    -0.98), image token 21 ' sandy' -> ' beach' (both -0.865), code_review token 42 (-0.54 against -0.91).
+- The 13 forced tool calls (gate13s, sequential, so the packed arm does not pack them). Invalid means not JSON with
+  the required keys and types:
+  - control 8385125: 3 invalid, 2 of them empty '{}' (non-strict tool mode);
+  - packed control: 2 invalid (1 empty);
+  - 1536: 1 invalid, no empty one; strict call 3 ran into the 800-token cap and closed without score and escalate;
+  - packed: 4 invalid (2 empty).
+  - The bad answers in control are non-strict tool calls. SGLANG_NEURON_TOOL_ARGS_WS=1 (in the job yaml, commented)
+    fixes those, but it is not part of this config.
+- pack_fp32.py (four text prompts, 4 at once after a blocker, against fp32), alone runs 1 and 2 against packed runs 1
+  and 2:
+  - first-token |dlp|: support_chat 0.22 alone, 0.009 and 0.067 packed; code_review 0.056 alone, 0.021 and 0.040
+    packed;
+  - code_review answer equal to fp32 for 42/128 tokens alone, 3 and 61 packed;
+  - the other three answers equal fp32 to the end in every run.
+- **Verdict, by the stated rule (no worse than control on both top-1 and CE, every tool call valid): neither passes.**
+  - 1536: alone top-1 414 against 417 and CE +0.0016; one truncated strict tool call. Under the burst it is no worse.
+  - Packed: burst top-1 415 against 417 and CE +0.0014; 4 invalid tool calls against 2.
+  - Both gaps are inside the bootstrap interval and inside the control-to-control spread under the same burst. On
+    accuracy they are a tie with control, not a loss.
+  - Nothing merged, and nothing added to the job yaml. The decision is open: either accept "within the control's own
+    spread" as the rule, or rerun with SGLANG_NEURON_TOOL_ARGS_WS=1 and more prompts to tighten the interval.
+
+### 2026-12-21: prefill expert block head and tail; pipelined 256-token blocks (q3vl-pfgat-b128 48d9cd4, passes the kernel line, end to end inside noise)
+
+- Question: each shipped expert block starts with ~11 us of serial index loads and gathers on GpSimd and ends with a
+  ~9.6 us exchange, store and barrier tail. Can these be overlapped or removed for 3 ms off the busiest rank's chat
+  prefill?
+- Why the earlier prefetch of the next block (q3vl-pfk-expert mode 2, 128-token blocks) gave nothing. Profiles of
+  mode 1 and mode 2 at fill 64:
+  - Every iteration of the block loop ends with a DRAIN and semaphore waits on every engine. Whatever a block
+    issues must land before the next block starts, so work can only overlap inside one iteration.
+  - In mode 2 the head is hidden: the transposes start at 0.4 us instead of ~8.6. But the next block's weights can
+    only load once this block's gate/up matmuls free the tiles. They run from 8.9 to 25.9 us at ~270 GB/s, and with
+    the drain they end the block at 28.9 us.
+  - Per block mode 2 saves 2.8 us (31.8 -> 29.0). It looked like nothing because the totals at 1024 include the
+    loop's setup.
+  - So the limit is the weight stream plus the drain at each block's end, not a queue conflict. GpSimd's serial
+    chain (8 software-DGE DMAs and the exchange a block) matters only inside an iteration.
+- Builds, all opt-in, on fork branch q3vl-pfgat-b128. Microbench as before (one logical core, T 2048 / 1232 real),
+  per-block cost at fill 64 / 256, shipped 40.9 / 42.9 us. Every variant was byte-equal to the shipped kernel.
+
+  | variant | us a block |
+  |---|---|
+  | index and expert loads on a hardware queue (SGLANG_NEURON_MOE_HYBRID_IDX_HWDGE=1 / 2 on Scalar) | 40.0 / 42.0; 37.3 / 42.0 |
+  | old rows and affinities gathered for the core's own half only (SGLANG_NEURON_MOE_HYBRID_OWN_ROWS) | 40.2 / 42.6 |
+  | pipelined 128-token block (mode 2); with contiguous gate/up (GU_CONTIG) | 28.7; 25.9 (no weights: 20.5) |
+  | pipelined loop on 256-token blocks (SGLANG_NEURON_MOE_HYBRID_B128=3) | 35.2 / 36.4 |
+  | + no per-block barrier (SGLANG_NEURON_MOE_B128_NOBAR) | 35.4 / 36.0 |
+  | + index loads on Scalar | 34.5 / 33.9 |
+  | + two blocks a loop iteration (SGLANG_NEURON_MOE_B128_UNROLL2) | 32.2 / 32.8 |
+  | all of the above with contiguous gate/up | 29.1 / 31.0 |
+  | second block of a pair in a 0/1-trip loop (skip on odd counts) | 39.0 / 39.4 |
+
+  - Mode 3 runs the rotated loop on two 128-row tiles a block. The cores swap hidden halves, as on the 128-token
+    blocks.
+  - Dropping the barrier is byte-equal: each core reads and writes only its own hidden half. It saves nothing,
+    because the drain still orders the blocks.
+  - Two blocks in one iteration overlap block A's exchange and store with block B's compute.
+  - The 0/1-trip guard drains like the loop's own end, so it was dropped. An odd count instead runs one empty block,
+    which loads and stores nothing.
+- Real routing: the per-rank bench of 48 layers x 16 ranks on the measured routing (rank_bench.py, every output
+  fingerprinted). Final flag set: B128=3, UNROLL2, NOBAR, IDX_HWDGE=2, GU_CONTIG.
+  - Outputs byte-equal in all 2304 layer-rank runs, in both runs.
+  - Busiest-rank sum, two runs each: chat 34.9 -> 31.7 / 31.2 ms (-3.1 / -3.7), moderation -2.6 / -4.0, image
+    -3.3 / -3.0. Control against control: +0.04 / +0.20 / -0.41.
+  - The per-block slope drops 36 -> 25 us (chat). Each call's fixed part rises ~40-90 us: the loop setup and the
+    empty block on odd counts.
+  - **Passes** the 3 ms line on chat, at the line.
+- End to end: a normal 4-chip server, customer settings, plugin q3vl-pfgat-ab 0fc3876 (vision + the branch).
+  1-stream first token, cache flushed before each request, 3 x 4 runs per kind (the last two arms 5 x 4).
+  Medians in ms:
+
+  | arm (in run order) | chat | moderation | image |
+  |---|---|---|---|
+  | control 1 | 77.1 | 58.2 | 83.4 |
+  | test 1 | 66.8 | 50.7 | 74.3 |
+  | control 2 | 73.1 | 54.7 | 79.4 |
+  | test 2 | 72.6 | 55.7 | 79.9 |
+  | control 3 | 74.0 | 56.3 | 80.6 |
+  | test 3 | 72.4 | 56.9 | 80.6 |
+
+  - Median of the arms: chat -1.4 ms, moderation -0.6, image -0.7. Test 1 alone read -6 to -10. Same-flag arms
+    spread 4-6 ms.
+  - Gates:
+    - image identical in every arm (67 tokens);
+    - greedy text 4/4;
+    - constrained answers 13/13 against the adjacent control. Control 2 and the first test arm each matched
+      control 1 on 12/13, on the same strict answer: run-to-run noise.
+  - A serve-window device profile of both arms was taken to pin the prefill device time. It was not read: the trace
+    spans two graphs and neuron-explorer takes only one NEFF.
+- **Not merged.** The kernel passes its line, but the first-token gain is not shown beyond the noise between arms.
+  Before any merge, the serving prefill device time should be measured per graph (one graph a profile window).
+  The code stays on fork branches q3vl-pfgat-b128 (kernel) and q3vl-pfgat-ab (merged onto vision, flags off by
+  default, the flags registered in env_registry).
+- Left movable: the ~11 us GpSimd head and ~10 us tail now overlap only within a pair. What remains is the drain at
+  each loop end and the single-buffered weights (the next block's gate/up can only load after this block's gate/up).
+- Logs in /tmp/trf/joblogs/q3vl-pfgat-logs (fb_* microbench, it_m2 / it_m3 / it_m3gc profile splits, rank_* and
+  rk_cmp*.txt real routing, ab_ / gate_ / ttft_ / g13_ end to end) and /tmp/trf/joblogs/q3vl-pfgat-scripts.
