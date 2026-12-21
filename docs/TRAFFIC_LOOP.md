@@ -2682,3 +2682,48 @@ Profile method as for 1 row: rank 0, decode step 300, 2 steps.
     owner: skip the unused slots, or cut the buffer count without the serving hang.
 - Logs in /tmp/trf/joblogs/q3vl-r6-logs (prof_*, cust_*, grg_*, obf_*, ab_*, bench_*) and the scripts in
   /tmp/trf/joblogs/q3vl-r6-scripts.
+
+### 2026-12-21: prefill expert blocks that compute only their real rows (q3vl-pfdyn-rows 781862a, refuted by microbench)
+
+- Question: an expert block of the 1024 and 2048 prefills holds 33-77 real tokens, padded to 256. If each block ran
+  only its real rows (rounded up to 32 or 64), would its time follow the token count? Full blocks would keep the
+  256 path, so the hot rank would not pay the two-block cost that sank 128-token blocks.
+- NKI on trn3: no dynamic `if`, and no slice size taken from a register. A register can bound a loop or set an
+  offset. To pick a variant per block, the body would run a loop of 0 or 1 iterations per variant. nkilib's
+  hybrid kernel handles a partly filled block only by skipping the DMA of empty slots (`skip_token`). Its matmuls
+  and transposes always cover the whole block.
+- Microbench: one logical core, served EP16 shapes, T 2048 rows with 1232 real. Each expert gets exactly the fill
+  in tokens. Per-block cost = (8 experts - 4 experts) / 4 blocks, 15 x 20 runs.
+
+  | fill (tokens a block) | 32 | 64 | 128 | 256 |
+  |---|---|---|---|---|
+  | shipped 256 block | 39.8 | 40.7 | 40.5 | 42.2 |
+  | 128 block (6ae30f7) | 31.4 | 32.4 | 32.1 | 31.9 (x2 blocks) |
+  | 128 block, first 32 rows only | 31.6 | | | |
+  | 128 block, first 64 rows only | 31.9 | 32.5 | | |
+
+  - The shipped block's time does not follow the fill.
+  - Build (opt-in, measurement only, SGLANG_NEURON_MOE_B128_ROWS=32|64 on the 128 block): the hidden gather, the
+    transposes, the gate/up columns, the down rows, the core exchange and the store cover only the first 32 or 64
+    rows. The output is byte-equal to the shipped kernel at fills 32 and 64.
+  - Running fewer rows saves nothing: 31.6 us at 32 rows against 31.4 at 128.
+- Why, from the profile of one block at fill 32 (core 0, 31.5 us):
+  - The weight stream decides the block. The gate/up and down weights of one core (4.7 MB) load on the Sync queue
+    from 4.5 to 21.3 us, about 280 GB/s a core. The doc's ~8 us weight floor assumed about 600.
+  - The gate/up matmuls run from 9.7 to 19.0 us at both 32 and 128 rows, paced by the arriving weights. Their mean
+    instruction time only drops from 236 to 218 ns. The transposes shrink 1.9 -> 1.7 us.
+  - The down matmuls wait for the last weights and end at 23.7 us. After that come ~8 us of semaphore waits for
+    the core exchange, the store and the barrier. Neither part depends on the row count.
+  - The 256 block is the exception: its doubled matmul columns, transposes and down tiles do exceed the weight
+    stream. That is why 256 -> 128 saved ~8 us and 128 -> 32 saves nothing.
+- Kill line, using the block model from rank_bench.py with the measured costs (31.6 / 31.9 / 32.1 us at fill
+  <=32 / <=64 / <=128, 39.6 for full blocks). It is the best case for per-block variants and ignores the
+  selection overhead. Busiest-rank time a prefill: chat -2.3 ms, moderation -2.7, image -2.3. The line is 5 ms.
+- **Refuted** by microbench and estimate. Nothing more was built, and no real-routing layer run or end-to-end A/B
+  was done. Not merged.
+- Left movable, measured here: a block is weight-stream bound at about half the DMA rate the floor assumed, plus
+  ~8 us of fixed exchange and store tail. The next prefill expert lever is the weight DMA rate (more queues, as
+  QWEN3_VL_MOE_LOAD_SPREAD does for decode) or the tail, not fewer rows.
+- Logs in /tmp/trf/joblogs/q3vl-pfdyn-logs (fb_* microbench, pe_b128_f32 and pe_r32_f32 profile breakdowns,
+  model_measured.txt) and /tmp/trf/joblogs/q3vl-pfdyn-scripts (fill_bench.py, fill_run.sh, fill_prof.sh, pq_pe.py,
+  pfdyn_model.py, patch_rows.py, pod.yaml).
