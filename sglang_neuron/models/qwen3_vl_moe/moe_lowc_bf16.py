@@ -799,7 +799,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         ps_u = nl.ndarray((1, NS), dtype=nl.float32, buffer=nl.psum)
         nisa.nc_matmul(ps_u, ones_e, cs["msl"])
         used = nl.ndarray((1, NS), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=used, src=ps_u, engine=nisa.engine.gpsimd)
+        nisa.tensor_copy(dst=used, src=ps_u, engine=nisa.engine.scalar)
         ND = sum(1 for kind, t in order if (main[t][0] if kind == "m" else ovf[t][0]) < NRAW)  # always-run tiles
 
         def rest(i):
