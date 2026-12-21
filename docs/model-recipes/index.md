@@ -30,7 +30,7 @@ needs and what its launch refuses.
   trn3.48xlarge (16 with `--lingbot-vae-grid 2x8`); validated grids: 2 x 4 (72 cores) and 2 x 8 (80 cores); or on the DiT's own 64 with
   `--lingbot-serving monolithic`.
 - [Vidu S3](vidu-s3.md): Vidu S3 Editing and Avatar, Mini and Pro, on SGLang Diffusion's own Vidu S3 pipeline
-  (#55987), BF16 on 32 NeuronCores (TP8 x Ulysses4) of a trn2.48xlarge or Mini on one device, offline and as a
+  (#55987), BF16 with FP8 kernels on 32 NeuronCores (TP8 x Ulysses4) of a trn2.48xlarge or Mini on one device, offline and as a
   realtime Avatar stream (Pro on all 64 cores for real time), in its own SGLang venv.
 - [GLM-5.2](glm52.md): GLM-5.2-MXFP4, MLA with DeepSeek sparse attention, disaggregated only: a prefill of four
   TP32 or sixteen TP8 pipeline stages on the vendored prefill giga kernel in front of the vendored decode giga

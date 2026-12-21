@@ -1,7 +1,8 @@
 # Vidu S3 on Neuron (SGLang Diffusion)
 
-With this plugin, SGLang Diffusion serves `GensPI/Vidu-S3` on a trn2.48xlarge, in BF16, on torch-neuronx, 32
-NeuronCores (TP8 x Ulysses4, the counterpart of SGLang's four-GPU default) per request:
+With this plugin, SGLang Diffusion serves `GensPI/Vidu-S3` on a trn2.48xlarge (Neuron SDK 2.34.1, torch-neuronx), on 32
+NeuronCores (TP8 x Ulysses4, the counterpart of SGLang's four-GPU default) per request, or on one device; the DiTs in
+BF16, with FP8 NKI kernels where they measured faster (below):
 
 - **editing-mini / editing-pro**: a source video, reference images and a prompt to an edited video (2 denoising steps);
 - **avatar-mini / avatar-pro**: a portrait, a driving audio track and a prompt to a talking video (3 denoising steps).
@@ -355,7 +356,7 @@ Repeated sessions are bit-identical; the two meshes' videos differ by the chunk-
 
 <details><summary>中文</summary>
 
-本插件让 SGLang Diffusion 在 trn2.48xlarge 上以 BF16 运行 `GensPI/Vidu-S3`（editing-mini/pro、avatar-mini/pro），每个请求用 32 个 NeuronCore（TP8 × Ulysses4，对应 SGLang 默认的四卡）。模型代码是 SGLang 自己的 Vidu S3 实现（sgl-project/sglang#55987），插件只注册 Neuron 配置并在 import 时替换 CUDA 专用部分。Avatar 支持 `sglang serve` WebSocket 实时流式；Pro（MoE）从 BF16 export 运行（见下文 Pro）。
+本插件让 SGLang Diffusion 在 trn2.48xlarge（Neuron SDK 2.34.1）上运行 `GensPI/Vidu-S3`（editing-mini/pro、avatar-mini/pro），每个请求用 32 个 NeuronCore（TP8 × Ulysses4，对应 SGLang 默认的四卡）或单芯片；DiT 为 BF16，实测更快的地方用 FP8 NKI kernel。对标 4×H200（32 核）与单卡 RTX PRO 6000（单芯片）。模型代码是 SGLang 自己的 Vidu S3 实现（sgl-project/sglang#55987），插件只注册 Neuron 配置并在 import 时替换 CUDA 专用部分。Avatar 支持 `sglang serve` WebSocket 实时流式；Pro（MoE）从 BF16 export 运行（见下文 Pro）。
 
 运行环境：Vidu S3 需要比其他模型更新的 SGLang（`fba287ba`），所以不用 SGLang-Neuron 镜像，而是直接用该镜像的底座 torch-neuronx 容器（按 digest 拉取：`public.ecr.aws/neuron/torch-neuronx@sha256:b348b5ff…`，与 `docker/Dockerfile` 的 `BASE` 相同），把其中的 Neuron 包升级到 `sglang_neuron/release/neuron_sdk.toml` 钉住的 Neuron SDK 2.34.1 版本（neuronx-cc 2.29.40821、nki 0.8.1、torch-neuronx 2.14.3.1.63833、runtime 2.36.47；2.34.1 自己的容器尚未发布），用 `tools/neuron_release.py check` 核对，再在挂载盘上自建 venv。权重、venv 和编译缓存都在挂载盘上，删掉容器后重建也不用重装。
 
