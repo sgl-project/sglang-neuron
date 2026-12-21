@@ -34,6 +34,9 @@ KNOBS: dict = {
     "SGLANG_NEURON_PD_PREFILL_FIRST_TOKEN": CONFIG,
     # a PD prefill serves the balancer's short requests whole, prefill and decode (sglang_patches/pd_prefill_local)
     "SGLANG_NEURON_PD_PREFILL_LOCAL": CONFIG,
+    # the scheduler hands its requests to the TP group over the shared-memory message queue in every role, not only on
+    # a decode (serving_policy, distributed.request_broadcast)
+    "SGLANG_NEURON_REQUEST_BROADCAST_SHM": CONFIG,
     # GPT-OSS's expert numeric format (models/gpt_oss/config.expert_format)
     "SGLANG_NEURON_GPT_OSS_EXPERTS": CONFIG,
     # GLM-5.2 (models/glm52): the decode's weight store, the prefill's MTP rows for a drafting decode, the decode
