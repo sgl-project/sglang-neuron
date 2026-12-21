@@ -1509,3 +1509,34 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
   (tool calls, 1 stream), 159 / 124 (plain chat at 6 / 13 streams) and 111-119 / 93-100 (tool calls with the row
   split at 6 / 13 streams).
 - Logs in /tmp/trf/joblogs/q3vl-pdd-logs and q3vl-pdd-scripts.
+
+### 2026-12-21: the prefill's first token reaches forced tool calls (q3vl-pdttft-early fb4776d, merged 408d118)
+
+- Ask: the customer sends forced tool calls (named tool_choice, qwen parser, QWEN3_VL_TOOL_NAME_EARLY, device
+  grammar, topk_topp). With QWEN3_VL_TOOL_NAME_EARLY the first chunk is the call's opening (id and name), sent with
+  the first token, so the prefill can send it as it sends a plain first text.
+- Change (balancer only): a streamed request whose tools come with a tool_choice naming one function takes the
+  prefill's opening chunk of the call; the decode's own opening of the call loses its name and id
+  (sse.without_first_name), its arguments pass on. response_format and continuous_usage_stats no longer keep a
+  request on the decode's token. tool_choice auto/required still do (the parser holds tokens back, and the
+  prefill's finish could flush them). The client's call id is the prefill's.
+- Layout: both pods on -72 (prefill fb4776d with SGLANG_NEURON_PD_PREFILL_FIRST_TOKEN=1, fresh cache; decode bb02192),
+  control and early balancers on the same servers, alternating.
+- Gate: the 13 constrained requests of `sglang_grammar_bench.py check` (enum probe, 4 json_schema, 4 forced, 4 strict
+  forced), streamed, cache flushed before each: early 13/13 identical to the control (text and token counts).
+  Without flushes, two runs of the same server differ (prefix-cache hits; also control against control).
+  `gate-flush` on the early balancer: flushed on / off / non-streamed identical on 4/4. Image gate 3 cold runs
+  identical and = control (65 tokens); greedy text 4/4 streamed and non-streamed. 442 of 480 early requests took the
+  prefill's chunk (the rest non-streamed or noearly-), no mismatch, no errors.
+- Forced tool calls (`sglang_grammar_bench.py bench --stagger`, 3 rounds, 3 pairs; control / early):
+  - First token: 1 stream 98.4, 98.5, 97.1 / 88.0, 87.9, 88.7 ms; 6 streams 106.5, 108.4, 108.3 / 96.0, 97.2, 96.2;
+    13 streams 111.8, 109.2, 109.4 / 99.7, 98.6, 92.6 (-10 to -11 ms).
+  - First argument: 1 stream 205.0, 193.7, 192.4 / 191.8, 190.4, 206.8; 6 streams 276.8, 271.4, 268.7 / 271.7,
+    269.6, 267.9; 13 streams 301.5, 300.2, 304.0 / 310.7, 306.0, 302.7. Unchanged: arguments come from the decode.
+  - tok/s: 1 stream 170.4, 170.4, 169.6 / 168.8, 170.1, 169.0; 6 streams 103.9, 108.8, 108.0 / 107.9, 107.7, 107.9;
+    13 streams 89.0, 88.6, 87.0 / 87.8, 87.1, 87.4 (-0.5% medians; the bench times from the earlier first delta).
+- Plain chat again on these servers: 1 / 6 / 13 streams first token 87 / 95 / 89 against 76 / 77 / 77 ms, tok/s
+  266.2 / 159.4 / 124.4 against 265.1 / 158.9 / 123.9; moderation 141 against 140 ms.
+- **Confirmed**: forced tool call first token -10 to -11 ms at 1 / 6 / 13 streams, gates identical. Merged into vision
+  (408d118), both flags default off; the qwen3-vl job lists them, commented, under its split-serving settings.
+  Logs in /tmp/trf/joblogs/q3vl-pdt-tool-*, q3vl-pdt-gbench.log, q3vl-pdt-gate13.log.
