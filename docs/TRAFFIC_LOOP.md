@@ -2787,3 +2787,51 @@ Profile method as for 1 row: rank 0, decode step 300, 2 steps.
     should decide it.
 - Closed for moderation: the cheapest graph above 533 tokens that does not lose time is 1024. 115 ms still needs the
   greedy tail (118) plus ~3 ms, or speculative decoding.
+
+### 2026-12-21: prefill expert weight DMA (q3vl-pfdma-load 952beef, refuted by microbench)
+
+- Question: an expert block loads 4.7 MB of weights a core at ~280 GB/s, about half the per-core share. Would faster
+  weight loads take 5 ms off the busiest rank's 1.2k chat prefill?
+- Ceiling (NKI docs): trn3 HBM is 4.7 TB/s for 8 cores, ~590 GB/s a core. A core has 16 DMA engines at 38.4 GB/s
+  (~614 GB/s). One dma_copy spreads over all 16 engines, 8 partitions each. Throughput rises steeply from 256 B to
+  2 KiB per partition run and is flat from 4 KiB. Hardware descriptor generation costs ~0.6 us an instruction, from
+  Sync or Scalar. 4.7 MB at 590 GB/s is ~8 us.
+- QWEN3_VL_MOE_LOAD_SPREAD is decode only. In the batched decode experts it puts every third expert's weight loads on
+  GpSimd software DGE, a third issue queue next to Sync and Scalar. The prefill hybrid kernel does not use it. All its
+  weight loads go out on one Sync hardware queue (SGLANG_NEURON_MOE_HYBRID_HWDGE).
+- Profile of one shipped 256-token block, core 0, fill 64 (41.0 us):
+  - Weights: one queue, 16 engines, 4832 packets, 4.72 MB from 7.2 to 23.4 us, 291 GB/s. Gate/up packets are 768 B:
+    16 DMAs of [128 rows, gate and up, 384 columns], one 768-byte run per partition and per half. Down packets are
+    2 KiB. Sync issues 22 weight DMAs plus 22 expert-index register loads (~12 us of Sync time).
+  - No prefetch: block n+1's weights start only after block n's barrier, about 7 us into the block.
+  - Critical path: head 0-11.4 us, gate/up matmuls 13.9-25.9 (Tensor engine paced, ~12 us), down 23.8-31.4, tail
+    31.4-41.0.
+    - The head is serial software DGE on GpSimd: three index loads, then the hidden-row, old-row and affinity
+      gathers, ~1.3-1.7 us each.
+    - The tail: core exchange and combine 32.1-35.2, indirect store issued 35.5-36.8 and landed ~38.7, then the
+      barrier and loop end to 41.0.
+- Build (opt-in, SGLANG_NEURON_MOE_HYBRID_GU_CONTIG=1, needs HYBRID_HWDGE). The gate/up copy of the EP prefill is
+  stored at load time as [E, core, partition, H tile, 2, I/2] (same tensor shape). A private loader issues 4 DMAs a
+  block, one per 512-row H group, each a 6 KiB run per partition.
+  - Byte-equal to the shipped kernel at fills 64 and 256, for 4 and 8 experts.
+  - Packets 4 KiB, weights 7.1-20.7 us (348 GB/s; gate/up part ~490 GB/s).
+  - The block got slower: 45.6 / 47.4 us against 40.9 / 43.0 at fill 64 / 256. The larger weight packets hold the
+    shared engines, so the hidden-row gather lands later. The transposes start at 14.3 us instead of 11.4.
+- Bound, measured. A measurement-only flag (SGLANG_NEURON_MOE_HYBRID_NO_WEIGHTS) issues no weight DMA at all.
+  - Shipped 256 block: 38.8-39.2 / 41.9 us against 40.9 / 43.0, so -1.1 to -2.1 us a block.
+  - The 128 block (q3vl-pfdyn-rows + the flag, branch q3vl-pfdma-b128nw 2157ff3): 27.9 / 28.3 against 31.9 / 32.0 at
+    fill 32 / 128.
+  - Block model on the measured routing (busiest rank, 48 layers):
+    - infinitely fast weights on the shipped block: chat -1.0 ms, moderation -0.8, image -0.9;
+    - the same with a free per-fill choice of the 128 block: chat -3.8, moderation -4.0, image -3.7.
+- **Refuted** under the 5 ms line, by measurement: removing the weight stream entirely saves at most 1.0 ms on the
+  shipped block. More queues, contiguous descriptors and double-buffered weights are all bounded by that. No
+  real-routing layer run, no A/B, nothing merged.
+  - The 280 GB/s finding was from the 128 block, where weights pace. On the 256 block the Tensor engine is the pace,
+    and the weight stream hides under it.
+- Left movable: the block's ~11 us head of serial software-DGE index loads and gathers on GpSimd, and the ~9.6 us
+  exchange, store and barrier tail. The 128-block pipelining (q3vl-pfk-expert mode 2) tried to hide the head and
+  gave nothing at 1024. Why it gave nothing is not yet known.
+- Logs in /tmp/trf/joblogs/q3vl-pfdma-logs (fb_* microbench, dma_pe_* and it_* profile splits, tail_ctl.txt,
+  cmp_ctl_gc.txt, model_bounds.txt) and /tmp/trf/joblogs/q3vl-pfdma-scripts (fill_bench.py, fill_run.sh,
+  fill_prof.sh, pq_dma.py, pq_tail.py, cmp_out.py, pfdyn_model.py, pod.yaml).
