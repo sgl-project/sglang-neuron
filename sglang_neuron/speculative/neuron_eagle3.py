@@ -108,11 +108,18 @@ def register() -> None:
                                   spec_class=_spec_algo_class())(lambda server_args: worker_class())
 
 
-def next_ids_of(req, start: int, n: int) -> list:
+def next_ids_of(req, start: int, n: int, vocab: int) -> list:
     """The next token of each row of the request's prefill chunk (its ``n`` rows from position ``start``): the
-    prompt's (or its earlier output's) next token, -1 for the last token so far (its next is the prefill's sample)."""
+    prompt's (or its earlier output's) next token, -1 for the last token so far (its next is the prefill's sample).
+    An image token (SGLang's pad hash, past the vocabulary) is the image token's id."""
+    from sglang_neuron.models.qwen3_vl_moe import eagle3
+
     ids = list(req.origin_input_ids) + list(req.output_ids)
-    return [int(ids[p + 1]) if p + 1 < len(ids) else -1 for p in range(start, start + n)]
+    out = []
+    for p in range(start, start + n):
+        t = int(ids[p + 1]) if p + 1 < len(ids) else -1
+        out.append(eagle3.IMAGE_TOKEN if t >= vocab or t < -1 else t)
+    return out
 
 
 class StepClock:
@@ -153,6 +160,7 @@ def worker_class():
             self.req_to_token_pool, self.token_to_kv_pool_allocator = target_worker.get_memory_pool()
             # rid -> (length the drafts verify at, drafts)
             self.drafts = {}
+            self.vocab = int(target_worker.model_runner.model_config.vocab_size)
             self.clock = StepClock(int(os.environ.get("QWEN3_VL_SPEC_CLOCK", "0")))
             logger.info("%s worker: k = %d, host-synchronous", ALGORITHM, self.k)
 
@@ -199,7 +207,7 @@ def worker_class():
             for req, start, n in zip(batch.reqs, batch.prefix_lens, batch.extend_lens):
                 if req.grammar is not None:
                     raise ValueError(f"{ALGORITHM} stage 1 serves requests without a grammar")
-                eagle3.PREFILL_NEXT[int(req.kv.req_pool_idx)] = next_ids_of(req, int(start), int(n))
+                eagle3.PREFILL_NEXT[int(req.kv.req_pool_idx)] = next_ids_of(req, int(start), int(n), self.vocab)
                 self.drafts.pop(req.rid, None)
             result = self._target_worker.forward_batch_generation(batch)
             result.next_draft_input = placeholder_draft_input()
