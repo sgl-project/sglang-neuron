@@ -408,7 +408,9 @@ class NeuronModelRuntime:
                              "server builds one runtime per phase")
         self.disaggregated_decode = role == "decode"
         model_phase = getattr(sgl_model, "phase", None)
-        if model_phase is not None and model_phase != "all" and self.graphs != model_phase:
+        # a PD prefill that serves short requests whole (sglang_patches/pd_prefill_local) builds both graphs
+        if (model_phase is not None and model_phase != "all" and self.graphs != model_phase
+                and self.graphs not in (getattr(sgl_model, "model_graphs", None) or {})):
             raise ValueError(f"Runtime graphs={self.graphs} do not match model role={model_phase}")
         from sglang_neuron import serving_policy, sglang_tree
 
