@@ -3292,3 +3292,58 @@ End to end, one normal 4-chip server (customer config), control and candidate st
 - Logs: /tmp/trf/joblogs/q3vl-e13-logs/stk (ab_*, gate_*, g13_*, cache/e13stk/summary.txt and det.txt).
   Scripts: /tmp/trf/joblogs/q3vl-e13-scripts (run_stack.sh, run_stack_e2e.sh, det.sh, tt.py; tt.py is an unrun
   teacher-forced scorer for the 13 constrained answers).
+
+### 2026-12-21: teacher-forced fp32 gate for the 1536 prefill bucket and for packed multi-request prefill
+
+- Question: the 1536 prefill graph (SGLANG_NEURON_PREFILL_EXTRA_BUCKETS=1536, q3vl-mpf-bucket b69a777) and packed
+  prefill (SGLANG_NEURON_PREFILL_PACK=4, SGLANG_NEURON_PREFILL_PACK_SEGMENT=1536, q3vl-pack-a cca477d) both change
+  greedy answers at near-ties. Is either one no worse than control against the CPU fp32 reference?
+- Layout: one 4-device pod on -95 (moved off -22 for the training run). Every arm is compiled fresh with
+  SGLANG_NEURON_MAX_TOP_LOGPROBS=20 (cache dir <commit>-tl20) and runs on the customer config with chunk 2048. The
+  arms, one after another: control vision 8385125, 1536 (b69a777), packed control (cca477d, flags unset), packed
+  (cca477d). Scripts in /tmp/trf/joblogs/q3vl-mpf-scripts (tg.sh, tgburst.py, paired.py, pairedb.py,
+  g13valid.py, seq.sh), logs in q3vl-mpf-tg-logs.
+- References: the four ~1.2k-token text prompts of the 2026-12-19 gate and a new CPU fp32 reference for the image
+  prompt at the served 512x288 size. The old one was at 512x512, so it would not match the server. The new one is
+  image_cat_512x295_512x288, 67 tokens; it was made on a CPU-only pod with TORCH_DEVICE_BACKEND_AUTOLOAD=0 and
+  8 threads. 418 tokens in all.
+- Two ways of running the gate:
+  - Alone: sglang_vision_client.py teacher, one segment at a time, cache flushed.
+  - Burst (tgburst.py): each round flushes the cache, sends a blocker, then the next segment of every unfinished prompt
+    together with fillers, 13 requests at once. The packed server packed them: 9 prefills of 4 requests, 2 of 3 and
+    2 of 2; the packed control had none.
+- Teacher-forced top-1 agreement and cross-entropy (CE) per token. "Paired" is the 1536 or packed arm's CE minus its
+  control's, token by token, with a bootstrap 95% interval:
+
+| arm | alone top-1 | alone CE | burst top-1 | burst CE |
+|---|---|---|---|---|
+| control 8385125 | 417/418 | 0.1547 | 415/418 | 0.1547 |
+| 1536 | 414/418 | 0.1563 (paired +0.0016, -0.0032..+0.0064) | 416/418 | 0.1554 (paired +0.0008, -0.0040..+0.0052) |
+| packed control cca477d | 417/418 | 0.1547 | 417/418 | 0.1538 |
+| packed | 417/418 (identical: nothing packs alone) | 0.1547 | 415/418 | 0.1552 (paired +0.0014, -0.0037..+0.0063) |
+
+  - Noise floor: the two controls under the same burst differ by -0.0009 (-0.0042..+0.0024), with top-1 at 415 and
+    417. Alone they are identical.
+  - 1536's three extra disagreements alone are near-ties: image token 8 '-fr' -> ' sunglasses' (server -0.86, reference
+    -0.98), image token 21 ' sandy' -> ' beach' (both -0.865), code_review token 42 (-0.54 against -0.91).
+- The 13 forced tool calls (gate13s, sequential, so the packed arm does not pack them). Invalid means not JSON with
+  the required keys and types:
+  - control 8385125: 3 invalid, 2 of them empty '{}' (non-strict tool mode);
+  - packed control: 2 invalid (1 empty);
+  - 1536: 1 invalid, no empty one; strict call 3 ran into the 800-token cap and closed without score and escalate;
+  - packed: 4 invalid (2 empty).
+  - The bad answers in control are non-strict tool calls. SGLANG_NEURON_TOOL_ARGS_WS=1 (in the job yaml, commented)
+    fixes those, but it is not part of this config.
+- pack_fp32.py (four text prompts, 4 at once after a blocker, against fp32), alone runs 1 and 2 against packed runs 1
+  and 2:
+  - first-token |dlp|: support_chat 0.22 alone, 0.009 and 0.067 packed; code_review 0.056 alone, 0.021 and 0.040
+    packed;
+  - code_review answer equal to fp32 for 42/128 tokens alone, 3 and 61 packed;
+  - the other three answers equal fp32 to the end in every run.
+- **Verdict, by the stated rule (no worse than control on both top-1 and CE, every tool call valid): neither passes.**
+  - 1536: alone top-1 414 against 417 and CE +0.0016; one truncated strict tool call. Under the burst it is no worse.
+  - Packed: burst top-1 415 against 417 and CE +0.0014; 4 invalid tool calls against 2.
+  - Both gaps are inside the bootstrap interval and inside the control-to-control spread under the same burst. On
+    accuracy they are a tie with control, not a loss.
+  - Nothing merged, and nothing added to the job yaml. The decision is open: either accept "within the control's own
+    spread" as the rule, or rerun with SGLANG_NEURON_TOOL_ARGS_WS=1 and more prompts to tighten the interval.
