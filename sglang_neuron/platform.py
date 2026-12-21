@@ -558,8 +558,10 @@ def check_host_sampler(server_args, megakernel=None, spec=None) -> None:
     if sampling.device_grammar() and sampling.sampler_mode() != sampling.HOST_SAMPLER:
         # under the overlap schedule a batch with a grammar row launches at its delayed sample
         # (graph_runner._grammar_defers); the others stay overlapped
-        if getattr(server_args, "enable_speculative_decoding", False) or getattr(server_args, "speculative_algorithm",
-                                                                                  None):
+        algorithm = getattr(server_args, "speculative_algorithm", None)
+        # NEURON_EAGLE3 masks its grammar requests itself (one verify row each, after SGLang's grammar barrier)
+        eagle3 = str(algorithm or "").upper() == "NEURON_EAGLE3"
+        if (getattr(server_args, "enable_speculative_decoding", False) or algorithm) and not eagle3:
             raise ValueError("SGLANG_NEURON_DEVICE_GRAMMAR=1 is not served with speculative decoding")
         return
     if sampling.sampler_mode() != sampling.HOST_SAMPLER:
