@@ -2574,3 +2574,42 @@ Normal server, greedy, 6.4 in flight, 67 waited:
   blocks are spread.
 - Logs in /tmp/trf/joblogs/q3vl-pfbal-logs (route.json, rankb.json, rankb.log, an_*.txt) and
   /tmp/trf/joblogs/q3vl-pfbal-scripts (route_stats.py, rank_bench.py, an1-4.py, pod.yaml).
+
+### 2026-12-21: 13-row greedy-tail program blocked by the runtime (q3vl-gt13-warm 9ac7100, not merged)
+
+Goal: SGLANG_NEURON_SAMPLER_GREEDY_TAIL up to 13 rows, so greedy traffic at 13 streams saves the ~0.53 ms the
+topk_topp tail costs over the greedy tail (660 against 127 us; about +5% on 101.5 tok/s). Pod q3vl-gt13-dev, node 22,
+customer config (topk_topp, device grammar, ladder 2048,4096, batches 1 2 3 4 6 7 13).
+
+- Reproduced with MAX_ROWS=13 (plugin 09ed50d). The 13-row 2048-context greedy-tail program dies on its first warm-up
+  run: a 30 s execution timeout on every core, "Failed to receive MODEL_STOP notification from all TOPSPs", then
+  sequencer BAD_OPCODE (MD 0xb8, block 5), NRT 1004. No engine reports a start.
+- What decides it: whether that program and the 13-row 32768-context drawing program are both loaded. The order and the
+  number of programs don't matter.
+  - 13-row programs warmed first, each greedy one right after its twin: the 2048 and 4096 greedy programs run, then the
+    32768 drawing program dies.
+  - The greedy tail only at 2048, in either order: dies.
+  - The 4096 drawing program dropped too, so the only 13-row programs are drawing 2048, drawing 32768 and greedy 2048:
+    dies.
+  - The greedy tail at 4096 and 32768: dies at the 4096 greedy one.
+  - The greedy tail only at 32768, beside all three drawing programs: warms (4 programs with 13 rows). That program
+    would put 13-row steps on the 32768 context, which costs far more than it saves: with rows decoding over 8192, 13 streams
+    ran 77.4 tok/s a stream against 108.5 over 2048 (Decode: the 32k context).
+- Not the cause, measured: device memory (85 MB a core in use at the crash); the count of 13-row programs; NEFF
+  size.
+- Runtime switches that change nothing: NEURON_RT_DBG_INDIRECT_MEMCPY_BOUND_CHECK=1 (no bound error),
+  NEURON_RT_DISABLE_PACK_DESCRIPTORS=1, NEURON_RT_INSTR_FETCH_ON_H2D=1 and =0,
+  NEURON_RT_DBG_ENABLE_BRANCH_PREFETCH=0, NEURON_RT_DBG_BRANCH_LABEL_ALIGN_THRESH=0.
+  NEURON_RT_DBG_INST_VALIDITY_CHECK=1 rejects the first prefill program (opcode 149), so it can't be used.
+- Runtime logs (NEURON_RT_LOG_LEVEL=INFO):
+  - Each 13-row 2048/4096 program has two spill-reload rings of ~188k descriptors a core.
+  - The 13-row 32768 program gets ~53 refill rings of ~3.5k descriptors.
+  - Collectives: 97 all-reduces plus one all-gather (6721 elements drawing, 39 greedy).
+  - Nothing in these tells the clashing pair apart from the pairs that run. The same pairwise failure is behind the
+    earlier 8-13 row and extra-context crashes (2026-12-18 / 19 above). Root cause open; it needs the Neuron runtime
+    team.
+- No A/B: no 13-row greedy-tail program that helps can be loaded. **Blocked**, nothing merged.
+  - MAX_ROWS stays 7 on vision.
+  - Fork branch q3vl-gt13-warm keeps the knobs: GREEDY_TAIL_CONTEXTS, GREEDY_TAIL_DROP_CONTEXTS, and the widening of a
+    13-row step to a context that has its program.
+- Logs: /tmp/trf/joblogs/q3vl-gt13-*.log (rep13.server.log is the full crash log).
