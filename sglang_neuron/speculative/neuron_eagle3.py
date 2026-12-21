@@ -199,7 +199,7 @@ def worker_class():
             for req, start, n in zip(batch.reqs, batch.prefix_lens, batch.extend_lens):
                 if req.grammar is not None:
                     raise ValueError(f"{ALGORITHM} stage 1 serves requests without a grammar")
-                eagle3.PREFILL_NEXT[int(req.req_pool_idx)] = next_ids_of(req, int(start), int(n))
+                eagle3.PREFILL_NEXT[int(req.kv.req_pool_idx)] = next_ids_of(req, int(start), int(n))
                 self.drafts.pop(req.rid, None)
             result = self._target_worker.forward_batch_generation(batch)
             result.next_draft_input = placeholder_draft_input()
@@ -233,7 +233,7 @@ def worker_class():
                     raise ValueError(f"{ALGORITHM} stage 1 verifies greedy requests without a grammar")
                 L = len(req.origin_input_ids) + len(req.output_ids)
                 held = self.drafts.get(req.rid)
-                rows.append(int(req.req_pool_idx))
+                rows.append(int(req.kv.req_pool_idx))
                 lens.append(L)
                 last.append(int(req.output_ids[-1]))
                 drafts.append(held[1] if held is not None and held[0] == L else [-1] * k)
