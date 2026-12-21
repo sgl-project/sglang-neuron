@@ -1104,6 +1104,7 @@ class NeuronModelRuntime:
                 raise RuntimeError(f"a {bs_real}-request prefill on a {bucket}-token graph: packing runs neither KV "
                                    "context parallelism nor a sliding-window pool")
             T = bucket
+            n = md.num_tokens
             seg = self.buckets.prefill_token_buckets[-1]
             k = T // seg
             if bs_real > k:
