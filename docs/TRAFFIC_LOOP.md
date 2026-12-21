@@ -2449,3 +2449,44 @@ Normal server, greedy, 6.4 in flight, 67 waited:
   hand-off itself (copies of each head, ~1.5 ms over the wire ceiling) and the decode's cold first step (~4.3 ms).
 - Logs in /tmp/trf/joblogs/q3vl-pdlo-*: q3vl-pdlo-run_{mctl,mloc,mn,cctl,cn}(.txt) traced runs and joins,
   q3vl-pdlo-ab.log, q3vl-pdlo-gates.log, q3vl-pdlo-scripts.
+
+### 2026-12-21: prefill device time split; 128-token expert blocks (q3vl-pfk-expert 6ae30f7, closed)
+
+- Fresh serve-window profile of rank 0 at customer settings (plugin 7cb793d): 1024 prefill 41.0 ms (doc had 42.9),
+  2048 prefill 56.2 ms. Collective-only time 9.6 ms at 1024 and 17.2 ms at 2048.
+- One layer at 1024 (2048 in brackets), median of layers 8-40:
+  - attention segment 156 us (207): QKV ~20, flash ~55, rest is out proj, norms and adds. Ceiling ~15 us.
+  - MoE segment 402 us (438): router and mapping (find_nonzero, indexed_flatten, cumsum) ~100 us before the first
+    block, ceiling ~10; the expert block loop ~295 us, ceiling ~45 (the hit experts' weights at 1.2 TB/s a rank).
+  - collectives about 38 us per all-gather or reduce-scatter (~70 at 2048); the MoE reduce-scatter is 80 us (185),
+    the extra being waits on slower ranks.
+- Ranked by measured minus ceiling over a prefill: expert loop ~12 ms, attention ~6.7 ms, router and mapping ~4.5 ms.
+  Collectives are larger, but their levers are already refuted.
+- What changed against the earlier estimate: inside the expert loop the Tensor engine is ~85% busy, not the 17%
+  assumed when smaller blocks were closed by estimate. It is busy on 256-column padded blocks that carry only 33-77
+  real tokens per expert: gate/up 19.4 ms, transposes 9.8 ms and down 5.7 ms of PE time (both cores summed).
+  Matmul time scales with the moving columns (256 columns ~271 ns, 512 ~377 ns), so 128-token blocks were reopened.
+- Build (fork branch q3vl-pfk-expert, opt-in SGLANG_NEURON_MOE_HYBRID_B128): a private copy of nkilib's shard-on-I
+  hybrid with B=128. In it, each core keeps its partial down output in bf16 and swaps H halves with the other core,
+  then adds, scales by affinity and stores its own half. Mode 2 also pipelines the next block's token load, hidden
+  gather and weights under the current block.
+- Microbench, core 0, 8 experts, seeded routing (control / mode 1 / mode 2):
+  - 1024 rows with 533 real: 474 / 413 / 413 us.
+  - 2048 rows with 1232 real: 532 / 462 / 445 us.
+  - Both modes byte-equal to the control. Mode 2 first gave NaN in core 1's half: the library's down-weight loader
+    allocates new tiles, so the prefetch filled tiles nobody read. Fixed with its own loader (6ae30f7).
+  - Per block 39.6 -> 31.7 us; fixed head ~9 us and tail ~9 us per block remain.
+- Serving profile with mode 1: 1024 prefill 41.0 -> 39.3 ms, 2048 prefill 56.2 -> 58.8 ms. Rank 0's MoE segment
+  went 402 -> 342 us at 1024 but its reduce-scatter wait rose 80 -> 99 us. At 2048 it went 438 -> 471 us, with the
+  wait 185 -> 220 us.
+  - Routing is skewed. A hot rank's full 256-token block now costs two 128-token blocks (~63 us against ~40), and
+    the slowest rank sets every layer's time. Smaller blocks help cold ranks and hurt the hot one.
+  - First token on the profiled servers: moderation 59-60 against 54-58 ms, chat 77-79
+    against 70-77 ms.
+- **Refuted** under the 5 ms line: -1.7 ms of device time at 1024, +2.6 ms at 2048. Mode 2 adds nothing at 1024
+  in the microbench, so no end-to-end A/B or gates were run. Not merged.
+- Left movable: the per-block fixed head and tail (~18 us a block on the hot rank) and the router and mapping
+  (~90 us a layer over its ceiling). Any expert change must be judged on the hot rank, not on rank 0 or uniform
+  routing.
+- Logs in /tmp/trf/joblogs/q3vl-pfk-logs (seg_ctl, seg_b128, ins_ctl, blk_bench, it_bb128) and
+  /tmp/trf/joblogs/q3vl-pfk-scripts.
