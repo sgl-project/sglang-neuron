@@ -235,6 +235,14 @@ class SampledExecution(nn.Module):
     def forward(self, **kwargs):
         rank = self.group.rank_in_group_tensor
         vocab_mask = kwargs.pop("sampling_vocab_mask", None)  # SGLANG_NEURON_DEVICE_GRAMMAR
+        temps = kwargs.get("sampling_temperatures")
+        if self.mode == "topk_topp" and temps is not None and temps.ndim == 2:
+            # topk_topp's all-greedy decode steps (SGLANG_NEURON_SAMPLER_GREEDY_TAIL, temperatures [rows, 1]): the
+            # tokens its temperature-0 rows take, without the draw's noise, filter pool and their gather
+            for name in ("sampling_temperatures", "sampling_seeds", "sampling_filters"):
+                kwargs.pop(name, None)
+            return sampling.greedy_sharded_logits(sampling.mask_vocab(self.model_graph(**kwargs), vocab_mask),
+                                                  self.group, rank, self.vocabulary_size)
         if self.mode == "greedy":
             return sampling.greedy_sharded_logits(sampling.mask_vocab(self.model_graph(**kwargs), vocab_mask),
                                                   self.group, rank, self.vocabulary_size)

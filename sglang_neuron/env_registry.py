@@ -27,6 +27,8 @@ KNOBS: dict = {
     "SGLANG_NEURON_DEVICE_GRAMMAR_ROW_SPLIT": CONFIG,
     "SGLANG_NEURON_MAX_TOP_LOGPROBS": CONFIG,
     "SGLANG_NEURON_SAMPLED_DECODE_O2": CONFIG,
+    "SGLANG_NEURON_SAMPLER_GREEDY_TAIL": CONFIG,
+    "SGLANG_NEURON_SAMPLER_GREEDY_TAIL_MAX_ROWS": CONFIG,
     # a PD prefill streams each streamed request's first token while its KV moves (sglang_patches/pd_prefill_first_token)
     "SGLANG_NEURON_PD_PREFILL_FIRST_TOKEN": CONFIG,
     # GPT-OSS's expert numeric format (models/gpt_oss/config.expert_format)

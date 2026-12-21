@@ -378,6 +378,21 @@ def _tempered_scores(logits, rank, vocabulary_size, temperatures, row_keys):
     return logits, sampled, inverse, score
 
 
+def greedy_tail() -> bool:
+    """SGLANG_NEURON_SAMPLER_GREEDY_TAIL=1 (default off, topk_topp): a decode step whose rows are all greedy runs a
+    second decode program per shape whose tail is greedy_sharded_logits, the tokens topk_topp's temperature-0 rows take
+    (the smallest id among the maxima; logprobs to fp32 rounding), without the Gumbel noise, the filter pool and its
+    larger gather. Costs one more decode program per shape (compile and load) and a program-switch fence whenever a
+    batch turns all-greedy or sampled."""
+    return os.environ.get("SGLANG_NEURON_SAMPLER_GREEDY_TAIL", "0") == "1"
+
+
+def greedy_tail_max_rows() -> int:
+    """SGLANG_NEURON_SAMPLER_GREEDY_TAIL_MAX_ROWS (default 7): the largest decode batch bucket that gets the greedy-tail
+    program; larger buckets keep the drawing program for all-greedy steps too."""
+    return int(os.environ.get("SGLANG_NEURON_SAMPLER_GREEDY_TAIL_MAX_ROWS", "7"))
+
+
 def _pool_topk(values, k):
     """Sorted top-k of the filter pool on device: the NKI kernel where one fits the shape, else
     the reduction-based _exact_topk. Never torch.topk on a device tensor: it lowers to the
