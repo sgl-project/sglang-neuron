@@ -2202,3 +2202,82 @@ residual/all-reduce boundary (HS_RESID) and the sampler.
   tower and the host image path together (~17 ms over their ceilings, split ~8 / 4.5 / 4), or the prefill kernel.
 - Logs in /tmp/trf/joblogs/q3vl-img-*: q3vl-img-logs (servers and A/B passes), q3vl-img-run_* (traced runs and
   joins), q3vl-img-burst-summary.txt, q3vl-img-scripts.
+
+### 2026-12-21: mixed customer traffic replay, one replica, split serving against the normal server
+
+- What it measures: what a customer request sees under the customer's own mix instead of one kind at a fixed
+  stream count. Poisson arrivals, mix 40% chat, 20% chat with the 512x295 JPEG (a fresh image each request), 20%
+  forced tool calls, 20% moderation; ~1.2k in and 400 out (tool calls end at the grammar, 309-360 tokens), moderation
+  ~530 in and 20 out; streaming chat completions, qwen tool-call parser, 32k context. In flight is capped at 13: an
+  arrival that finds 13 waits for a slot (counted below); first token is timed from the send, after that wait.
+  Rate 1.955 requests/s, set by a 90 s calibration on the normal server so it holds ~6 in flight (5.6 sampled),
+  then the same rate and the same arrival sequence on all four 10-minute runs (~1175 requests each, 0 errors).
+  Sampled: temperature 0.7, top_p 0.8, top_k 20; greedy: temperature 0.
+- Setups: split serving, prefill and decode servers of 4 chips each on node -9 (8 chips), the plugin balancer with
+  `--prefill-first-token`, the merged flags on: prefill first token, grammar row split on the decode,
+  QWEN3_VL_LOWC_WIDE=1 and SGLANG_NEURON_SAMPLER_GREEDY_TAIL=1 on both. Normal: one 4-chip server on node -72 with
+  the customer config only (no greedy tail). Plugin 8385125 (code as of 7cb793d), qwen3-vl f473e50. Image gate on
+  both: 3 cold runs identical, the same answer on both.
+- Driver: /tmp/trf/joblogs/q3vl-mix-scripts/mix_replay.py (not in the repo). Cells are p50 / p90 / p99; for tok/s
+  the p90 and p99 are the rates 90% and 99% of requests reach (the slow side).
+
+Split serving (8 chips), sampled, 5.0 in flight on average, 10 arrivals waited for a slot:
+
+| kind | first token ms | decode tok/s | end to end ms |
+|---|---|---|---|
+| chat | 84 / 104 / 146 | 120 / 98 / 94 | 3403 / 4142 / 4365 |
+| chat + image | 95 / 101 / 158 | 121 / 98 / 94 | 3422 / 4209 / 4433 |
+| forced tool call | 94 / 100 / 160 | 106 / 95 / 89 | 3176 / 4044 / 4430 |
+| moderation | 67 / 73 / 134 | - | 259 / 289 / 326 |
+
+Split serving, greedy, 5.4 in flight, 39 waited:
+
+| kind | first token ms | decode tok/s | end to end ms |
+|---|---|---|---|
+| chat | 85 / 115 / 182 | 116 / 94 / 51 | 3533 / 4323 / 7925 |
+| chat + image | 96 / 118 / 172 | 120 / 94 / 52 | 3454 / 4353 / 7889 |
+| forced tool call | 95 / 110 / 185 | 107 / 94 / 55 | 3343 / 4195 / 6764 |
+| moderation | 67 / 93 / 182 | - | 261 / 306 / 812 |
+
+Normal server (4 chips), sampled, 5.6 in flight, 34 waited:
+
+| kind | first token ms | decode tok/s | end to end ms |
+|---|---|---|---|
+| chat | 80 / 110 / 143 | 103 / 82 / 76 | 3971 / 4963 / 5368 |
+| chat + image | 91 / 116 / 157 | 101 / 80 / 76 | 4088 / 5093 / 5399 |
+| forced tool call | 92 / 104 / 148 | 94 / 78 / 64 | 3232 / 4710 / 5228 |
+| moderation | 63 / 83 / 149 | - | 264 / 379 / 450 |
+
+Normal server, greedy, 6.4 in flight, 67 waited:
+
+| kind | first token ms | decode tok/s | end to end ms |
+|---|---|---|---|
+| chat | 81 / 118 / 153 | 93 / 79 / 67 | 4373 / 5160 / 6103 |
+| chat + image | 91 / 111 / 157 | 94 / 78 / 67 | 4343 / 5211 / 6087 |
+| forced tool call | 93 / 108 / 157 | 90 / 76 / 67 | 3969 / 4904 / 5806 |
+| moderation | 63 / 81 / 131 | - | 267 / 387 / 450 |
+
+- Against the targets, both setups, both samplings: first token 50-100 ms is met at p50 for every kind (63-96 ms)
+  and missed at p90 for chat, images and tool calls (100-118 ms; split sampled closest at 100-104), met at p90 for
+  moderation (73-93); 71-90% of chat, image and tool requests land under 100 ms. 285 tok/s is met by no request:
+  at ~6 in flight the mix decodes at 90-121 tok/s at p50, about the closed loop's 13-stream rate (104 normal, 124
+  split) rather than its 6-stream rate (142, 158). Likely why: with 20% tool calls most batches hold a grammar row,
+  which stops the step from overlapping the next, and on the normal server prefills arrive between steps.
+  Moderation ~115 ms is met by no call: 259-267 ms at p50 on both, the closed-loop "beside 5 chat streams" case
+  (180-197 ms) plus the mix's prefills and tool-call steps.
+- Split against normal at the same arrivals: decode +17% (sampled 120 vs 103) and +24% (greedy 116 vs 93) at p50,
+  +20% at p90; end to end -14% (chat 3.40 vs 3.97 s sampled); moderation p90 289 vs 379 ms; first token +2..4 ms
+  at p50. Twice the chips.
+- Greedy is slower than sampled on the normal server (chat 93 vs 103): greedy tool calls run longer (344 vs 309
+  tokens), so more requests overlap (6.4 vs 5.6 in flight). On split the greedy tail keeps p50 near sampled, but
+  one ~10 s stretch (all 13 slots full after a burst of 10 arrivals in 3 s) ran the decode at 35-55 tok/s a stream
+  (~450 tok/s for 13 rows against ~1600 normally) and makes the whole p99 column (38 requests of 1175). No graph was
+  first used then, no error, no retraction; not seen in the sampled run or at 3 requests/s. Cause not isolated.
+- Load per replica: at 1.955 requests/s (the customer's ~6 in flight) both setups hold. At 3.0 requests/s for 5
+  minutes (sampled): normal 11.3 in flight, 445 of 904 arrivals waited for a slot (p50 0.23 s), decode p50 79 tok/s;
+  split 9.2 in flight, 188 of 904 waited (p50 0.19 s), decode p50 99 tok/s, first token p50 66-97 ms on both. So a
+  load of N requests/s needs about N / 2 replicas at the customer's ~6 in flight (4 chips each normal, 8 split);
+  N / 3 is past the 13-stream cap on the normal server and at it on split. The doc's 1P2D result (one prefill feeds
+  two decode servers at the same rate) brings split to ~6 chips a replica.
+- Logs: /tmp/trf/joblogs/q3vl-mix-logs (replay logs and per-request JSON, server logs, balancer trace),
+  scripts and pod files in /tmp/trf/joblogs/q3vl-mix-scripts.
