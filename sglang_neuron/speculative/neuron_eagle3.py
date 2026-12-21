@@ -118,7 +118,7 @@ def next_ids_of(req) -> list:
 
 
 class StepClock:
-    """Mean host times of the decode steps (``SGLANG_NEURON_EAGLE3_CLOCK=N``: log every N steps)."""
+    """Mean host times of the decode steps (``QWEN3_VL_SPEC_CLOCK=N``: log every N steps)."""
 
     def __init__(self, every: int):
         self.every, self.n, self.sums, self.last_exit = every, 0, {}, None
@@ -155,7 +155,7 @@ def worker_class():
             self.req_to_token_pool, self.token_to_kv_pool_allocator = target_worker.get_memory_pool()
             # rid -> (length the drafts verify at, drafts)
             self.drafts = {}
-            self.clock = StepClock(int(os.environ.get("SGLANG_NEURON_EAGLE3_CLOCK", "0")))
+            self.clock = StepClock(int(os.environ.get("QWEN3_VL_SPEC_CLOCK", "0")))
             logger.info("%s worker: k = %d, host-synchronous", ALGORITHM, self.k)
 
         def init_cuda_graphs(self):
