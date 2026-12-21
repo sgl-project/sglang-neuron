@@ -227,6 +227,17 @@ class BucketConfig:
                                  f"{sorted(SUPPORTED_KV_SEGMENT_SIZES)}, a multiple of the attention TP size "
                                  f"({attn_tp_size}) and above it")
             prefill_buckets = below + [chunked_prefill_size]
+        # opt-in: more prefill token buckets below the chunk that are not KV segment tiles (comma list), each run with
+        # the largest supported tile below it as its prior segment tile (prefill_kv_tile), e.g. 640 for a 533-token
+        # prompt that would otherwise pad to the 1024 graph
+        extra = prefill_extra_buckets() if prefill and prefill_ladder else []
+        bad = [t for t in extra if not fits(t) or t < min(SUPPORTED_KV_SEGMENT_SIZES)]
+        if bad:
+            raise ValueError(f"{PREFILL_EXTRA_BUCKETS_ENV} {bad}: an extra prefill bucket must be a multiple of {P_MAX} "
+                             f"and of the attention TP size ({attn_tp_size}), and at least "
+                             f"{min(SUPPORTED_KV_SEGMENT_SIZES)}")
+        if extra:
+            prefill_buckets = sorted(set(prefill_buckets) | {t for t in extra if t < chunked_prefill_size})
         return cls(block_size, max_model_len, prefill_buckets,
                    decode_batch_buckets(decode_batch_sizes, max_running_requests), contexts, kv_shards,
                    dcp_context_rule)
@@ -270,20 +281,34 @@ def decode_batch_buckets(listed, max_running_requests: int) -> List[int]:
 
 
 PREFILL_KV_TILE_ENV = "SGLANG_NEURON_PREFILL_KV_TILE"
+PREFILL_EXTRA_BUCKETS_ENV = "SGLANG_NEURON_PREFILL_EXTRA_BUCKETS"
 DECODE_CONTEXTS_ENV = "SGLANG_NEURON_DECODE_CONTEXTS"
 DECODE_CONTEXT_LADDER_ENV = "SGLANG_NEURON_DECODE_CONTEXT_LADDER"
+
+
+def prefill_extra_buckets() -> List[int]:
+    """SGLANG_NEURON_PREFILL_EXTRA_BUCKETS (opt-in): prefill token buckets added below the chunk (BucketConfig.build)."""
+    return sorted({int(t) for t in os.environ.get(PREFILL_EXTRA_BUCKETS_ENV, "").split(",") if t.strip()})
 
 
 def prefill_kv_tile(bucket: int) -> int:
     """The segmented prefill kernel's prior-KV segment tile for a prefill token bucket: the bucket itself, or, for a
     bucket that is not a supported tile, SGLANG_NEURON_PREFILL_KV_TILE (opt-in, a supported tile dividing the bucket,
     e.g. 512 for a 1536 bucket). The kernel sizes the active segment by the query rows, not the tile, so rows and tile
-    may differ; a supported bucket keeps itself as its tile, so its graph is unchanged with the variable set."""
+    may differ; a supported bucket keeps itself as its tile, so its graph is unchanged with the variable set. A bucket of
+    SGLANG_NEURON_PREFILL_EXTRA_BUCKETS that neither rule tiles takes the largest supported tile dividing it (512 for
+    1536, as SGLANG_NEURON_PREFILL_KV_TILE=512 does), else the largest below it (a power of two, so the kernel's segment count by multiply-and-floor stays exact; its active segment is the rows, a partial
+    last K tile as for a prompt shorter than 512)."""
     from sglang_neuron.utils.bucket_utils import SUPPORTED_KV_SEGMENT_SIZES
 
     tile = int(os.environ.get(PREFILL_KV_TILE_ENV, "0") or 0)
     if tile and bucket not in SUPPORTED_KV_SEGMENT_SIZES and bucket % tile == 0:
         return tile
+    if bucket not in SUPPORTED_KV_SEGMENT_SIZES and bucket in prefill_extra_buckets():
+        below = [t for t in SUPPORTED_KV_SEGMENT_SIZES if t < bucket]
+        dividing = [t for t in below if bucket % t == 0]
+        if dividing or below:
+            return max(dividing or below)
     return bucket
 
 
