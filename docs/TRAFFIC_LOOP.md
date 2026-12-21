@@ -2130,3 +2130,75 @@ Gate: 3 cold runs identical, and the same answers as the control.
 (QKV/W_out weights, the K/V gathers and the output store), with the engine chains hidden under it. Every
 attention-internal chain at 1 row is now closed under the 3 us line. What is left at 1 row is the
 residual/all-reduce boundary (HS_RESID) and the sampler.
+
+### 2026-12-21: image first token on split serving: split, a batched vision tower, closed
+
+- Question: on split serving (4 prefill + 4 decode chips, customer config, plugin vision 9a00915), where does an image
+  request's first token go, and can 13 image requests sent at once get 10 ms or more off it?
+- Layout: two 4-device pods on -95 (prefill q3vl-img-p, decode q3vl-img-d), the plugin balancer with
+  `--prefill-first-token`, cb-run scripts. Each image request (512x295 JPEG, 1160 tokens in, 400 out) has a `tft`
+  rid; QWEN3_VL_TFT_TRACE marks it on the prefill server (two new marks around the image's prefetched decode and the
+  early tower call, fork branch q3vl-img-trace 905c5a7, trace only) and the client's send and first token join them.
+- One request at 1 stream, median of 12, ms from the client's send (parts add up to the client's 91.5):
+  - client to the prefill's handler, through the balancer: 2.7 (ceiling ~1);
+  - chat template: 3.1, with the JPEG decode (0.6) beside it in the prefetch pool (ceiling ~1);
+  - tokenize and the image processor (resize to 512x288, uint8 patches, hash): 5.2 (ceiling ~1);
+  - to the scheduler: 5.0, against 0.75 for a text request (ceiling ~0.5);
+  - scheduler intake to the prefill launch (the bootstrap with the decode): 3.7, as text;
+  - prefill launch to result: 68.8. Inside it, the vision tower is 10.2-11.8 ms with a device sync (QWEN3_VL_VISION_TIMING;
+    ~4 ms of it is the host call, with a ~2 ms rank meeting at the program switch). Its ceiling is ~2 ms: each rank
+    reads the tower's 1.07 GB of weights under SP (~0.9 ms) and does 27 small KV all-gathers (~1 ms). The rest is
+    the 2048-token prefill, ~55 ms on the device (ceiling ~5, see Prefill);
+  - result to the client: 1.9 (ceiling ~0.5).
+  - The KV transfer (30 MB a rank at 7.2 GB/s, ~4 ms) and the first decode step come after the first token, since the
+    prefill streams it, so they cost 0 ms of it.
+- 13 streams sent at once, 3 requests each (the vision bench), first token median of the 39: 103-112 ms (controls).
+  That median is set by each stream's second and third requests, which arrive spread out (97-106 ms, two runs). They
+  have the same parts as 1 stream, plus ~4.5 ms of scheduler wait and a median 7.5 ms on the device behind another
+  request's prefill. The real burst, each stream's first request, gets its first token from 113-146 ms (first) to
+  819-860 ms (last), mean 490-531, prefill after prefill:
+  - each request holds the prefill device ~54 ms (2048 graph) plus its tower;
+  - the scheduler runs the waiting requests' tower calls one at a time, ~8 ms of host each, because the program-switch
+    fence waits for the device; requests that reached the tokenizer by 60 ms reach the scheduler at ~130 ms.
+  - A cold server's first burst also spends ~650 ms in the tokenizer (its first image processing). The bench's warm-up
+    request takes it.
+- Ranked by measured minus ceiling: the burst's wait behind other prefills (the device is busy; only fewer device ms a
+  request moves it); the 2048 prefill (~50, kernel level, closed in earlier sections); the tower on the path (~8);
+  the image features to the scheduler (~4.5); the image processor (~4); the second and third requests' collisions
+  (~9-12, which follow the service time).
+- Tested, batching the vision tower across concurrent requests: QWEN3_VL_VISION_BATCH=4,13 (opt-in, default off), fork
+  branch q3vl-img-vbatch b1255b1. It adds a 4- and a 13-image tower graph, built the SP way (each rank holds its rows
+  of every image, attention stays within each image). New images taken in together run in one call, and on the
+  prefill server the queue's images run right before the batch is built. A/B in one pod, in turn: candidate, control,
+  candidate, control (the control is the same commit, flag off):
+  - bench median at 13 streams: 111 / 111 / 105 and 109 / 113 / 112 ms against 105 / 103 / 108 and 112 / 111 / 105.
+    No gain (+3 ms, inside the 9 ms control spread).
+  - the burst (traced, two runs each pass): mean 465-484 against 490-531 ms, last 791-808 against 819-860 ms. That is
+    40 ms better on average and ~50 ms better for the last request. The tower calls fall from 13 to 2-3 (e.g. 1, 2,
+    then 10 images).
+  - 1 stream: image 93 / 93 against 93 / 93 ms; chat first token 81 / 81 against 80 / 83 ms, 265 tok/s on both;
+    moderation 139-141 ms on both.
+  - Rows: the warm-up check (random images, batched against the one-image graph) finds 94% of the values different.
+    The max difference is 0.97 on values up to 8.6 in the merged features and up to 0.22 in the deepstack features.
+    The 4- and 13-image graphs agree with each other. So the batched rows are not byte-equal to today's, which fails
+    the identical-answer gate under load. Unlike text, the image gates ran no batched calls, since gate requests come
+    one at a time.
+  - **Refuted.** No gain on the 13-stream first token (kill line: 10 ms and over the control noise), and the rows
+    differ. It helps only the burst's tail. Not merged.
+- Also refuted or closed:
+  - uint8 features inline in the request (QWEN3_VL_PIXELS_U8_INLINE=1, already in the plugin): to the scheduler
+    5.05 -> 4.4 ms, but intake to launch 3.7 -> 7.2. 1 stream 94.7 against 91.5 ms. Refuted.
+  - the tower over 4-rank groups (QWEN3_VL_VISION_TP=4 with SP): 10.6-11.2 ms in serving against 10.2-11.8. No gain.
+  - overlapping request N+1's tower with request N's prefill: closed. Both run on the same 16 cores, one program at a
+    time, and the tower is already queued while the previous prefill runs.
+  - a chunked or batched prefill of several image requests: closed by estimate. The plugin admits one request per
+    prefill forward (general_plugin._one_request_per_prefill), and a 1160-token prompt pads to the 2048 graph. Packing
+    two or three prompts into 2048 or 4096 tokens would serve the burst ~1.8x faster (last request ~850 -> ~480 ms),
+    but the median would not move. It needs a multi-sequence prefill graph: per-sequence causal masks over the KV
+    segments, two images in a chunk, M-RoPE per request, one LM-head row each, two page sets and transfers.
+  - JPEG decode off the scheduler thread: closed. It already runs in the tokenizer's prefetch pool (0.6 ms, beside the
+    chat template), not on the scheduler.
+- What is left for the 13-stream image median: the unqueued path (~91 ms) plus collisions. Taking 10 ms off needs the
+  tower and the host image path together (~17 ms over their ceilings, split ~8 / 4.5 / 4), or the prefill kernel.
+- Logs in /tmp/trf/joblogs/q3vl-img-*: q3vl-img-logs (servers and A/B passes), q3vl-img-run_* (traced runs and
+  joins), q3vl-img-burst-summary.txt, q3vl-img-scripts.
