@@ -108,12 +108,10 @@ def register() -> None:
                                   spec_class=_spec_algo_class())(lambda server_args: worker_class())
 
 
-def next_ids_of(req) -> list:
-    """The next token of each row of the request's prefill chunk: the prompt's (or its earlier output's) next token,
-    -1 for the last token so far (its next token is the prefill's sample)."""
+def next_ids_of(req, start: int, n: int) -> list:
+    """The next token of each row of the request's prefill chunk (its ``n`` rows from position ``start``): the
+    prompt's (or its earlier output's) next token, -1 for the last token so far (its next is the prefill's sample)."""
     ids = list(req.origin_input_ids) + list(req.output_ids)
-    start = len(req.prefix_indices)
-    n = int(req.extend_input_len)
     return [int(ids[p + 1]) if p + 1 < len(ids) else -1 for p in range(start, start + n)]
 
 
@@ -198,10 +196,10 @@ def worker_class():
         def _prefill(self, batch):
             from sglang_neuron.models.qwen3_vl_moe import eagle3
 
-            for req in batch.reqs:
+            for req, start, n in zip(batch.reqs, batch.prefix_lens, batch.extend_lens):
                 if req.grammar is not None:
                     raise ValueError(f"{ALGORITHM} stage 1 serves requests without a grammar")
-                eagle3.PREFILL_NEXT[int(req.req_pool_idx)] = next_ids_of(req)
+                eagle3.PREFILL_NEXT[int(req.req_pool_idx)] = next_ids_of(req, int(start), int(n))
                 self.drafts.pop(req.rid, None)
             result = self._target_worker.forward_batch_generation(batch)
             result.next_draft_input = placeholder_draft_input()
