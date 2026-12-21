@@ -465,12 +465,13 @@ def _wide_affs(tp, msl, E, NS, chunks, aff_scale):
 
 @nki.jit
 def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn_scale=None, fp8_col_scale=None,
-                  fp8_down_bf16=False):
+                  fp8_down_bf16=False, h=None):
     """x [T, H] bf16 (pre-norm), gamma [1, H], router_w [H, E] bf16, w_all [E, 128, H / 128 * 2I + H / 2] bf16
     (pack_expert_weights of the served gate_up / down), or float8_e4m3fn (quantize_packed_fp8) with its two scales as
     fp8_gu_scale / fp8_dn_scale, or with its per-column scales as fp8_col_scale [E, 2, 2I] (quantize_packed_fp8_col).
     fp8_down_bf16 (with the constant scales): w_all is quantize_packed_gu_fp8's layout, e4m3fn gate/up and the down
-    rows' bf16 bytes (viewed as bf16 in SBUF; fp8_dn_scale 1.0). Returns the fp32 partial [T, H]."""
+    rows' bf16 bytes (viewed as bf16 in SBUF; fp8_dn_scale 1.0). Returns the fp32 partial [T, H]. With ``h`` [T, H]
+    (QWEN3_VL_LOWC_RESID): the block's input is x + h, and the kernel returns (partial, x + h)."""
     T, H = x.shape
     E = router_w.shape[1]
     H1 = H // P
@@ -527,9 +528,26 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
 
     # norm, feature-major x^T [128, H1, T] (h = h1 * 128 + p, the weights' row order), router logits
     x_sb = nl.ndarray((T, H), dtype=x.dtype, buffer=nl.sbuf)
-    nisa.dma_copy(dst=x_sb, src=x, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+    xo = None
+    if h is None:
+        nisa.dma_copy(dst=x_sb, src=x, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+    else:
+        # QWEN3_VL_LOWC_RESID: the layer's first residual add here (x + h, the all-reduced attention output), both
+        # operands loaded at once on the two hardware queues, summed on Vector (fp32 sum rounded to x's dtype, as the
+        # graph's add, as moe_lowc_t1 does), the sum stored (each core its H half) for the second add
+        kernel_assert(tuple(h.shape) == (T, H), f"h must be [T, H] (got {tuple(h.shape)})")
+        xr_sb = nl.ndarray((T, H), dtype=x.dtype, buffer=nl.sbuf)
+        h_sb = nl.ndarray((T, H), dtype=h.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=xr_sb, src=x, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+        nisa.dma_copy(dst=h_sb, src=h, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
+        nisa.tensor_tensor(dst=x_sb, data1=xr_sb, data2=h_sb, op=nl.add)
+        xo = nl.ndarray((T, H), dtype=x.dtype, buffer=nl.shared_hbm)
     g16 = nl.ndarray((H1, P), dtype=gamma.dtype, buffer=nl.sbuf)  # gamma as H1 rows of 128
     nisa.dma_copy(dst=g16, src=gamma.reshape((H1, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
+    if xo is not None:  # behind the gamma load on its queue (gamma is on the router's path)
+        Hc = H // nc
+        nisa.dma_copy(dst=xo[:, s * Hc : (s + 1) * Hc], src=x_sb[:, s * Hc : (s + 1) * Hc],
+                      dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
     tpg = nl.ndarray((P, H1), dtype=gamma.dtype, buffer=nl.psum)
     nisa.nc_transpose(dst=tpg, data=g16)
     gT = nl.ndarray((P, H1), dtype=gamma.dtype, buffer=nl.sbuf)  # gT[p, h1] = gamma[h1 * 128 + p]
@@ -874,7 +892,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
                 half = nl.ndarray((HP, NCH, OCH), dtype=nl.float32, buffer=nl.sbuf)
                 nisa.tensor_copy(dst=half, src=acc[HP * a : HP * a + HP], engine=nisa.engine.scalar)
                 store_w(half, a)
-            return out
+            return out if xo is None else (out, xo)
         # LNC2: core s keeps down half s (rows 64s .. 64s + 64) and adds the other core's partial of it
         mine = nl.ndarray((HP, NCH, OCH), dtype=nl.float32, buffer=nl.sbuf)
         oth = nl.ndarray((HP, NCH, OCH), dtype=nl.float32, buffer=nl.sbuf)
@@ -884,7 +902,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         nisa.sendrecv(src=oth, dst=recv, send_to_rank=1 - s, recv_from_rank=1 - s, pipe_id=0)
         nisa.tensor_tensor(dst=mine, data1=mine, data2=recv, op=nl.add)
         store_w(mine, s)
-        return out
+        return out if xo is None else (out, xo)
     # the two slot parities: rows 64 .. 128 moved onto 0 .. 64 and added -> [32b + aT + t, j] = token t, column
     # 1024a + 512b + j
     hi = nl.ndarray((HP, OCH), dtype=nl.float32, buffer=nl.sbuf)
@@ -907,10 +925,10 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     if nc == 1:
         store(0)
         store(1)
-        return out
+        return out if xo is None else (out, xo)
     # LNC2: core s keeps down half s and adds the other core's partial of it
     recv = nl.ndarray((HP, OCH), dtype=nl.float32, buffer=nl.sbuf)
     nisa.sendrecv(src=accs[0:HP], dst=recv, send_to_rank=1 - s, recv_from_rank=1 - s, pipe_id=0)
     nisa.tensor_tensor(dst=accs, data1=accs, data2=recv, op=nl.add)  # (both halves: ops start at 32-aligned rows)
     store(s)
-    return out
+    return out if xo is None else (out, xo)
