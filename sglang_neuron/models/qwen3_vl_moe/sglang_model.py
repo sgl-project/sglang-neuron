@@ -77,6 +77,9 @@ LOWC_MIN_ENV = "QWEN3_VL_MOE_LOWC_MIN_TOKENS"
 LOWC_MAX_ENV = "QWEN3_VL_MOE_LOWC_MAX_TOKENS"
 # opt-in on top of it: the 1-token bucket runs moe_lowc_t1 (same weights; laid out for one token)
 LOWC_T1_ENV = "QWEN3_VL_MOE_LOWC_T1"
+# QWEN3_VL_LOWC_RESID=1 (opt-in, default off): decode buckets of 2..16 rows on moe_lowc_bf16 do the layer's first
+# residual add in the kernel (moe_lowc_bf16's h input), as QWEN3_VL_MOE_T1_RESID does for the one-row kernel
+LOWC_RESID_ENV = "QWEN3_VL_LOWC_RESID"
 # opt-in on top of it: the decode's packed experts as float8_e4m3fn (half the bytes), one power-of-two scale per layer
 # for gate/up and one for down, the max over the TP group (trace-time constants, the same on every rank); the gate/up
 # scale goes into the silu, the rest rides on the routing weights. Changes the model's numbers. The packed fp8 copy
@@ -351,10 +354,26 @@ class FusedBlockMoE(FusedExpertsMoE):
 
     norm: _NormedInput = None
 
+    def _lowc_bucket(self, x) -> bool:
+        """Whether this (traced) bucket runs a lowc kernel (moe_lowc_bf16, or moe_lowc_t1 at one row)."""
+        wide = os.environ.get("QWEN3_VL_LOWC_WIDE", "0") == "1"
+        top = 64 if wide else 16
+        return (self.lowc and int(os.environ.get(LOWC_MIN_ENV, "8")) <= x.shape[0]
+                <= min(top, int(os.environ.get(LOWC_MAX_ENV, str(top)))) and self.top_k == 8 and self.norm_topk_prob)
+
+    def _lowc_rows_resid(self, x) -> bool:
+        """QWEN3_VL_LOWC_RESID=1 (opt-in): a moe_lowc_bf16 bucket of 2..16 rows takes the layer's first residual add
+        (x + the all-reduced attention output) into the kernel, as QWEN3_VL_MOE_T1_RESID does at one row."""
+        return (os.environ.get(LOWC_RESID_ENV, "0") == "1" and 2 <= x.shape[0] <= 16 and self._lowc_bucket(x)
+                and not (x.shape[0] == 1 and os.environ.get(LOWC_T1_ENV, "0") == "1"))
+
     def fuses_residual(self, x) -> bool:
-        """Whether this (traced) bucket's kernel also does the layer's residual add (QWEN3_VL_MOE_T1_RESID=1)."""
+        """Whether this (traced) bucket's kernel also does the layer's residual add (QWEN3_VL_MOE_T1_RESID=1 at one
+        row, QWEN3_VL_LOWC_RESID=1 at 2..16 rows)."""
         from sglang_neuron.models.qwen3_vl_moe.moe_lowc_t1 import resid_enabled
 
+        if self._lowc_rows_resid(x):
+            return True
         return (resid_enabled() and self.lowc and x.shape[0] == 1 and os.environ.get(LOWC_T1_ENV, "0") == "1"
                 and int(os.environ.get(LOWC_MIN_ENV, "8")) <= 1 and self.top_k == 8 and self.norm_topk_prob)
 
@@ -368,6 +387,15 @@ class FusedBlockMoE(FusedExpertsMoE):
 
         from sglang_neuron.models.qwen3_vl_moe.moe_lowc_t1 import ar_enabled
 
+        if self._lowc_rows_resid(x):
+            from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import moe_lowc_bf16
+
+            if h.shape[0] == 2 * x.shape[0]:  # two per-core rows of the attention output (head split)
+                h = h[: x.shape[0]] + h[x.shape[0]:]
+            weight, fp8 = self.lowc_inputs(x.shape[0])
+            out, xs = wrap_nki(moe_lowc_bf16)[get_logical_nc_config()](
+                x, self.norm.weight.reshape(1, -1), self.router_weight, weight, eps=self.norm.eps, h=h, **fp8)
+            return neuron_collectives.all_reduce(self.attn_tp_group, out.to(x.dtype)), xs
         kernel = wrap_nki(moe_lowc_t1)[get_logical_nc_config()]
         weight, fp8 = self.lowc_inputs(x.shape[0])
         args = (x, self.norm.weight.reshape(1, -1), self.router_weight, weight)
