@@ -30,7 +30,7 @@ from nkilib.core.moe.moe_cte.bwmm_shard_on_I import blockwise_mm_baseline_shard_
 from torch import Tensor
 
 from sglang_neuron.backend.stack import wrap_nki
-from sglang_neuron.ops.moe.moe_blockwise import build_blockwise_mapping
+from sglang_neuron.ops.moe.moe_blockwise import block_map_applies, build_blockwise_mapping, build_blockwise_mapping_fused
 from sglang_neuron.ops.moe.swiglu import swiglu_mlp
 from sglang_neuron.utils.hardware_config import get_logical_nc_config
 from sglang_neuron.utils.neuron_utils import can_run_kernel
@@ -187,12 +187,19 @@ def moe_experts_hybrid(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affinit
         return moe_experts_blockwise(hidden, gate_up=gate_up, down=down, affinities=affinities, top_k=top_k,
                                      padding_mask=padding_mask)
     tokens = hidden.shape[0]
-    token_position_to_id, block_to_expert, conditions = build_blockwise_mapping(
-        affinities, num_local_experts=gate_up.shape[0], num_experts_per_token=top_k, block_size=HYBRID_BLOCK,
-        moe_group=None, tp_degree=1, padding_mask=padding_mask)
+    from sglang_neuron.ops.moe import block_map
+
+    if block_map.enabled() and block_map_applies(tokens, gate_up.shape[0], top_k, HYBRID_BLOCK):
+        # SGLANG_NEURON_MOE_BLOCK_MAP=1: the same mapping from one kernel, conditions with its trailing 0
+        token_position_to_id, block_to_expert, conditions = build_blockwise_mapping_fused(
+            affinities, num_experts_per_token=top_k, block_size=HYBRID_BLOCK, padding_mask=padding_mask)
+    else:
+        token_position_to_id, block_to_expert, conditions = build_blockwise_mapping(
+            affinities, num_local_experts=gate_up.shape[0], num_experts_per_token=top_k, block_size=HYBRID_BLOCK,
+            moe_group=None, tp_degree=1, padding_mask=padding_mask)
+        # [N + 1]: the loop runs to the count of filled blocks; the last entry stays 0
+        conditions = torch.cat([conditions, conditions.new_zeros(1)])
     _check_validated(tokens, gate_up.shape[-1])
-    # [N + 1]: the loop runs to the count of filled blocks; the last entry stays 0
-    conditions = torch.cat([conditions, conditions.new_zeros(1)])
     out = wrap_nki(_moe_hybrid_bf16)[get_logical_nc_config()](
         conditions, hidden, affinities.to(hidden.dtype).reshape(-1, 1), gate_up, down, token_position_to_id,
         block_to_expert.reshape(-1, 1))
