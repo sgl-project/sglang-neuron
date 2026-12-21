@@ -728,7 +728,8 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             out.update(spec_ctrl=ctrl, spec_rows=rows)
         return out
 
-    def run_spec_step(self, req_rows, lengths, rope_deltas, req_to_token, alloc_lens, sampling_info=None):
+    def run_spec_step(self, req_rows, lengths, rope_deltas, req_to_token, alloc_lens, sampling_info=None,
+                      no_drafts=None):
         """Launch one QWEN3_VL_SPEC_EAGLE3 verify step of n requests: their request rows, the lengths the host has
         committed (a step still in flight adds up to k + 1 more, which the device knows: eagle3's step state) and RoPE
         shifts (M-RoPE: the shifted position less the text position), from SGLang's req_to_token and allocated lengths.
@@ -757,7 +758,9 @@ class Qwen3VLRuntime(NeuronModelRuntime):
                                    positions=lens - 1, cached_seq_len=0)
         md.vl_rope = lens - 1 + torch.as_tensor(rope_deltas, dtype=torch.long)
         ctrl = eagle3.pad_control(n, k)
-        ctrl[:, 0] = 0  # every request's state is the device's
+        ctrl[:, 0] = eagle3.CTRL_DEVICE  # every request's state is the device's
+        if no_drafts is not None:
+            ctrl[torch.as_tensor(no_drafts, dtype=torch.bool), 0] = eagle3.CTRL_NO_DRAFTS
         md.spec_inputs = (ctrl, torch.as_tensor(req_rows, dtype=torch.int32))
         # a context whose table keeps the trailing -1 block
         context = (self.buckets.decode_context(max(int(md.seq_lens.max()), blocks * page))
@@ -765,7 +768,10 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         import types
 
         # the batch's sampling parameters in this sampler mode (SGLang's SamplingBatchInfo, as a plain decode's)
-        drawn = self._sampling_kwargs(types.SimpleNamespace(sampling_info=sampling_info)) if sampling_info else {}
+        fb = types.SimpleNamespace(sampling_info=sampling_info)
+        drawn = self._sampling_kwargs(fb) if sampling_info is not None else {}
+        # SGLANG_NEURON_DEVICE_GRAMMAR: the grammar rows' masks, filled as a plain decode fills them
+        self._note_grammar(fb, md)
         kwargs = self.build_model_inputs(md, token_ids=torch.zeros(n, dtype=torch.int32), bucket=bucket,
                                          context=context, **drawn)
         res = self._run(kwargs, n_real=n, phase="decode")

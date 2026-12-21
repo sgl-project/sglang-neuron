@@ -2,8 +2,9 @@
 """``--speculative-algorithm NEURON_EAGLE3`` (opt-in): Qwen3-VL's EAGLE-3 chain draft, verified and drafted inside the
 decode family's graph (models/qwen3_vl_moe/eagle3.py, ``QWEN3_VL_SPEC_EAGLE3=<draft dir>``, ``QWEN3_VL_SPEC_K``).
 
-It serves an aggregated server under SGLang's overlap schedule, requests without a grammar (greedy or drawn: the
-verify rows draw as the plain decode does, keyed by position). A prefill runs the
+It serves an aggregated server under SGLang's overlap schedule (greedy or drawn requests: the verify rows draw as the
+plain decode does, keyed by position). A grammar request (SGLANG_NEURON_DEVICE_GRAMMAR=1) verifies no draft: one row a
+step, masked as a plain decode's after SGLang's grammar barrier; the batch's other requests keep their drafts. A prefill runs the
 target's own prefill (which also writes the prompt's draft K/V and the request's step state) with the chunk's next
 tokens. A decode step's lengths, last tokens and drafts stay on the device (eagle3's step state), so the worker
 launches each step from the host's committed lengths, which lag the device's by the step in flight, and returns at
@@ -73,6 +74,10 @@ def _spec_algo_class():
 
         def need_topk(self) -> bool:
             return False
+
+        def supports_grammar_overlap(self) -> bool:
+            # the worker takes SGLang's grammar barrier before it fills a grammar batch's masks
+            return True
 
         def create_future_map(self, device, req_to_token_pool, needs_cpu_seq_lens: bool = True,
                               needs_confidence_relay: bool = False):
@@ -204,7 +209,7 @@ def worker_class():
             elif mode.is_idle() or not batch.reqs:
                 result = self._empty()
             else:
-                result = self._decode(batch)
+                result = self._decode(batch, grammar_barrier)
             if on_publish is not None:
                 on_publish(result.new_seq_lens)
             return result
@@ -213,8 +218,6 @@ def worker_class():
             from sglang_neuron.models.qwen3_vl_moe import eagle3
 
             for req, start, n in zip(batch.reqs, batch.prefix_lens, batch.extend_lens):
-                if req.grammar is not None:
-                    raise ValueError(f"{ALGORITHM} stage 1 serves requests without a grammar")
                 eagle3.PREFILL_NEXT[int(req.kv.req_pool_idx)] = next_ids_of(req, int(start), int(n), self.vocab)
             result = self._target_worker.forward_batch_generation(batch)
             result.next_draft_input = placeholder_draft_input(len(batch.reqs))
@@ -230,17 +233,24 @@ def worker_class():
                                          speculative_num_draft_tokens=self.k + 1, new_seq_lens=empty,
                                          can_run_cuda_graph=False)
 
-        def _decode(self, batch):
+        def _decode(self, batch, grammar_barrier=None):
             from sglang.srt.managers.utils import GenerationBatchResult
 
             t0 = time.perf_counter()
             clock = self.clock
             if clock.last_exit is not None:
                 clock.add("between", (t0 - clock.last_exit) * 1e3)
-            rows, lens, deltas, alloc = [], [], [], []
+            rows, lens, deltas, alloc, grammar = [], [], [], [], []
+            if any(req.grammar is not None for req in batch.reqs):
+                # a grammar request verifies no draft: one row, masked as a plain decode's, after the grammars have
+                # taken the previous step's tokens (SGLang's grammar barrier); the other requests keep their drafts
+                if not getattr(self.model._runtime_for("decode"), "_device_grammar", False):
+                    raise RuntimeError(f"{ALGORITHM} masks grammar requests on the device: SGLANG_NEURON_DEVICE_GRAMMAR=1")
+                if grammar_barrier is None:
+                    raise RuntimeError(f"{ALGORITHM}: a grammar batch without SGLang's grammar barrier")
+                grammar_barrier()
             for req in batch.reqs:
-                if req.grammar is not None:
-                    raise ValueError(f"{ALGORITHM} verifies requests without a grammar")
+                grammar.append(req.grammar is not None)
                 rows.append(int(req.kv.req_pool_idx))
                 lens.append(len(req.origin_input_ids) + len(req.output_ids))
                 deltas.append(rope_delta(req))
@@ -251,7 +261,8 @@ def worker_class():
                 req_to_token = req_to_token.cpu()
             t1 = time.perf_counter()
             logits_output = runtime.run_spec_step(rows, lens, deltas, req_to_token, alloc,
-                                                  sampling_info=getattr(batch, "sampling_info", None))
+                                                  sampling_info=getattr(batch, "sampling_info", None),
+                                                  no_drafts=grammar if any(grammar) else None)
             t2 = time.perf_counter()
             clock.rows += len(rows)
             # the host's lengths lag the device's by the step in flight; publish them without waiting for it

@@ -82,8 +82,11 @@ def drafts_for(bucket: int) -> int:
     return wide
 
 
-# state and control columns: (length L, last token, then the drafts); the control's first column is its fresh flag
+# state and control columns: (length L, last token, then the drafts); the control's first column says where a row's
+# state comes from: the device's (CTRL_DEVICE), the control's own (CTRL_FRESH), or the device's with no drafts
+# (CTRL_NO_DRAFTS: a grammar request, whose mask covers its first row only)
 STATE_COLUMNS = 2
+CTRL_DEVICE, CTRL_FRESH, CTRL_NO_DRAFTS = 0, 1, 2
 
 
 def pad_control(rows: int, k: int) -> torch.Tensor:
@@ -309,8 +312,9 @@ class Eagle3Execution(nn.Module):
         from sglang_neuron.ops.attention.attention_decode_paged import paged_verify_inputs
 
         g, dr = self.model_graph, self.draft
-        if sampling.pop("sampling_vocab_mask", None) is not None:
-            raise ValueError(f"{DRAFT_ENV}: grammar masks on draft rows are not served yet")
+        # SGLANG_NEURON_DEVICE_GRAMMAR: each request's mask [B, shard] (all allowed without a grammar); a grammar
+        # request verifies no draft (its control says so), so its mask is its first row's, built as a plain decode's
+        vocab_mask = sampling.pop("sampling_vocab_mask", None)
         k = spec_ctrl.shape[1] - 1 - STATE_COLUMNS
         Q = k + 1
         B = input_ids.shape[0]
@@ -320,7 +324,11 @@ class Eagle3Execution(nn.Module):
         rows = spec_rows.to(torch.int64)
         ctrl = spec_ctrl.to(torch.int64)
         held = dr.state.index_select(0, rows).to(torch.int64)[:, :STATE_COLUMNS + k]
-        st = torch.where(ctrl[:, :1] > 0, ctrl[:, 1:], held)
+        st = torch.where(ctrl[:, :1] == CTRL_FRESH, ctrl[:, 1:], held)
+        # a request that verifies no draft this step (a grammar request): its drafts are -1
+        st = torch.cat([st[:, :STATE_COLUMNS], torch.where(ctrl[:, :1] == CTRL_NO_DRAFTS,
+                                                            torch.full_like(st[:, STATE_COLUMNS:], -1),
+                                                            st[:, STATE_COLUMNS:])], 1)
         delta = None if rope_positions is None else rope_positions - positions
         positions = (st[:, 0] - 1).to(positions.dtype)
         rope_positions = None if delta is None else positions.to(delta.dtype) + delta
@@ -341,6 +349,8 @@ class Eagle3Execution(nn.Module):
         inputs = paged_verify_inputs(table, slots, pos, Q, q_heads=attn.num_heads, page=page)
         hidden, aux = g.decode_stack(hidden, cos, sin, inputs, capture=AUX_LAYERS)
         logits = g.verify_logits(g.norm(hidden), B * Q)
+        if vocab_mask is not None:
+            logits = smp.mask_vocab(logits, vocab_mask.repeat_interleave(Q, 0))
         temps = sampling.pop("sampling_temperatures", None)
         if temps is None:
             picked = smp.greedy_sharded_logits(logits, self.group, rank, self.vocabulary_size)
