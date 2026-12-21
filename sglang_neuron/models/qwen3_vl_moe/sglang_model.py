@@ -18,6 +18,7 @@ after decoder layer i (i < 3), as SGLang's Qwen3-VL-MoE does. A decode rotates e
 request's M-RoPE delta (equal on the three axes, so plain RoPE at the shifted position) and keeps the KV positions."""
 
 import copy
+import logging
 import os
 
 import torch
@@ -763,7 +764,20 @@ class Qwen3VLRuntime(NeuronModelRuntime):
                    if len(self.buckets.decode_contexts) > 1 else None)
         kwargs = self.build_model_inputs(md, token_ids=torch.zeros(n, dtype=torch.int32), bucket=bucket,
                                          context=context)
-        return self._run(kwargs, n_real=n, phase="decode")
+        res = self._run(kwargs, n_real=n, phase="decode")
+        debug = int(os.environ.get("QWEN3_VL_SPEC_DEBUG", "0"))
+        if debug:
+            # the first steps' state in and out, read back here (synchronous)
+            seen = self.__dict__.setdefault("_spec_debug_steps", [0])
+            pending = getattr(res, "neuron_pending_sample", None)
+            if seen[0] < debug and pending is not None:
+                from sglang_neuron.backend import device_io
+
+                seen[0] += 1
+                dbg = device_io.readback(pending.outputs["spec_debug"], pending.launch_event)[:n]
+                logging.getLogger(__name__).info("[eagle3 debug] host lens %s alloc %s rows %s: state in %s out %s", lens.tolist(),
+                            alloc.tolist(), list(req_rows), dbg[:, 0].tolist(), dbg[:, 1].tolist())
+        return res
 
     def warmup_all(self):
         super().warmup_all()

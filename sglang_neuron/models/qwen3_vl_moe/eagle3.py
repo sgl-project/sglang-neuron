@@ -384,8 +384,10 @@ class Eagle3Execution(nn.Module):
         col = torch.arange(Q, device=t.device).view(1, Q)
         # each request's accepted drafts and the new token, -1 after them, at the server's width
         tokens = torch.cat([torch.where(col <= acc.view(B, 1), t, torch.full_like(t, -1)), pad], 1)
+        # QWEN3_VL_SPEC_DEBUG (debug): each row's state in and out, [B, 2, STATE_COLUMNS + k]
+        dbg = torch.stack([st, new[:, :STATE_COLUMNS + k]], 1).to(torch.int32)
         return {"token_ids": tokens.to(torch.int32), "logprobs": picked["logprobs"].view(B, Q)[:, 0],
-                "spec_accept": acc.to(torch.int32)}
+                "spec_accept": acc.to(torch.int32), "spec_debug": dbg}
 
 
 def prefill_draft(graph, draft: Eagle3Draft, hid, input_ids, positions, cos, sin, attn_metadata, sampling_positions,
