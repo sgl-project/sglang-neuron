@@ -2835,3 +2835,79 @@ Profile method as for 1 row: rank 0, decode step 300, 2 steps.
 - Logs in /tmp/trf/joblogs/q3vl-pfdma-logs (fb_* microbench, dma_pe_* and it_* profile splits, tail_ctl.txt,
   cmp_ctl_gc.txt, model_bounds.txt) and /tmp/trf/joblogs/q3vl-pfdma-scripts (fill_bench.py, fill_run.sh,
   fill_prof.sh, pq_dma.py, pq_tail.py, cmp_out.py, pfdyn_model.py, pod.yaml).
+
+### 2026-12-21: the 13-row decode expert kernel against its weight ceiling (q3vl-e13-dyn c6df98e, one A/B pair)
+
+Profile of moe_lowc_bf16 at the customer settings (fp8 experts, ROUTE_EARLY), 13 rows. One-rank bench of 8 chained
+layers on node -72 (scripts/moe_decode_bench.py copy), plus a rank-0 serving profile of 2 decode steps at 13 rows.
+
+The estimate, checked:
+- Each expert is 3 x 2048 x 768 fp8 = 4.72 MB, and 72.7 distinct experts at 13 x top-8 under uniform routing is 344 MB a
+  layer. Real routing in serving gives the same count: 36.4 slots a core a layer from the weight bytes (p10 35.6, p90
+  38.8, min 32.3), so about 70 distinct; the bench routing gives 70.
+- TP16: each rank holds a 48-column slice of every expert. The packed rank slice is [128, 2560] = 328 KB, 11% of it
+  zero padding in the down rows. The two physical cores of an LNC2 rank take every other slot, about 36 experts and
+  11.9 MB each. Each core also reloads the 0.5 MB bf16 router every layer.
+- Ceilings (profile metadata): 1.18 TB/s HBM per LNC2 rank, or about 4.7 TB/s a chip. Each physical core moves 614
+  GB/s of DMA over 16 engines. HBM gives 18.3 us a layer, 20 us with the padding; the cores' DMA gives 20 us.
+- Measured: 58-60 us a layer, both in the bench and in serving (from the x load to the store, 58.7 us).
+
+Where the 60 us goes (bench, core 0, middle layers, times from the x load):
+- 0-16 us, prologue: about 5.4 us of it is the bench's convert before the x load. Then come the x transposes, the
+  router (it waits for its own 0.5 MB weight load), top-8 and the slot ids. The first weight trigger is at 15.8 us;
+  in serving, gate/up starts at 15.9.
+- 16-41 us, weight stream: 4 experts land every 2.55 us, about 513 GB/s, which is 84% of the core's 614. Packets are
+  2560 B, one SBUF partition row of one expert, 73 ns each, with 14.6 of the 16 engines busy on average. Issue costs
+  about 0.6 us an expert on Sync: a 0.33 us register load, then the address ALU op, a move and the trigger. Sync is
+  83-86% busy across the stream, so issue and engines are both near their limit.
+- Does the weight stream overlap the matmuls? Partly. The Tensor Engine is busy 29.6 us of the 60: gate/up is 576
+  matmuls plus 576 stationary loads, down is 104 plus 104. Until about 28 us it waits on weights, 7.5 us in all; it
+  cannot start until a whole 8-slot tile has landed (22.6 us). After that it is the bottleneck: when the last expert
+  lands (about 38 us) it still has 12-14 us of work.
+- Per-expert fixed costs: about 0.6 us of Sync issue. On the Tensor Engine, each gate/up matmul with its stationary
+  load costs about 1.7 us per 8-slot tile; that is the moving-column rate plus one 26-column stationary load per
+  matmul.
+- The three overflow tiles (12 slots, worst case 52 a core) have their loads skipped in about 99% of layers (uniform
+  routing passes 80 distinct experts 0.8% of the time). Their compute still runs: about 4.4 us of Tensor work.
+- 41-53 us: the remaining Tensor work. 53-60 us, tail: the two cores' end times differ by 2-3 us, then come the
+  sendrecv of [64, 512] fp32 (about 2.5 us), the add, and the stores (1.5 us).
+
+Ranked by measured minus ceiling (60 - 20 = 40 us a layer, 1.9 ms a step): the Tensor Engine's work after the
+stream, about 12 us; the prologue, about 10 us of the kernel's own (16 us in the bench); the tail, 7 us; the
+stream's distance from the DMA rate, about 5 us. The HBM ceiling is not what binds. An earlier entry found that half
+the weight bytes gave no gain.
+
+Tried (bench, 4-to-8-layer slope; sha256 identical to the control at 1, 4 and 8 layers in every run; controls
+59.76-60.61 us):
+- Skipping unused tiles' compute at run time (QWEN3_VL_LOWC_DYN). The released neuronx-cc has no runtime IF
+  (NCC_ICFG019), so each tile went in a 0/1-trip nl.fori_loop. Entering each loop drains every engine (DRAIN,
+  semaphore clears, COMPARE_BRANCH): about 8 us a loop. Two loops a tile gave 136.2 us; one loop a tile 102.7; all
+  overflow tiles in one loop at the end, never taken, 68.4. Refuted.
+- Overflow tiles back to back right after the first main tile (QWEN3_VL_LOWC_OVSTEP=1): 57.12 us, about 3.3 us
+  less. This moves their idle compute into the window where the Tensor Engine waits for weights.
+- The first main tile split in two tiles of 4 (QWEN3_VL_LOWC_FIRST=4): 57.53. With OVSTEP=1: 56.89, so they do not
+  stack. At 6 rows FIRST=4 is slower, 44.30 against 43.77.
+- QWEN3_VL_LOWC_TSO=12: 58.14 alone, and 58.30 or 59.28 combined with the above.
+- OVAT=1 or OVAT=-1 with OVSTEP=1: 57.01 / 57.43.
+- 6 rows: no overflow tiles, so OVSTEP leaves it unchanged (sha identical, 43.77-43.89 us).
+
+End to end, one normal 4-chip server (customer config, TP16 LNC2, node -72): control, then QWEN3_VL_LOWC_OVSTEP=1.
+**One same-pod pair only.** The second control and candidate were cut short when the training run took the node.
+- Decode step (drive.py, 400 tokens): 13 rows 8.54 / 8.55 ms -> 8.34 / 8.34 ms (+2.4%); greedy 13 rows 8.55 ->
+  8.35. 6 rows 6.45 -> 6.45-6.51, 1 row 3.80 -> 3.77.
+- Chat traffic (1.2k in, 400 out, 3 rounds, staggered): 13 streams 101.5 -> 103.5 tok/s (+2.0%), aggregate 1230 ->
+  1252. 6 streams 141.5 -> 141.6; 1 stream 264.9 -> 264.5. First token and moderation unchanged.
+- Serving profile: step 8.03 -> 7.83 ms, expert kernel 58.7 -> 53.9 us a layer.
+- Gates: image gate identical to the control (3 cold runs, 67 tokens), greedy text 4/4, forced tool calls 13/13
+  streamed identical.
+- **Under the +5% kill line, refuted for this round.** The flag is not merged; it stays on branch q3vl-e13-dyn
+  (default off, the default path byte-identical to vision). At about +2.4% at 13 streams it is a candidate to
+  stack with the 6-row helper's residual / bf16 output (q3vl-r6-resid, +2.6% at 13).
+- Padding at 13 rows: the first fill covers 32 slots a core and real routing fills 32.3-38.8, so no expert-0
+  padding loads happen at 13 rows; only 6 rows pads (24 slots against about 21).
+- What is left would need new work. The Tensor Engine's gate/up stream could shrink through fewer stationary loads
+  or the fp8 double-row mode, but that changes numerics. The prologue's router-weight load and id chain are worth
+  about 1-2 us. The tail exchange could send only the 26 rows the other core needs. None of these clears 8.4 us a
+  layer alone.
+- Logs: /tmp/trf/joblogs/q3vl-e13-logs (pq13_*, pqr13_ctl13, pqg13_ctl13, pqt13_*, srv_*_pq,
+  ab_ctl1_cand1_from_session.txt); scripts: /tmp/trf/joblogs/q3vl-e13-scripts.
