@@ -1270,3 +1270,30 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
   shared HBM tensor), only removes a graph boundary and the add. By the ATTN_RESID result that is about 2.7 us a
   layer. Under the line.
 - **Closed by estimate.** The ceiling is under 6.25 us a layer in every form, so nothing was built or benched.
+
+### The 1-stream gap is the topk_topp sampler (2026-12-20)
+
+- Question: 1 stream runs 253-267 tok/s on the customer config, against 297-306 on older builds (ship6). Which
+  customer setting costs the ~0.3 ms a step? One pod on -22 (q3vl-trf-s1sw, plugin vision d81222e, code equal to
+  720f285), each setting toggled off in turn against the full customer config. Plain chat, 1 stream, 8 requests of
+  1222 in / 400 out at temperature 0. Image gate: 3 cold runs identical in every server.
+- Control (customer config): 264.3 tok/s (p10 263.1), a 3.78 ms step; first token 74 ms, moderation 129 ms.
+- Greedy sampler (SGLANG_NEURON_SAMPLER=greedy, everything else the same): 291.8 tok/s (p10 289.2), a 3.43 ms step.
+  That is +10.4%, or 0.36 ms a step. The image answer is the same as the control's.
+- Device grammar off (SGLANG_NEURON_DEVICE_GRAMMAR=0): 266.4 tok/s (+0.8%), no effect. Its temperature-0 image
+  answer differs from the grammar-on servers at word 7 ("A beach" against "Blue water"): grammar on and off compile
+  different decode graphs.
+- Not run: early inputs off, direct submit off, tool name early off, 4k context, and the 1-stream host trace. The
+  pod was released early for the sampler A/B, since none of these is likely worth 3% alone. Already measured
+  elsewhere: -O1 costs 7% (251 against 268) and overlap off costs 46%.
+- The rest of the gap to ship6's 306: the fused greedy LM head (QWEN3_VL_LM_HEAD_GREEDY, worth ~6 tok/s). The device
+  grammar flag turns it off, and topk_topp never uses it.
+- Where the sampler time goes. This is the old 1-row topk_topp profile at -O1 (d886de1), split by line
+  (q3vl-trf-anas1), in instruction time. Engines overlap, so these add up to more than the 0.36 ms wall gap:
+  - the two hash passes of the Gumbel noise (_mix31) over the rank's 9496 tokens: 0.32 ms;
+  - the vocab-pad mask and ids: 0.15 ms (the mask never fires, since 16 x 9496 = 151936);
+  - the perturbed score: 0.10 ms;
+  - the first-max: 0.09 ms;
+  - the two rotational top-256 passes (shard 9496 -> 256, pool 4096 -> 256): 0.58 ms.
+- **Confirmed**: the sampler is the movable piece, 0.36 ms a step. The 285 target needs ~0.27 ms of it removed. A
+  fresh -O2 1-row profile is still owed.
