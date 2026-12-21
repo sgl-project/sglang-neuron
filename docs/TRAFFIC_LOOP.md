@@ -2613,3 +2613,72 @@ customer config (topk_topp, device grammar, ladder 2048,4096, batches 1 2 3 4 6 
   - Fork branch q3vl-gt13-warm keeps the knobs: GREEDY_TAIL_CONTEXTS, GREEDY_TAIL_DROP_CONTEXTS, and the widening of a
     13-row step to a context that has its program.
 - Logs: /tmp/trf/joblogs/q3vl-gt13-*.log (rep13.server.log is the full crash log).
+### 2026-12-21: the 6-row decode step split; the expert kernel takes the residual and returns bf16 (q3vl-r6-resid 2a4b23d, refuted)
+
+Six streams is the customer's average load. Today each stream gets 158-159 tok/s on split serving, against a
+target of 285. One pod on -95 (q3vl-r6-dev), customer config (topk_topp at -O2, device grammar, ROW_SPLIT).
+Profile method as for 1 row: rank 0, decode step 300, 2 steps.
+
+- The 6-row step against the 1-row step, per layer:
+  - Attention: 38.7 us against 26.5-27.4.
+  - All-reduce after attention: 13.1 us against 8.0-8.2.
+  - Experts: 48.3 us against 20.2-21.8.
+  - All-reduce after the experts: 15.3 us against 7.9-8.5.
+  - Over 48 layers that is +0.59, +0.24, +1.35 and +0.33 ms a step. The experts own over half the growth.
+- Step totals at 6 rows:
+  - Customer config: profiled wall 6.21 ms, timed step 6.44 ms. Sampler tail 0.58 ms (0.51 at 1 row).
+  - Greedy: layers the same (experts 49.0, all-reduces 15.0 and 12.7, attention 39.4 us). Tail 0.20 ms (0.16 at
+    1 row). Timed step 6.07 ms.
+  - Collective-only time 1.11-1.14 ms a step; exposed waits 0.61 ms.
+- Expert kernel timeline at 6 rows (moe_lowc_bf16, 48 us):
+  - 0-5.3 us: graph residual add, core barrier, x load.
+  - 5.3-12.7: norm and routing.
+  - 12.7-27.5: 24 weight DMAs issued per core, ~0.62 us each.
+  - ~14-31: the weight stream, at 480-550 GB/s per physical core. 8.44 MB per core per layer.
+  - Gate/up done at 33.8, down at 36.3.
+  - 35.7-41.2: cross-core sum and store.
+  - 41.2-47.4: the graph's fp32 to bf16 convert, a barrier, then the all-reduce trigger.
+- Distinct experts: 6 tokens of top-8 from 128 is 128 x (1 - (120/128)^6) = 41.1 expected (20.6 per core). The
+  microbench routing gives 40, matching the earlier measured ~40. The kernel always fills all 24 slots per core,
+  so unused slots load expert 0: ~7 wasted loads per rank. Router counts can't be read from DMA bytes for that
+  reason.
+- Ceilings, per layer:
+  - Experts: ~21-27 us. Distinct-expert weights alone are ~13 us at 500 GB/s per core, plus minimal routing and
+    the epilogue. Gap ~21-27 us.
+  - Attention: ~31 us. Gap ~8 us. The earlier K ablation showed only 2-3 us of it movable.
+  - All-reduces: at the size-sweep ceiling (24 KB is ~14 us; Mesh is the fastest method). Gap ~0.
+  - Sampler: another helper owns it.
+- Lever picked: the expert kernel's boundary work, ~10 us a layer. That covers the residual add before it, and
+  the convert and barrier after it. Fork branch q3vl-r6-resid, flags default off:
+  - QWEN3_VL_MOE_LOWC_OUT_BF16=1 (existing, never measured): the kernel returns bf16. In serving alone the step
+    went 6.44 to 6.32-6.34 ms.
+  - QWEN3_VL_LOWC_RESID=1 (2a4b23d): the 2-16 row kernel loads the all-reduce output and the residual and adds
+    them itself, then writes the new residual. Exact: the output hash matches the graph add.
+  - QWEN3_VL_LOWC_X16=1 (dfdbae9): x is loaded as [T*16, 128] rows and gets one PE transpose. Exact.
+  - NBUF=3 (fewer weight buffers).
+- Microbench, one rank, slope from 4 to 8 layers, in us a layer:
+  - Base: 44.9 at T=6, 45.9 at T=7, 60.6 at T=13.
+  - NBUF=3: 46.2 / 45.2 / 59.7. X16: 44.9 / 45.5 / 60.3. **Both refuted.**
+  - RESID with OUT_BF16, against the graph add with an fp32 output: 30.3 vs 31.7 at T=2, 44.5 vs 48.0 at T=6,
+    45.5 vs 50.2 at T=7, 60.6 vs 63.8 at T=13.
+  - All four combined (OUT_BF16, RESID, NBUF=3, X16) hung the device during serving warmup, right after the
+    7-row graph's program switch ("FATAL-RT-UNDEFINED-STATE ... hang after collectives op 1"). The microbench
+    never hung. OUT_BF16 with RESID alone warmed up cleanly. The hang comes from NBUF=3 or X16 in serving;
+    both are dropped anyway.
+- A/B on a normal 4-chip server, one pod, compile cache dfdbae9. Order: control, candidate, control, candidate.
+  Candidate is OUT_BF16 with RESID.
+  - Decode step at 6 rows: controls 6.51 / 6.44 and 6.48 / 6.46 ms, so 154-155 tok/s a stream. Candidates
+    6.30 / 6.26 and 6.31 / 6.26 ms, so 158.6-159.8. That is -0.18 ms, or +2.9%. Greedy at 6 rows: 6.45 / 6.45
+    against 6.27 / 6.27.
+  - Plain chat at 6 streams: controls 141.8 / 142.1 tok/s, candidates 145.9 / 145.7. That is +2.8%.
+  - Plain chat at 1 stream: 266.5 / 267.4 against 267.3 / 267.4, unchanged. At 13 streams: 101.5 / 101.2
+    against 103.9 / 104.0, so +2.6%. First token 71-79 ms and moderation 124-127 ms alone, both unchanged.
+  - Gates in both candidates: the image gate passes and matches the controls' answer (67 tokens), plain greedy
+    text is 4/4 identical, and forced tool calls are 13/13 identical to the first control. The second control
+    itself matched the first on only 12/13 (one summary differs), so that gate has run-to-run noise.
+  - **Refuted, not merged.** The gain is +2.8-2.9% at 6 streams, under the +5% kill line. The expert kernel's
+    boundary work is not where the 6-row gap lives; the gap is the weight stream (8.44 MB per core per layer,
+    bandwidth-bound) and the ~7 wasted expert-0 loads per rank. That is the next lever for the expert-kernel
+    owner: skip the unused slots, or cut the buffer count without the serving hang.
+- Logs in /tmp/trf/joblogs/q3vl-r6-logs (prof_*, cust_*, grg_*, obf_*, ab_*, bench_*) and the scripts in
+  /tmp/trf/joblogs/q3vl-r6-scripts.
