@@ -3424,3 +3424,66 @@ End to end, one normal 4-chip server (customer config), control and candidate st
   each loop end and the single-buffered weights (the next block's gate/up can only load after this block's gate/up).
 - Logs in /tmp/trf/joblogs/q3vl-pfgat-logs (fb_* microbench, it_m2 / it_m3 / it_m3gc profile splits, rank_* and
   rk_cmp*.txt real routing, ab_ / gate_ / ttft_ / g13_ end to end) and /tmp/trf/joblogs/q3vl-pfgat-scripts.
+
+### 2026-12-21: EAGLE-3 speculative decode in serving, with drafting on constrained rows (q3vl-spec-eagle3 2f85990): mixed replay chat +87%, tool calls +45%, all gates pass; merged default off
+
+- Setup: AngelSlim/Qwen3-VL-30B-A3B-Instruct_eagle3 head, `--speculative-algorithm NEURON_EAGLE3`, overlap
+  schedule on. Each request's length, last token and drafts stay on the device between steps. 2 drafts a step up
+  to 8 rows, 1 draft above (QWEN3_VL_SPEC_K=2, QWEN3_VL_SPEC_K_ROWS=8, QWEN3_VL_SPEC_K_WIDE=1).
+  - Every A/B below is in one pod, control and candidate one after the other.
+- Plain chat, closed loop, per stream at 1 / 6 / 13 streams (node 9): speculative 401 / 272 / 203 tok/s against
+  plain 267 / 143 / 125.
+  - Requests arriving mid-run: 0 of 13, 0 of 6 and 0 of 1 came out garbled.
+  - 2 drafts at 13 streams: 210.7 against 202.6 for 1 draft, inside run-to-run variation, so 1 draft stays above
+    8 rows. 6 streams in that run: 283.7.
+- Profile at 13 streams: the target's verify is 92% of the step; LM head, acceptance and the draft chain are 8%.
+  The host clock is 6.97 ms a step with 1 draft (8.25 with 2). The host launch, 2.5 ms, is hidden. About 1.4
+  tokens a step with 1 draft, 1.7 with 2.
+- Sampled (topk_topp, t0.7 / k20 / p0.8), same pod on node 59: chat 402 / 208 / 136 against plain 261 / 137 / 112.
+  - Seeded outputs first differ from plain at tokens 24 to 172, as expected for sampling.
+  - Distribution check, 64 answers each (4 chat and 4 tool prompts, 8 seeds), scored by the plain teacher: mean
+    log-prob a token -0.2922 +- 0.0061 against -0.2882 +- 0.0056; tokens outside the teacher's top 20: 0 and 0;
+    length 386.8 against 381.9; EOS 24 against 26 of 64; repeated 4-grams 0.0313 against 0.0336; valid tool calls
+    8 against 9 of 32 (most run past 400 tokens). Within noise.
+- Greedy teacher agreement: 98.2% against 98.0% for plain.
+- Constrained decoding (device grammar, SGLANG_NEURON_TOOL_ARGS_WS=1):
+  - First build broke every tool call after 1 to 5 tokens ("Grammar accept_token failed"). The speculative worker
+    never built the decode mask because it does not go through ForwardBatch.init_new, so sampling_info.grammars
+    was None; the worker now sets it (829f3f5). platform.py allows the device grammar with NEURON_EAGLE3 (18a7e86).
+  - Constrained rows verified with no drafts (bd9d0c0, b7fbfbf), node 9: forced tool calls 128 / 75 / 63 against
+    plain 175 / 95 / 72; chat 377 / 196 / 139. Slower than plain on tool calls.
+  - Grammar drafting (2f85990, QWEN3_VL_SPEC_GRAMMAR_DRAFTS, default 1 when speculative decode is on): the host
+    reads each constrained row's drafts from the last step's output, and SGLang's generate_token_bitmask builds a
+    mask for each verify position over the draft chain (it accepts the drafts and rolls them back). The graph
+    applies the mask per verify row; acceptance stays draft == masked target. Rows prefilled this step (no known
+    drafts) verify with none.
+  - Same pod on node 9, closed loop, 1 / 6 / 13 streams, speculative with drafting against plain:
+    - forced tool calls 211 / 110 / 76 against 175 / 95 / 72;
+    - chat 375 / 187 / 133 against 263 / 135 / 112;
+    - 80% chat, 20% tool calls: chat 373 / 152 / 109 against 227 / 104 / 82, tool calls 218 / 125 / 92 against
+      164 / 100 / 80.
+  - 13 of 13 constrained answers complete; tool names 13 of 13 and argument keys 13 of 13 match plain; 0 accept
+    failures, 0 tracebacks. 1 of 13 is byte-identical; the summaries first differ at characters 32 to 1302, the
+    same as without drafting (escalate the same in all, score the same in 10 of 12).
+  - Teacher-forced top-1 on the constrained answers (plain teacher, no grammar, same server): drafting answers
+    96.66% (4944 / 5115) against plain answers 96.07% (4626 / 4815). Without drafting: 96.55% against 96.10%.
+- Mixed customer replay (1.955 requests a second for 300 s, 561 requests, same pod on node 9), decode p50 a
+  stream, plain -> speculative with drafting:
+  - greedy: chat 87.0 -> 162.8, image 86.9 -> 162.1, tool calls 86.2 -> 125.0, moderation 92.9 -> 132.6;
+    end to end chat 4.70 -> 2.56 s, image 4.67 -> 2.57, tool 4.11 -> 2.97, moderation 273 -> 212 ms; first
+    argument 291 -> 216 ms.
+  - sampled: chat 94.5 -> 162.4, image 94.4 -> 172.7, tool calls 91.6 -> 126.9, moderation 96.7 -> 123.5;
+    end to end chat 4.32 -> 2.57 s, tool 3.66 -> 2.77, moderation 265 -> 224 ms.
+  - First token unchanged (chat 82 -> 84, image 94 -> 96, tool 94 -> 94, moderation 65 -> 65 ms greedy). Mean in
+    flight 6.99 -> 4.07. 0 errors, 0 accept failures, 0 tracebacks.
+  - Without drafting (b7fbfbf), tool calls were 77.0 greedy and 76.4 sampled, below plain.
+- **Win**. Merged into fork vision 681be4a (q3vl-spec-eagle3 at 2f85990), every flag off by default.
+  - Defaults unchanged, flags unset, same pod, vision b86e7ba against the merge: 13 of 13 constrained answers
+    identical, 4 of 4 greedy chat and 4 of 4 tool outputs token-identical, 1 stream 266.3 against 266.1 tok/s.
+  The settings are listed, commented, in the qwen3-vl job yaml.
+- Still under the 285 tok/s target at 6 and 13 streams: chat 187-208 at 6 and 133-140 at 13. Next: speculative
+  decode on split serving (fork branch q3vl-spec-pd: the prefill sends the head's K/V and last-row features with
+  the KV pages; in test).
+- Logs in /tmp/trf/joblogs: q3vl-spec-e3c-mixall (closed-loop and replay logs from node 9), q3vl-spec-e3c-m5,
+  q3vl-spec-e3a-t3, e3gate (constrained answers, content compare, teacher scores), q3vl-spec-e3b-save; scripts in
+  q3vl-spec-scripts; tools in /tmp/trf/spec_tools.
