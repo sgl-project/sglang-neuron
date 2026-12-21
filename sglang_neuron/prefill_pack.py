@@ -16,6 +16,9 @@ from __future__ import annotations
 import os
 
 PACK_ENV = "SGLANG_NEURON_PREFILL_PACK"
+# a packed request's segment in tokens (default the chunk): a multiple of 512 up to the chunk, e.g. 1536 for ~1.2k-token
+# prompts (the attention reads its prior in 512-token tiles when the segment is not a tile itself)
+SEGMENT_ENV = "SGLANG_NEURON_PREFILL_PACK_SEGMENT"
 
 
 def pack_max() -> int:
@@ -27,11 +30,25 @@ def pack_max() -> int:
     return k if k >= 2 else 0
 
 
-def segment_tokens() -> int:
-    """S: a packed request's segment, the launch's prefill chunk."""
-    from sglang.srt.runtime_context import get_schedule
+def segment_tokens(chunk: int = None) -> int:
+    """S: a packed request's segment, SGLANG_NEURON_PREFILL_PACK_SEGMENT or the launch's prefill chunk."""
+    if chunk is None:
+        from sglang.srt.runtime_context import get_schedule
 
-    return int(get_schedule().chunked_prefill_size or 0)
+        chunk = int(get_schedule().chunked_prefill_size or 0)
+    seg = int(os.environ.get(SEGMENT_ENV, "0") or 0) or chunk
+    if seg % 512 or seg > chunk:
+        raise ValueError(f"{SEGMENT_ENV}={seg}: a packed segment is a multiple of 512 tokens up to the chunk ({chunk})")
+    return seg
+
+
+def segment_tile(seg: int) -> int:
+    """The segmented attention's prior-KV tile for a segment: the segment, or the largest supported tile dividing it."""
+    from sglang_neuron.utils.bucket_utils import SUPPORTED_KV_SEGMENT_SIZES
+
+    if seg in SUPPORTED_KV_SEGMENT_SIZES:
+        return seg
+    return max(t for t in SUPPORTED_KV_SEGMENT_SIZES if seg % t == 0)
 
 
 def _extend_len(req) -> int:

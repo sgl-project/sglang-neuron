@@ -100,6 +100,7 @@ KNOBS: dict = {
     "SGLANG_NEURON_SCHED_TORCH_THREADS": CONFIG,
     # up to K whole-chunk requests in one prefill forward (prefill_pack)
     "SGLANG_NEURON_PREFILL_PACK": CONFIG,
+    "SGLANG_NEURON_PREFILL_PACK_SEGMENT": CONFIG,
     # no Neuron device: the CPU tests run the torch paths
     "SGLANG_NEURON_CPU_MODE": DEBUG,
     # diagnostics and profiling

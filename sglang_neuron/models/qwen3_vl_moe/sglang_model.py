@@ -669,7 +669,7 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         from sglang_neuron.backend.device_io import upload_many
         from sglang_neuron.model_executor.runtime_init import neuron_device
 
-        seg = self.buckets.prefill_token_buckets[-1]
+        seg = self.pack_segment()
         k, n = bucket // seg, int(md.num_tokens)
         lens = md.extend_lens or [n]
         mrope = getattr(md, "vl_mrope", None)

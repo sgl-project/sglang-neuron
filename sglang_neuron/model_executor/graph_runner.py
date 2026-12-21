@@ -732,18 +732,31 @@ class NeuronModelRuntime:
         k = prefill_pack.pack_max()
         if not k or not self.buckets.prefill_token_buckets:
             return []
+        seg = prefill_pack.segment_tokens(self.buckets.prefill_token_buckets[-1])
+        clash = [j * seg for j in range(2, k + 1) if j * seg in self.buckets.prefill_token_buckets]
+        if clash:
+            raise ValueError(f"packed prefill graphs of {clash} tokens would share a single-request bucket "
+                             f"({prefill_pack.SEGMENT_ENV}={seg}): pick another segment")
         return list(range(2, k + 1))
 
+    def pack_segment(self) -> int:
+        """A packed request's segment (prefill_pack.segment_tokens of the launch's chunk)."""
+        from sglang_neuron import prefill_pack
+
+        return prefill_pack.segment_tokens(self.buckets.prefill_token_buckets[-1])
+
     def pack_bucket(self, requests: int) -> int:
-        """The packed prefill graph's tokens for ``requests`` requests: a segment of the chunk each."""
+        """The packed prefill graph's tokens for ``requests`` requests: a segment each."""
         counts = self.pack_counts()
         if requests not in counts:
             raise RuntimeError(f"a prefill of {requests} requests, but the packed prefill graphs take {counts} "
                                "(SGLANG_NEURON_PREFILL_PACK)")
-        return requests * self.buckets.prefill_token_buckets[-1]
+        return requests * self.pack_segment()
 
     def is_pack_bucket(self, bucket: int) -> bool:
-        return bool(self.pack_counts()) and bucket > self.buckets.prefill_token_buckets[-1]
+        # every packed graph holds two segments or more, so more tokens than the chunk only if its segment is the chunk:
+        # a packed bucket is one the single-request buckets do not list
+        return bool(self.pack_counts()) and bucket not in self.buckets.prefill_token_buckets
 
     def _warm_shapes(self) -> list:
         """The graphs warmup_all compiles and warms, as (kind, bucket, context) for _synthetic_inputs: the
@@ -842,7 +855,7 @@ class NeuronModelRuntime:
         touch block 0, so a dummy never disturbs live requests."""
         if kind == "prefill" and self.is_pack_bucket(bucket):
             # a packed prefill (prefill_pack): k requests of a whole segment each, every KV write to the reserved slot 0
-            seg = self.buckets.prefill_token_buckets[-1]
+            seg = self.pack_segment()
             k = bucket // seg
             md = NeuronForwardMetadata(
                 is_prefill=True, batch_size=k, num_tokens=bucket,
@@ -1106,7 +1119,7 @@ class NeuronModelRuntime:
                                    "context parallelism nor a sliding-window pool")
             T = bucket
             n = md.num_tokens
-            seg = self.buckets.prefill_token_buckets[-1]
+            seg = self.pack_segment()
             k = T // seg
             if bs_real > k:
                 raise RuntimeError(f"{bs_real} requests in a packed prefill of {k} segments")
@@ -1141,7 +1154,9 @@ class NeuronModelRuntime:
                 w = min(md.block_table.shape[1], max_blocks)
                 block_table[j, :w] = md.block_table[j, :w]
                 off += nj
-            kv_segment = prefill_kv_tile(seg)
+            from sglang_neuron import prefill_pack
+
+            kv_segment = prefill_pack.segment_tile(seg)
             padded_reqs = k
             max_query_len = seg
         elif md.is_prefill:
