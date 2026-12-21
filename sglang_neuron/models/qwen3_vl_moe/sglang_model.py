@@ -765,6 +765,20 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         kwargs = self.build_model_inputs(md, token_ids=torch.zeros(n, dtype=torch.int32), bucket=bucket,
                                          context=context)
         res = self._run(kwargs, n_real=n, phase="decode")
+        lag = int(os.environ.get("QWEN3_VL_SPEC_DEBUG_LAG", "0"))
+        if lag:
+            # (debug) the first steps' state in and out, each read after the next step's launch (no wait added)
+            seen = self.__dict__.setdefault("_spec_debug_lag", [0, None])
+            pending = getattr(res, "neuron_pending_sample", None)
+            prev, seen[1] = seen[1], (pending, lens.tolist(), list(req_rows)) if pending is not None else None
+            if prev is not None and seen[0] < lag:
+                from sglang_neuron.backend import device_io
+
+                seen[0] += 1
+                dbg = device_io.readback(prev[0].outputs["spec_debug"], prev[0].launch_event)
+                logging.getLogger(__name__).info("[eagle3 debug lag] host lens %s rows %s: state in %s out %s",
+                                                 prev[1], prev[2], dbg[:len(prev[2]), 0].tolist(),
+                                                 dbg[:len(prev[2]), 1].tolist())
         debug = int(os.environ.get("QWEN3_VL_SPEC_DEBUG", "0"))
         if debug:
             # the first steps' state in and out, read back here (synchronous)
