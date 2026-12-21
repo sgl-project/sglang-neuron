@@ -57,6 +57,8 @@ def num_drafts() -> int:
     return k
 
 
+# QWEN3_VL_SPEC_DRAFT_KERNEL=0: the head's decode attention in plain torch (default 1: the paged attention kernel)
+KERNEL_ENV = "QWEN3_VL_SPEC_DRAFT_KERNEL"
 K_ROWS_ENV = "QWEN3_VL_SPEC_K_ROWS"
 K_WIDE_ENV = "QWEN3_VL_SPEC_K_WIDE"
 
@@ -196,6 +198,18 @@ class Eagle3Draft(nn.Module):
         from sglang_neuron.parallel import collectives as nc
 
         B, d, page = table.shape[0], self.d, self.page
+        if os.environ.get(KERNEL_ENV, "1") == "1":
+            # the target's paged decode attention kernel: reads the draft cache through the block table and writes the
+            # new rows' K/V in place (the torch path's cache gathers and scatter copy the whole draft cache)
+            from sglang_neuron.ops.attention.attention_decode_paged import attention_decode_paged, paged_verify_inputs
+
+            inputs = paged_verify_inputs(table, slots, positions, S, q_heads=self.q, page=page)
+            out = attention_decode_paged(
+                x.view(B, S, x.shape[-1]), w_qkv=self.w_qkv, bias_qkv=None, q_norm=None, k_norm=None,
+                norm_eps=self.eps, cos=cos.view(B, S, -1).permute(2, 0, 1).contiguous(),
+                sin=sin.view(B, S, -1).permute(2, 0, 1).contiguous(), k_cache=self.k_cache, v_cache=self.v_cache,
+                inputs=inputs, softmax_scale=self.scale, w_out=self.w_o)
+            return out.reshape(B * S, -1)
         qh, k, v = self.qkv(x, cos, sin)
         first = positions.view(B, S)[:, 0].to(torch.int64)
         blocks = table.shape[1]
