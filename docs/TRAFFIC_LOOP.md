@@ -22,6 +22,71 @@ Resume by pasting the loop command below. It follows the e2e-latency-optimizatio
 - Moderation call about 115 ms end to end.
 - 13 streams per 4-chip replica.
 
+## Current best (2026-12-21, plugin 0661b6a, qwen3-vl d4da8bf)
+
+Recommended deployment, re-measured end to end with every merged win on: split serving, 1 prefill + 1 decode
+server, 4 chips each (TP16, LNC2, so 8 chips for the pair), the plugin balancer in front with
+`--prefill-first-token`. Prefill: SGLANG_NEURON_PD_PREFILL_FIRST_TOKEN=1. Decode:
+SGLANG_NEURON_DEVICE_GRAMMAR_ROW_SPLIT=1. Both: the customer config (SGLANG_NEURON_DEVICE_GRAMMAR=1,
+SGLANG_NEURON_SAMPLER=topk_topp, SGLANG_NEURON_SAMPLED_DECODE_O2=1, 32k context with
+SGLANG_NEURON_DECODE_CONTEXT_LADDER=2048,4096, QWEN3_VL_TOOL_NAME_EARLY=1, QWEN3_VL_VISION_GRID=1,18,32,
+`--tool-call-parser qwen`). Control: one normal 4-chip server with the same customer config, same node (-22),
+right after. Each cell is pass 1 / pass 2, medians.
+
+- Gates, split against normal (cache flushed before each): image 3 cold runs identical (67 tokens) and equal;
+  greedy text 4/4; constrained 13/13 streamed (enum, json_schema, forced, strict forced). No request errors.
+
+Plain chat, 1.2k in, 400 out, staggered (targets: first token 50-100 ms, 285 tok/s):
+
+| streams | split first token ms | split tok/s | normal first token ms | normal tok/s |
+|---|---|---|---|---|
+| 1 | 79 / 79 | 262 / 261 | 71 / 73 | 267 / 267 |
+| 6 | 83 / 84 | 158 / 159 | 73 / 79 | 142 / 142 |
+| 13 | 77 / 78 | 124 / 124 | 75 / 75 | 104 / 104 |
+
+Chat with the 512x295 JPEG, 400 out, all streams sent at once:
+
+| streams | split first token ms | split tok/s | normal first token ms | normal tok/s |
+|---|---|---|---|---|
+| 1 | 93 / 91 | 258 / 263 | 83 / 81 | 266 / 266 |
+| 6 | 104 / 108 | 157 / 157 | 334 / 252 | 150 / 150 |
+| 13 | 118 / 114 | 123 / 123 | 502 / 493 | 112 / 112 |
+
+Forced tool calls, staggered, greedy (first token ms; first argument ms; tok/s):
+
+| streams | split | normal |
+|---|---|---|
+| 1 | 93 / 90; 197 / 199; 166 / 167 | 84 / 82; 178 / 174; 172 / 176 |
+| 6 | 96 / 99; 266 / 278; 110 / 108 | 92 / 90; 246 / 249; 102 / 100 |
+| 13 | 100 / 100; 295 / 293; 93 / 93 | 93 / 92; 282 / 290; 75 / 74 |
+
+Forced tool calls, staggered, topk_topp (same columns):
+
+| streams | split | normal |
+|---|---|---|
+| 1 | 91 / 90; 196 / 202; 166 / 167 | 83 / 84; 178 / 188; 176 / 176 |
+| 6 | 97 / 98; 263 / 260; 116 / 116 | 88 / 91; 256 / 246; 104 / 100 |
+| 13 | 99 / 99; 297 / 292; 94 / 94 | 91 / 92; 316 / 281; 78 / 81 |
+
+Moderation, 522 in, 20 out, end to end ms (target ~115):
+
+| run | split | normal |
+|---|---|---|
+| alone, 1 stream | 142 / 143 | 126 / 126 |
+| 6 sent at once | 237 / 235 | 385 / 385 |
+| 13 sent at once | 524 / 523 | 704 / 695 |
+| one after another beside 5 chat streams | 197 / 196 (chat 160 tok/s) | 180 / 180 (chat 121) |
+| one after another beside 12 chat streams | 239 / 237 (chat 124 tok/s) | 213 / 213 (chat 90) |
+
+- Against the targets: first token is met for chat and tool calls at 1 / 6 / 13 streams on both (images sent 13
+  at once: split 114-118 ms, normal ~500). 285 tok/s is not met (best 262-267 at 1 stream). Moderation ~115 ms
+  is not met (126 normal, 142 split). 13 streams run with no errors on both.
+- What split serving buys over the normal server: chat +12% / +19% tok/s at 6 / 13 streams, forced tool calls at
+  13 streams +24% greedy and +20% topk_topp, image first token under load, and chat that keeps its pace beside
+  moderation (124 against 90 tok/s at 12 + 1). What it costs: twice the chips; first token +6..11 ms and first
+  argument +10..20 ms at 1 stream; 1 stream tok/s -2..6%; moderation +16 ms alone and +16..25 ms beside chat.
+- Scripts in /tmp/trf/joblogs/q3vl-cb-scripts, logs in /tmp/trf/joblogs/q3vl-cb-logs.
+
 ## Customer asks (2026-12-19): the loop's first priority
 
 The customer tested fork commit 92b5dac (TP16, 4 trn3 chips): greedy and topk_topp ran at 230 / 195 tok/s, about
