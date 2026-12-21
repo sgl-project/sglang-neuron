@@ -145,6 +145,22 @@ def _install(mod):
 
     mod.load_gate_up_proj_weights_shard_intermediate = gup_load
     mod._b128_prefetched = prefetched
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def down_scope():
+        # mod.nisa is the hardware-DGE proxy while hybrid_weight_hwdge is active: count this as one of its loads
+        proxy = mod.nisa
+        if hasattr(proxy, "active"):
+            proxy.active += 1
+        try:
+            yield
+        finally:
+            if hasattr(proxy, "active"):
+                proxy.active -= 1
+
+    mod._b128_down_scope = down_scope
     mod._b128_original_gup_load = original_gup_load
     mod.hybrid_b128_pipelined = _pipelined(mod)
 
@@ -179,10 +195,23 @@ def _pipelined(mod):
         return old
 
     def down_weights(down_proj_weight, block_expert, cfg, shard_id, H, bufs):
-        H_tile = min(1024, H)
-        for h_t in range(div_ceil(H, H_tile)):
-            mod.load_down_proj_weight_shard_intermediate_H_tile(down_proj_weight, block_expert, cfg, 2, shard_id, H_tile,
-                                                                h_t, dp_load_dst=bufs[h_t])
+        """This core's intermediate rows of the down weights of expert ``block_expert`` into ``bufs`` [H tile][I
+        tile] (the library's loader allocates new tiles whenever it is handed some, so it cannot fill persistent
+        ones)."""
+        with mod._b128_down_scope():
+            _, I_TP, _ = down_proj_weight.shape
+            I_sh = I_TP // 2
+            H_tile = min(1024, H)
+            for h_t in range(div_ceil(H, H_tile)):
+                for i_t in range(div_ceil(I_sh, TILE_SIZE)):
+                    num_p = min(TILE_SIZE, I_TP - (TILE_SIZE * i_t + I_sh * shard_id))
+                    num_f = min(H_tile, H - H_tile * h_t)
+                    offset = (TILE_SIZE * i_t + I_sh * shard_id) * H + H_tile * h_t
+                    mod.nisa.dma_copy(
+                        dst=bufs[h_t][i_t][0:num_p, 0:num_f],
+                        src=down_proj_weight.ap(pattern=[[H, num_p], [1, num_f]], offset=offset,
+                                                scalar_offset=block_expert),
+                        oob_mode=nisa.oob_mode.error)
 
     def kernel(conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
                token_position_to_id, block_to_expert, skip_dma, compute_dtype=nl.bfloat16):
