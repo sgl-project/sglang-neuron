@@ -1884,3 +1884,40 @@ Three flags, each on fork branch q3vl-samp-tiled, tested in one pod against same
   - **Win**, opt-in. In the job yaml commented (qwen3-vl vision f473e50). It does nothing for sampled requests.
 - Gumbel hash off the LM head's path (sampled rows): closed by estimate. In the tiled profile the whole sampling.py wall
   is 0.077 ms, so at most ~2% at 1 stream. The two top-256 passes own the sampled tail.
+
+### 2026-12-21: speculative decoding, the whole verify step in serving: clears at 1, 6 and 13 streams by estimate
+
+- What ran: the Qwen3-VL decode graph with S tokens a request (QWEN3_VL_SPEC_VERIFY_ROWS=S, opt-in, default 1 = off;
+  fork branch q3vl-spec-verify 3612985, then 4cca4db = that commit merged with vision bdf8fdb). Each request's token
+  is repeated S times at positions p..p+S-1 as stand-in drafts, causal among them; the server returns row 0's token,
+  so the run is a plain chat run whose step costs a verify step. Customer config (topk_topp, device grammar),
+  1200-token prompts, 400 out, step time from the decode server's 40-step windows. Pods q3vl-spec-vfy (-72, plugin
+  bb02192 against 3612985) and q3vl-spec-w72 / q3vl-spec-w59 (-72 / -59, bdf8fdb against 4cca4db, QWEN3_VL_LOWC_WIDE=1
+  on every server). Logs in /tmp/trf/joblogs/q3vl-spec-vfy-* and q3vl-spec-w72-* / q3vl-spec-w59-*.
+- Verify step, measured, against plain decode on the same pod:
+  - 1 stream x 3 rows: 5.00 ms against 3.74.
+  - 6 streams x 2 rows: 7.04 / 7.05 ms against 6.29 / 6.30 (estimate was 7.32; kill line 8.06 passes).
+  - 6 streams x 3 rows (18 rows, wide expert kernel): 8.11 / 8.12 ms.
+  - 13 streams x 2 rows (26 rows, wide): 8.93 / 8.94 ms against 8.05 / 8.04 (plain 13 rows, wide on, unchanged).
+  - 13 streams x 3 rows (39 rows, wide): 10.53 / 10.54 ms (estimate was 12.0).
+- Output gates (greedy ids, ignore_eos, 400 tokens):
+  - Verify against plain: 0/12 identical at 6 streams, 0/4 at 1 stream.
+  - But plain against plain differs too: 1 row against 6 rows 0/4, and two fresh 6-stream controls 0/12 (concurrent
+    runs are not reproducible run to run). A second pass on the same server differs from the first (prefix cache).
+  - Fresh server, first pass, 1 stream: plain 4/4 identical to plain, verify mode 4/4 identical to verify mode.
+  - So identity across row counts is not a usable gate even without speculation. The gate for the worker: speculative
+    greedy equal to verify-mode greedy (same S) at 1 stream on a fresh server (or the cache flushed).
+- Estimate per stream with the measured steps, the TP16 draft head (0.18 / 0.22 / 0.28 ms a draft step at 1 / 6 / 13
+  rows) and the topk_topp acceptance (tool calls, chat in parentheses):
+  - 1 stream, k = 2: 5.00 + 0.36 = 5.36 ms: **347 (328) tok/s** against 266.
+  - 6 streams, k = 1: 7.04 + 0.22 = 7.26 ms: **216 (208)**, +36% (+31%) over 159. k = 2: 8.11 + 0.44 = 8.55 ms:
+    218 (206), the same.
+  - 13 streams, k = 1: 8.93 + 0.28 = 9.21 ms: **170 (164)**, +37% (+32%) over 124. k = 2: 10.53 + 0.57 = 11.10 ms:
+    168 (159).
+  - All three clear the kill line (+15% at 6 and 13, 285 at 1 stream). The wide expert kernel turned 13 streams from
+    -35% into +37%.
+- Not yet measured: the worker itself (draft launch, accept, KV bookkeeping on the host each step) and the grammar
+  masks on the draft rows. The host side of a plain step already overlaps the device (~2.1 ms launch at 13 rows);
+  a worker that adds more than ~1 ms of exposed host time a step loses the 13-stream margin.
+- Next, in order: the EAGLE-3 worker behind the plugin's speculative seam (k = 1 at 6 and 13 streams, k = 2 at
+  1 stream), with the gate above; then grammar masks for the draft rows.
