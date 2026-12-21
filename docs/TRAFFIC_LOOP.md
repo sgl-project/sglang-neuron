@@ -1297,3 +1297,39 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
   - the two rotational top-256 passes (shard 9496 -> 256, pool 4096 -> 256): 0.58 ms.
 - **Confirmed**: the sampler is the movable piece, 0.36 ms a step. The 285 target needs ~0.27 ms of it removed. A
   fresh -O2 1-row profile is still owed.
+### 2026-12-21: an 8-chip TP32 decode server in split serving: +2.5% a stream at 13 streams, refuted
+
+- Hypothesis: a decode server on 8 chips (TP32, LNC2) halves each rank's expert columns and lifts the 13-stream
+  rate well past the 4-chip TP16 decode. Kill line: TP32 must beat TP16 by more than 10% a stream at 13 streams
+  (it uses twice the chips).
+- Layout: prefill server TP16 on a 4-device pod on -22; decode server on an 8-device pod on -72 (cores 0-31 for
+  TP32, then cores 0-15 for the TP16 control in the same pod right after, same prefill); nixl over EFA, plugin
+  balancer in front. Customer config, decode plugin bb02192 (TP32 compile cache in its own directory), qwen3-vl
+  aef619c.
+- TP32 is accepted with no model change: headsplit attention turns itself off at one query head a rank, the KV
+  head is already replicated at TP16, and the expert kernel's 2I <= 128 check passes (I = 24 a rank).
+- Blocker found and fixed (opt-in): a TP16 prefill refused every TP32 decode rank at registration. Upstream's
+  `_init_hetero_tp_prep_handle` counts the head groups a prefill rank feeds as decode_tp // prefill_tp //
+  (decode_tp // kv_heads) = 32 // 16 // 8 = 0 and its tiling assert fails. When both servers replicate the KV
+  heads, each rank holds one head and a decode rank's pages are a whole copy of one prefill rank's. Fork branch
+  q3vl-tp32-kvrep (b391db6, e226119): SGLANG_NEURON_PD_REPLICATED_KV_HEADS=1 on the prefill prepares such a peer
+  as one head a rank. Host-side only; the plugin's kernel-source check still forced a fresh prefill compile cache.
+  Not merged (TP32 is refuted).
+- All-reduce chain bench (scripts/ar_chain_bench.py, 96 chained, same pod): 32 ranks 12.8 us at 1x2048, 22.7 us
+  at 13x2048; 16 ranks 12.5 and 23.3 us. Spanning 8 chips costs nothing measurable.
+- Speed (traffic bench `--stagger --mixed`, 3 rounds; TP32 against the TP16 control):
+  - Chat 1 / 6 / 13 streams: 260.2 / 160.6 / 127.4 against 266.7 / 159.2 / 124.3 tok/s: -2.4%, +0.9%, +2.5%.
+  - Mixed 13 chat 127.3 vs 124.3; mixed 13 moderation 233 vs 232 ms; moderation alone 144 vs 136 ms.
+  - First token at 13 streams 95 vs 89 ms (p90 96 vs 89).
+  - Per chip (13 streams, prefill included): TP32 1P1D 1656 tok/s on 12 chips = 138 a chip; TP16 1P1D 1616 on 8
+    = 202; the 1P2D layout (26 streams at ~124 on 12 chips) = ~270.
+- Why so little: the per-rank expert work does not halve. The packed expert layout keeps the down projection at
+  H/2 = 1024 columns a rank at any TP (only the partitions used drop from 96 to 48), so the weight columns the
+  Tensor Engine takes in go from 2560 to 1792 (-30%), not -50%. Attention is a per-layer fixed cost and runs one
+  query head a rank without headsplit. The measured gain (~0.2 ms of the ~8 ms step) is under even that
+  estimate (~0.8 ms); no device profile was taken.
+- Gate: TP32 image gate 3 cold runs identical (63 tokens), but the greedy answers differ from TP16 (65 tokens;
+  text 1/4 identical), as expected from a different reduction order. The TP16 control matches the 1P2D answers
+  exactly (image and 4/4 text). Teacher-forced gate not run: refuted on speed first.
+- **Refuted**: +2.5% at 13 streams against a +10% line, on twice the chips. The 1P2D layout is the better use of
+  12 chips. Logs in /tmp/trf/joblogs/q3vl-tp32-*.
