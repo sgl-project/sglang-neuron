@@ -219,6 +219,10 @@ class NeuronMHATokenToKVPoolKind(NeuronMHATokenToKVPool, MHATokenToKVPool):
     this pool doesn't implement are refused."""
 
     def __init__(self, *args, **kwargs):
+        if kwargs.get("enable_kv_cache_copy") and _chain_speculation():
+            # a chain draft verified in place (NEURON_EAGLE3) moves no KV: SGLang asks for the copy kernels of any
+            # speculative launch
+            kwargs = {**kwargs, "enable_kv_cache_copy": False}
         _refuse_unsupported_pool_options(kwargs)
         NeuronMHATokenToKVPool.__init__(self, *args, **kwargs)
 
@@ -269,6 +273,17 @@ def _refuse_other_head_dims(head_dim: int, kwargs: dict) -> None:
     if other:
         raise ValueError(f"the Neuron KV pool holds K and V of one head dim ({head_dim}) on every layer, not "
                          f"{', '.join(f'{k}={v}' for k, v in other.items())}")
+
+
+def _chain_speculation() -> bool:
+    """Whether the launch's speculative algorithm verifies a chain draft in place (NEURON_EAGLE3)."""
+    from sglang_neuron.speculative.neuron_eagle3 import is_neuron_eagle3
+
+    try:
+        from sglang.srt.runtime_context import get_spec
+    except ImportError:
+        return False
+    return is_neuron_eagle3(get_spec().speculative_algorithm)
 
 
 def _refuse_unsupported_pool_options(kwargs: dict, options_off=None) -> None:
