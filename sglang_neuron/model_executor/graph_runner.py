@@ -296,8 +296,8 @@ def prefill_kv_tile(bucket: int) -> int:
     bucket that is not a supported tile, SGLANG_NEURON_PREFILL_KV_TILE (opt-in, a supported tile dividing the bucket,
     e.g. 512 for a 1536 bucket). The kernel sizes the active segment by the query rows, not the tile, so rows and tile
     may differ; a supported bucket keeps itself as its tile, so its graph is unchanged with the variable set. A bucket of
-    SGLANG_NEURON_PREFILL_EXTRA_BUCKETS that neither rule tiles takes the largest supported tile below it (a power of
-    two, so the kernel's segment count by multiply-and-floor stays exact; its active segment is the rows, a partial
+    SGLANG_NEURON_PREFILL_EXTRA_BUCKETS that neither rule tiles takes the largest supported tile dividing it (512 for
+    1536, as SGLANG_NEURON_PREFILL_KV_TILE=512 does), else the largest below it (a power of two, so the kernel's segment count by multiply-and-floor stays exact; its active segment is the rows, a partial
     last K tile as for a prompt shorter than 512)."""
     from sglang_neuron.utils.bucket_utils import SUPPORTED_KV_SEGMENT_SIZES
 
@@ -306,8 +306,9 @@ def prefill_kv_tile(bucket: int) -> int:
         return tile
     if bucket not in SUPPORTED_KV_SEGMENT_SIZES and bucket in prefill_extra_buckets():
         below = [t for t in SUPPORTED_KV_SEGMENT_SIZES if t < bucket]
-        if below:
-            return max(below)
+        dividing = [t for t in below if bucket % t == 0]
+        if dividing or below:
+            return max(dividing or below)
     return bucket
 
 
