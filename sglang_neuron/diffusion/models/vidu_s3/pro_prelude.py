@@ -139,8 +139,10 @@ def stage_chunk(model, extra: dict, decode: bool, device) -> bool:
     BF16 as the refiner casts them), the refiner noise drawn ahead (``interleave.refiner_noise``), the backbone's DAC
     and Wav2Vec tokens (``prepare_audio``) and, on a ``decode`` chunk, its initial noise, drawn here from the
     backbone's generator as ``infer`` would draw it next (``_staged_noise``). Each copy waits for every graph queued
-    before it; after the first they cost the host ~5 ms each with the cores idle. False: nothing staged."""
-    if not enabled() or getattr(model, "task", None) != "avatar" or getattr(device, "type", None) != "neuron":
+    before it; after the first they cost the host ~5 ms each with the cores idle. False: nothing staged (also for a
+    Mini backbone, whose ``infer`` does not take the staged noise)."""
+    if (not enabled() or getattr(model, "task", None) != "avatar" or getattr(device, "type", None) != "neuron"
+            or not getattr(getattr(type(model), "forward_step", None), "_vidu_prelude", False)):
         return False
     from sglang_neuron.diffusion.models.vidu_s3 import interleave
 
