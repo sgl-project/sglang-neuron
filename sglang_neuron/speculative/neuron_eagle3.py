@@ -49,8 +49,8 @@ def server_args_problems(server_args) -> list:
         given = getattr(server_args, name, None)
         if given is not None and int(given) != value:
             problems.append(f"--{name.replace('_', '-')} {given} (the draft chain is {value})")
-    if str(getattr(server_args, "disaggregation_mode", "null")) != "null":
-        problems.append("a disaggregated server (stage 1 serves an aggregated server)")
+    if str(getattr(server_args, "disaggregation_mode", "null") or "null") not in ("null", "prefill", "decode"):
+        problems.append(f"--disaggregation-mode {server_args.disaggregation_mode}")
     if getattr(server_args, "disable_overlap_schedule", False):
         problems.append("--disable-overlap-schedule (the step's results reach the host through the overlap "
                         "schedule's deferred copy)")
@@ -175,10 +175,19 @@ def worker_class():
             self.req_to_token_pool, self.token_to_kv_pool_allocator = target_worker.get_memory_pool()
             self.vocab = int(target_worker.model_runner.model_config.vocab_size)
             self.clock = StepClock(int(os.environ.get("QWEN3_VL_SPEC_CLOCK", "0")))
+            # a split-serving decode seeds each request it did not prefill at its first step (eagle3.CTRL_SEED):
+            # request row -> the request whose step state the device holds there
+            self.seeds_new = str(getattr(server_args, "disaggregation_mode", "null") or "null") == "decode"
+            self.held = {}
             logger.info("%s worker: k = %d, the step state on the device", ALGORITHM, self.k)
 
         def init_cuda_graphs(self):
             return None
+
+        @property
+        def primary_draft_kv_pool(self):
+            # split serving: the head's draft K/V and its last-row features, sent with the target's KV pages
+            return self.model.spec_draft.pd_pool()
 
         def init_attention_backends(self):
             return None
@@ -220,6 +229,7 @@ def worker_class():
             for req, start, n in zip(batch.reqs, batch.prefix_lens, batch.extend_lens):
                 eagle3.PREFILL_NEXT[int(req.kv.req_pool_idx)] = next_ids_of(req, int(start), int(n), self.vocab)
                 eagle3.PREFILLED.add(int(req.kv.req_pool_idx))
+                self.held[int(req.kv.req_pool_idx)] = req.rid
             result = self._target_worker.forward_batch_generation(batch)
             result.next_draft_input = placeholder_draft_input(len(batch.reqs))
             result.new_seq_lens = batch.seq_lens
@@ -252,6 +262,7 @@ def worker_class():
                     raise RuntimeError(f"{ALGORITHM}: a grammar batch without SGLang's grammar barrier")
             else:
                 grammar_barrier = None
+            seeds = [] if self.seeds_new else None
             for req in batch.reqs:
                 grammar.append(req.grammar is not None)
                 rows.append(int(req.kv.req_pool_idx))
@@ -262,6 +273,14 @@ def worker_class():
             req_to_token = self.req_to_token_pool.req_to_token
             if req_to_token.device.type != "cpu":
                 req_to_token = req_to_token.cpu()
+            if seeds is not None:
+                for req, row, n in zip(batch.reqs, rows, lens):
+                    if self.held.get(row) == req.rid:
+                        seeds.append(None)
+                    else:
+                        # its first step here: the prefill's token and the prompt's last slot (position n - 2)
+                        seeds.append((int(req.output_ids[-1]), int(req_to_token[row][n - 2])))
+                        self.held[row] = req.rid
             t1 = time.perf_counter()
             si = getattr(batch, "sampling_info", None)
             if si is not None:
@@ -271,7 +290,8 @@ def worker_class():
             logits_output = runtime.run_spec_step(rows, lens, deltas, req_to_token, alloc,
                                                   sampling_info=si,
                                                   no_drafts=grammar if any(grammar) else None,
-                                                  grammar_barrier=grammar_barrier)
+                                                  grammar_barrier=grammar_barrier,
+                                                  seeds=seeds if seeds and any(s is not None for s in seeds) else None)
             t2 = time.perf_counter()
             clock.rows += len(rows)
             # the host's lengths lag the device's by the step in flight; publish them without waiting for it

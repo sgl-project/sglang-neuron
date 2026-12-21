@@ -22,6 +22,12 @@ Each request's step state stays on the device, so the host launches the next ste
 (with the last token, at L - 1), that last token and its k drafts (-1: none). The prefill writes a request's row (its
 length after the prompt and the token it samples, no drafts); each decode step reads its rows and writes the next
 step's. A host control row (``spec_ctrl``) overrides the state where it says fresh (padding rows: length 1, token 0).
+
+Split serving (``--disaggregation-mode prefill`` / ``decode``, both with the head): the prefill also writes each chunk's
+last row's feature at that row's slot (``carry_slots`` [pages, 1, page, H], beside the draft K/V), and SGLang's PD
+transfer sends the draft K/V and that buffer with the target's KV pages (``DraftPagePool``, the draft entries). The
+decode seeds a request it did not prefill (``CTRL_SEED``): its state from the control (length, the prefill's token, no
+drafts) and its carry from ``carry_slots`` at the prompt's last slot.
 """
 
 from __future__ import annotations
@@ -94,9 +100,22 @@ def drafts_for(bucket: int) -> int:
 
 # state and control columns: (length L, last token, then the drafts); the control's first column says where a row's
 # state comes from: the device's (CTRL_DEVICE), the control's own (CTRL_FRESH), or the device's with no drafts
-# (CTRL_NO_DRAFTS: a grammar request whose drafts the host does not know, so its mask covers its first row only)
+# (CTRL_NO_DRAFTS: a grammar request whose drafts the host does not know, so its mask covers its first row only), or
+# the control's own with no drafts and the carry from ``carry_slots`` at the slot in the first draft column (CTRL_SEED:
+# a split-serving decode's first step of a request its prefill server prefilled)
 STATE_COLUMNS = 2
-CTRL_DEVICE, CTRL_FRESH, CTRL_NO_DRAFTS = 0, 1, 2
+CTRL_DEVICE, CTRL_FRESH, CTRL_NO_DRAFTS, CTRL_SEED = 0, 1, 2, 3
+
+
+def pd_role() -> str:
+    """The launch's split-serving role: "prefill", "decode", or "null" (an aggregated server)."""
+    try:
+        from sglang.srt.runtime_context import get_server_args
+
+        mode = getattr(get_server_args(), "disaggregation_mode", None)
+    except Exception:  # no launch context (tests, tools)
+        return "null"
+    return str(mode or "null")
 
 
 def pad_control(rows: int, k: int) -> torch.Tensor:
@@ -156,6 +175,7 @@ class Eagle3Draft(nn.Module):
         self.register_buffer("d2t", torch.zeros(self.Vd, dtype=torch.int64), persistent=False)
         # bound by bind(): the draft K/V ([pages, 1, page, d], a target layer's layout) and the carry [CARRY_ROWS, H]
         self.k_cache = self.v_cache = self.carry = None
+        self.carry_slots = None  # split serving: each prefill chunk's last row's feature at its slot
 
     def load(self, rank: int, device) -> None:
         from safetensors import safe_open
@@ -197,10 +217,19 @@ class Eagle3Draft(nn.Module):
         self.v_cache = torch.zeros(shape, dtype=k_like.dtype, device=k_like.device)
         self.carry = torch.zeros(CARRY_ROWS, self.H, dtype=DTYPE, device=k_like.device)
         self.state = torch.zeros(CARRY_ROWS, STATE_COLUMNS + num_drafts(), dtype=torch.int32, device=k_like.device)
+        if pd_role() in ("prefill", "decode"):
+            self.carry_slots = torch.zeros((k_like.shape[0], 1, self.page, self.H), dtype=DTYPE, device=k_like.device)
 
-    def in_place_targets(self) -> dict:
-        return {"draft_k_cache": self.k_cache, "draft_v_cache": self.v_cache, "draft_carry": self.carry,
-                "draft_state": self.state}
+    def in_place_targets(self, phase: str = "decode") -> dict:
+        targets = {"draft_k_cache": self.k_cache, "draft_v_cache": self.v_cache, "draft_carry": self.carry,
+                   "draft_state": self.state}
+        if phase == "prefill" and self.carry_slots is not None:
+            targets["draft_carry_slots"] = self.carry_slots  # the decode only reads it
+        return targets
+
+    def pd_pool(self):
+        """The draft entries SGLang's PD transfer registers after the target's (None on an aggregated server)."""
+        return None if self.carry_slots is None else DraftPagePool([self.k_cache, self.v_cache, self.carry_slots])
 
     # --- pieces -----------------------------------------------------------------------------------------------------
     def features(self, aux: torch.Tensor) -> torch.Tensor:
@@ -335,9 +364,10 @@ class Eagle3Execution(nn.Module):
         rows = spec_rows.to(torch.int64)
         ctrl = spec_ctrl.to(torch.int64)
         held = dr.state.index_select(0, rows).to(torch.int64)[:, :STATE_COLUMNS + k]
-        st = torch.where(ctrl[:, :1] == CTRL_FRESH, ctrl[:, 1:], held)
-        # a request that verifies no draft this step (a grammar request): its drafts are -1
-        st = torch.cat([st[:, :STATE_COLUMNS], torch.where(ctrl[:, :1] == CTRL_NO_DRAFTS,
+        seed = ctrl[:, :1] == CTRL_SEED
+        st = torch.where((ctrl[:, :1] == CTRL_FRESH) | seed, ctrl[:, 1:], held)
+        # a request that verifies no draft this step (a grammar request, a seeded one): its drafts are -1
+        st = torch.cat([st[:, :STATE_COLUMNS], torch.where((ctrl[:, :1] == CTRL_NO_DRAFTS) | seed,
                                                             torch.full_like(st[:, STATE_COLUMNS:], -1),
                                                             st[:, STATE_COLUMNS:])], 1)
         delta = None if rope_positions is None else rope_positions - positions
@@ -392,7 +422,12 @@ class Eagle3Execution(nn.Module):
         bonus = t.gather(1, acc.view(B, 1)).view(B)
         # the draft over the pending row and the Q verify rows
         feat = dr.features(torch.cat(aux, -1)).view(B, Q, H)
-        hid = torch.cat([dr.carry.index_select(0, rows).view(B, 1, H), feat], 1).reshape(-1, H)
+        pending = dr.carry.index_select(0, rows)
+        if dr.carry_slots is not None:
+            # a seeded request's pending row: its prefill's last feature, sent with its KV pages
+            sent = dr.carry_slots.view(-1, H).index_select(0, ctrl[:, 1 + STATE_COLUMNS].clamp(min=0))
+            pending = torch.where(seed, sent, pending)
+        hid = torch.cat([pending.view(B, 1, H), feat], 1).reshape(-1, H)
         emb_ids = torch.cat([input_ids.to(torch.int64).view(B, 1), t], 1).reshape(-1)
         emb = g.embed_tokens(emb_ids, scatter_tokens=False, rank=rank)
         dstep = torch.arange(Q + 1, device=positions.device, dtype=positions.dtype) - 1
@@ -446,8 +481,12 @@ def prefill_draft(graph, draft: Eagle3Draft, hid, input_ids, positions, cos, sin
     slots = first["slot_mapping"].to(torch.int64)
     slots = torch.where(nxt < 0, torch.zeros_like(slots), slots)
     draft.write_kv(k, v, slots)
-    draft.carry.index_copy_(0, spec_carry_row.reshape(-1).to(torch.int64),
-                            hid.index_select(0, sampling_positions.reshape(-1).to(torch.int64)))
+    last = hid.index_select(0, sampling_positions.reshape(-1).to(torch.int64))
+    draft.carry.index_copy_(0, spec_carry_row.reshape(-1).to(torch.int64), last)
+    if draft.carry_slots is not None:
+        # split serving: the feature at its own slot, which the PD transfer sends with the page
+        at = first["slot_mapping"].to(torch.int64).index_select(0, sampling_positions.reshape(-1).to(torch.int64))
+        draft.carry_slots.view(-1, draft.H).index_copy_(0, at, last)
 
 
 class Eagle3PrefillExecution(nn.Module):
@@ -474,3 +513,31 @@ class Eagle3PrefillExecution(nn.Module):
         new = torch.cat([(last + 2).view(1, 1), tok.view(1, 1), new[:, STATE_COLUMNS:]], 1)
         dr.state.index_copy_(0, row, new.to(dr.state.dtype))
         return out
+
+
+class _NoWrappedView:
+    @staticmethod
+    def wrapped_view():
+        return None
+
+
+class DraftPagePool:
+    """The head's split-serving buffers ([pages, 1, page, width] each: the draft K, V and ``carry_slots``) as the draft
+    pool SGLang's PD prefill and decode register after the target's KV entries: one entry a buffer, one pool page an
+    item, paired by the same page ids as the target's layers."""
+
+    layer_router = _NoWrappedView()
+
+    def __init__(self, buffers):
+        self.buffers = list(buffers)
+        self.layer_num = 1
+        self.start_layer = 0
+
+    def get_contiguous_buf_infos(self):
+        from sglang_neuron.backend.device_io import device_address
+
+        return ([device_address(t) for t in self.buffers], [t.numel() * t.element_size() for t in self.buffers],
+                [t[0].numel() * t.element_size() for t in self.buffers])
+
+    def get_kv_size_bytes(self):
+        return sum(t.numel() * t.element_size() for t in self.buffers)
