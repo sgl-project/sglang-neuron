@@ -1451,3 +1451,61 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
   4. A worker under the plugin's speculative seam (catalog speculative_algorithms EAGLE3 for Qwen3-VL), on for at
     most 6 streams a server (at 13 the step is device-bound).
   - Only the tools are on the branch so far (2214fa2). Logs in /tmp/trf/joblogs/q3vl-spec-*.
+
+### 2026-12-21: decode-server settings that were held back by prefills, measured on split serving
+
+- Question: which settings were refuted or blocked on the normal server only because prefills ran between decode
+  steps, and do they pay on a split-serving decode server (no prefill ever runs there)?
+- Layout: one pod on -59 (q3vl-pdd), 8 devices. The prefill server stays up on cores 0-15. The decode server on
+  cores 16-31 is restarted for each setting, with the plugin's balancer in front. Customer config, plugin vision
+  bb02192 code, the same server flags as the 1P1D run. Four controls spread through the run.
+- Each setting ran the same checks: image gate (3 cold runs), 4 greedy text prompts, 13 constrained requests
+  (cache flushed before each, answers compared with the first control), the plain traffic bench (1 / 6 / 13
+  streams, mixed) and forced tool calls, greedy and topk_topp, at 1 / 6 / 13 streams.
+- Controls (tok/s a stream at 1 / 6 / 13):
+  - Plain chat: 265.8-266.5 / 158.8-159.2 / 124.2-124.4.
+  - Tool calls, greedy: 167.7-168.6 / 107.6-109.8 / 87.6-89.3. On the normal server: 176 / 102 / 79.
+  - Tool calls, topk_topp: 168.2-169.3 / 110.3-115.3 / 89.1-90.5.
+  - Split serving alone gives forced tool calls +11% at 13 streams and +7% at 6, and -4% at 1 stream.
+  - At 13 streams the four controls agree within 2% (greedy) and 1.6% (topk_topp), not the 6% seen on the
+    normal server.
+- `--num-continuous-decode-steps`: **not measured, it does nothing.** Nothing in this SGLang build reads it. Its
+  only uses are the argument definition and the field order (sglang/srt/arg_groups). The earlier "refuted" row
+  (96.5 vs 101.5 at 13 streams; 205 vs 266 at 1 stream, where no prefill runs) measured noise or the node, not
+  the flag.
+- Forward and sampler launched separately: **still closed by estimate.** The fence that drains at every switch is
+  between the forward and the sampler, not the prefill, so a decode server keeps it. No code exists for it:
+  q3vl-device-grammar-split is the other idea (masked graph twins).
+  - On the decode server today, a 13-row greedy tool-call step is about 11.4 ms (88 tok/s), against 8.0 ms for plain
+    chat.
+  - Split launches would take about 8.15 ms of device time, plus 0.2-0.68 ms for the sampler submit, plus about 2.1
+    ms for the forward's launch path, plus 0.1 ms of fences: 10.6-11.1 ms.
+  - That is at most +7%, and about 0 against the row split below. Both shorten the same mask fill, so they would
+    not stack.
+- `--scheduler-recv-interval 4` (SGLang polls for new requests every 4th step), a host-path knob. Direct submit is
+  already on in the customer config.
+  - Plain chat 266.5-266.6 / 159.0-159.3 / 124.4-124.5: flat.
+  - Tool calls at 13 streams: greedy 87.7 / 87.1, topk_topp 95.7 / 89.0. The one high run is not repeated.
+  - Stacked on the row split: 93.3 / 100.8, the same as the row split alone.
+  - **Refuted.**
+- Grammar mask fill split across the host's ranks (SGLANG_NEURON_DEVICE_GRAMMAR_ROW_SPLIT=1, e74ed1e; on the
+  decode only):
+  - Tool calls at 13 streams: greedy 93.1 / 93.5 against controls 87.6-89.3 (+4.3% over the best control, +5.9%
+    over their mean). topk_topp 100.0 / 100.2 against 89.1-90.5 (+10.5% over the best, +11.5% over the mean).
+  - At 6 streams: greedy 110.4 / 111.5 (+1.5%), topk_topp 114.3 / 119.4 (+4%, noisy).
+  - At 1 stream: greedy 167.1 / 167.5 (-0.5%, the 1-row barrier), topk_topp flat.
+  - Plain chat unchanged: 265.8-265.9 / 158.9-159.2 / 124.1-124.3.
+  - Gate: image gate pass and identical to the control, 4/4 text answers and 13/13 constrained answers identical,
+    in both runs.
+  - Its compile cache had to be its own (the kernel-source stamp covers graph_runner.py), so it was copied from
+    -22's e74ed1e cache and completed on the first start.
+  - On the normal server it was +2-5% inside 6% control noise. Here the controls are tight and the step has no
+    prefill stalls, so the 0.39 ms it saves is a larger share of the step.
+  - **Confirmed on the decode server** for forced tool calls at 13 streams, over the 3% line against every
+    control.
+  - Opt-in, default off, on fork branch q3vl-pdd-rowsplit 7d171cf (e74ed1e on today's vision). It is not merged.
+    Turn it on for decode servers that carry forced tool calls. It needs every TP rank on one host.
+- Target (285 tok/s a stream): still far. The best measured on the decode server is 266 (plain, 1 stream), 169
+  (tool calls, 1 stream), 159 / 124 (plain chat at 6 / 13 streams) and 111-119 / 93-100 (tool calls with the row
+  split at 6 / 13 streams).
+- Logs in /tmp/trf/joblogs/q3vl-pdd-logs and q3vl-pdd-scripts.
