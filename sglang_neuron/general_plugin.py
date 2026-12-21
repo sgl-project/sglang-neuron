@@ -287,6 +287,10 @@ def _register_launch_hooks() -> None:
     from sglang_neuron.speculative import neuron_mtp
 
     neuron_mtp.register()
+    # --speculative-algorithm NEURON_EAGLE3 (Qwen3-VL's EAGLE-3 head, QWEN3_VL_SPEC_EAGLE3)
+    from sglang_neuron.speculative import neuron_eagle3
+
+    neuron_eagle3.register()
     # a prefill's bootstrap server runs beside the tokenizer manager, in the launching process; it also relays each
     # prefill rank's chunk grid to the decodes
     bootstrap_listen_backlog.register(HookRegistry, HookType.REPLACE)

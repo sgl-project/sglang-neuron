@@ -354,6 +354,53 @@ class TransformerForCausalLM(nn.Module):
     def build_mlp(self, config: TransformerConfig, layer_idx: int) -> nn.Module:
         return MLP(config, self.fused_gate_up)
 
+    def decode_stack(self, hidden, cos, sin, inputs, capture=()):
+        """The decode's layers over ``hidden``; also returns the residual stream after each layer of ``capture``
+        (0-based; QWEN3_VL_SPEC_EAGLE3's features)."""
+        fused_norm = os.environ.get(ATTN_FUSED_NORM_ENV, "0") == "1"
+        # QWEN3_VL_MOE_ATTN_RESID: each layer's last residual add is done by the next layer's attention kernel
+        defer = fused_norm and attention_residual_enabled()
+        pending = None
+        taken = []
+        for i, layer in enumerate(self.layers):
+            if fused_norm:
+                def attend(x, norm, resid=None, a=layer.self_attn):
+                    return a.decode(x, cos, sin, inputs, norm=norm, resid=resid)
+
+                attend.fused_norm = True
+            else:
+                def attend(x, a=layer.self_attn):
+                    return a.decode(x, cos, sin, inputs)
+            if defer and i < len(self.layers) - 1:
+                hidden, pending = layer(hidden, attend, pending=pending, defer=True)
+                if i in capture:
+                    taken.append(hidden if pending is None else hidden + pending)
+            else:
+                hidden = layer(hidden, attend, pending=pending)
+                pending = None
+                if i in capture:
+                    taken.append(hidden)
+        return hidden, taken
+
+    def verify_logits(self, normed, rows: int):
+        """The LM head over every row of a speculative verify (the decode's format: the fused greedy head's [R, 3] in
+        row blocks it takes, else this rank's vocabulary shard)."""
+        if self.lm_head_greedy:
+            from sglang_neuron.backend.stack import wrap_nki
+            from sglang_neuron.models.qwen3_vl_moe import lm_head_greedy as lhg
+            from sglang_neuron.utils.hardware_config import get_logical_nc_config
+
+            if lhg.tail_enabled():
+                raise ValueError("speculative verify: the fused greedy LM head in its plain form only "
+                                 "(QWEN3_VL_LM_HEAD_TAIL=0)")
+            if lhg.supports(rows, normed.shape[1]):
+                k = wrap_nki(lhg.lm_head_greedy)[get_logical_nc_config()]
+                blk = max(r for r in range(1, normed.shape[0] + 1)
+                          if normed.shape[0] % r == 0 and lhg.supports(r, normed.shape[1]))
+                return torch.cat([k(normed[i:i + blk], self.lm_head.weight) for i in range(0, normed.shape[0], blk)],
+                                 0)
+        return self.lm_head(normed)
+
     @torch.no_grad()
     def forward(self, input_ids, positions, attn_metadata, sampling_positions, rank, rope_positions=None):
         """``rope_positions``: the positions the RoPE rotates by when they differ from the KV positions (a multimodal
@@ -377,23 +424,7 @@ class TransformerForCausalLM(nn.Module):
                 inputs = paged_decode_inputs(first["block_table_tensor"], first["slot_mapping"], positions,
                                              kv_heads=attn.num_kv_heads, q_heads=attn.num_heads,
                                              page=first["block_size"])
-            fused_norm = os.environ.get(ATTN_FUSED_NORM_ENV, "0") == "1"
-            # QWEN3_VL_MOE_ATTN_RESID: each layer's last residual add is done by the next layer's attention kernel
-            defer = fused_norm and attention_residual_enabled()
-            pending = None
-            for i, layer in enumerate(self.layers):
-                if fused_norm:
-                    def attend(x, norm, resid=None, a=layer.self_attn):
-                        return a.decode(x, cos, sin, inputs, norm=norm, resid=resid)
-
-                    attend.fused_norm = True
-                else:
-                    def attend(x, a=layer.self_attn):
-                        return a.decode(x, cos, sin, inputs)
-                if defer and i < len(self.layers) - 1:
-                    hidden, pending = layer(hidden, attend, pending=pending, defer=True)
-                else:
-                    hidden = layer(hidden, attend, pending=pending)
+            hidden, _ = self.decode_stack(hidden, cos, sin, inputs)
         else:
             for layer in self.layers:
                 md = attn_metadata[layer.self_attn.name]

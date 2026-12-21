@@ -82,10 +82,11 @@ def _is_remote_dram(server_args) -> bool:
 def _unserved_speculative(server_args, spec=None) -> bool:
     """An algorithm other than NEURON_MTP and those the model's own speculative worker serves
     (catalog.ModelSpec.speculative_algorithms)."""
+    from sglang_neuron.speculative.neuron_eagle3 import is_neuron_eagle3
     from sglang_neuron.speculative.neuron_mtp import is_neuron_mtp
 
     algorithm = getattr(server_args, "speculative_algorithm", None)
-    return (bool(algorithm) and not is_neuron_mtp(algorithm)
+    return (bool(algorithm) and not is_neuron_mtp(algorithm) and not is_neuron_eagle3(algorithm)
             and str(algorithm).upper() not in getattr(spec, "speculative_algorithms", ()))
 
 
