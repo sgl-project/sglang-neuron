@@ -297,6 +297,8 @@ def _pipelined(mod):
 
     def kernel(conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
                token_position_to_id, block_to_expert, skip_dma, compute_dtype=nl.bfloat16, block=TILE_SIZE):
+        import os
+        nobar = os.environ.get("SGLANG_NEURON_MOE_B128_NOBAR", "0") == "1"
         T, H = hidden_states.shape
         B = block
         NB = B // TILE_SIZE
@@ -420,8 +422,11 @@ def _pipelined(mod):
                               oob_mode=nisa.oob_mode.skip if skip_dma.skip_token else nisa.oob_mode.error)
             nisa.tensor_copy(dst=tok_cur, src=tok_next)
             nisa.tensor_copy(dst=exp_cur, src=exp_next)
-            # this block's rows land before the next block reads them back (a token's experts accumulate in order)
-            nisa.core_barrier(output, (0, 1))
+            # this block's rows land before the next block reads them back (a token's experts accumulate in order).
+            # SGLANG_NEURON_MOE_B128_NOBAR=1: no barrier; each core reads and writes only its own hidden half, so the
+            # order is left to the store -> read dependency on ``output`` within the core
+            if not nobar:
+                nisa.core_barrier(output, (0, 1))
             nisa.tensor_scalar(dst=block_idx, data=block_idx, op0=nl.add, operand0=1)
 
         nl.fori_loop(0, cond_reg, body)
