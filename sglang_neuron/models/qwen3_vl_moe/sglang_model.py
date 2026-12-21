@@ -741,11 +741,12 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         alloc = torch.as_tensor(alloc_lens, dtype=torch.long)
         bucket = self.buckets.seqs_bucket(n)
         k = eagle3.drafts_for(bucket)
-        # the device's writes reach position L + 3k - 1 with a step in flight (L + k + 1 committed on the device, then
-        # its verify rows and its draft chain)
-        if bool((alloc < lens + 3 * k).any()):
+        # with a step in flight the device's length is up to L + k + 1: its verify rows reach L + 2k, within SGLang's
+        # reserve of 2k + 1; the draft chain's last rows can pass it, and the table's trailing -1 block sends those to
+        # page 0 (the next step rewrites those draft rows before it reads them)
+        if bool((alloc < lens + 2 * k + 1).any()):
             raise RuntimeError(f"{eagle3.DRAFT_ENV}: a request has {alloc.tolist()} slots for lengths {lens.tolist()}")
-        blocks = int((alloc.max() + page - 1) // page)
+        blocks = int((alloc.max() + page - 1) // page) + 1
         table = torch.full((n, blocks), -1, dtype=torch.int32)
         for i, row in enumerate(req_rows):
             nb = int((alloc[i] + page - 1) // page)
@@ -757,7 +758,8 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         ctrl = eagle3.pad_control(n, k)
         ctrl[:, 0] = 0  # every request's state is the device's
         md.spec_inputs = (ctrl, torch.as_tensor(req_rows, dtype=torch.int32))
-        context = (self.buckets.decode_context(int(md.seq_lens.max()))
+        # a context whose table keeps the trailing -1 block
+        context = (self.buckets.decode_context(max(int(md.seq_lens.max()), blocks * page))
                    if len(self.buckets.decode_contexts) > 1 else None)
         kwargs = self.build_model_inputs(md, token_ids=torch.zeros(n, dtype=torch.int32), bucket=bucket,
                                          context=context)
