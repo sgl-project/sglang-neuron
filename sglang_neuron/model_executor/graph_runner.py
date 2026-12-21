@@ -725,11 +725,12 @@ class NeuronModelRuntime:
             self.direct_launch = fence.model_call(launch) if fence is not None else launch
 
     def pack_counts(self) -> list:
-        """The request counts with a packed prefill graph (prefill_pack): 2..K on a prefill runtime with it on."""
+        """The request counts with a packed prefill graph (prefill_pack): 2..K on a launch that prefills with it on (the
+        decode runtime of an aggregated server plans the step, the prefill runtime warms and runs it)."""
         from sglang_neuron import prefill_pack
 
         k = prefill_pack.pack_max()
-        if not k or self.graphs != "prefill" or not self.buckets.prefill_token_buckets:
+        if not k or not self.buckets.prefill_token_buckets:
             return []
         return list(range(2, k + 1))
 
