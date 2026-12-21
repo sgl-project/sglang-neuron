@@ -3250,3 +3250,45 @@ counted as control 1). Cells p50 / p90:
 - Logs in /tmp/trf/joblogs/q3vl-pfar-logs (microbench and profile logs; b/ has the A/B: ab_*, ttft_*, gate_*,
   tr_mapd and tr_ctld host traces) and /tmp/trf/joblogs/q3vl-pfar-scripts (pfar_bench.py, map_test.py, pq_own.py,
   pf_dev.py, pod_b.yaml, seq_ab.sh).
+
+### 2026-12-21: the 13-row expert kernel stack, overflow spacing + residual add + bf16 output (merged 2ff94de, default off, +4.6% at 13 streams)
+
+The stack: QWEN3_VL_LOWC_OVSTEP=1 (from the 13-row profile entry above) with the 6-row helper's QWEN3_VL_LOWC_RESID=1
+and QWEN3_VL_MOE_LOWC_OUT_BF16=1 (q3vl-r6-resid). It ran on branch q3vl-e13-stack, one pod on node 9, beside a
+training pod. Node load (1-minute loadavg) went from 22 to 600 during the runs; it is logged next to each run.
+
+Microbench (one rank, 8 chained layers, 13 rows; sha256 of every flag identical to the control):
+- control 60.46 / 60.43 us a layer; OVSTEP=1 57.67.
+- Router weights on the Scalar queue (QWEN3_VL_LOWC_RWQ=a): 58.12, slower. Dropped.
+- Two flags did not compile, so they were dropped and reverted:
+  - exchanging only the other core's half rows (XCH26): sendrecv needs a partition start of 0/32/64/96, and this
+    one starts at 13;
+  - the affinity chain on GpSimd (AFFQ): scalar_tensor_tensor takes no engine argument.
+- 6 rows, everything on: 44.59 vs 44.70.
+
+End to end, one normal 4-chip server (customer config), control and candidate strictly alternating in one pod:
+
+| run | node load at start | 13-row step | 13 streams | 6 streams | 1 stream (tok/s) |
+|---|---|---|---|---|---|
+| control 1 | 100 | 8.56 ms | 100.6 | 136.4 | 250.6 |
+| stack 1 | 125 | 8.24 | 105.3 | 145.8 | 267.4 |
+| control 2 | 28 to 600 | 8.55 | 100.4 | 141.7 | 264.6 |
+| stack 2 | 115 | 8.21 | 105.0 | 144.6 | 263.5 |
+
+- 13 streams +4.6% in both pairs, just under the +5% line. 6 streams +2% in the second pair (the first pair's +7% is
+  partly load). 1 stream is flat: the first control ran while the node was busiest.
+- Gates: the image gate (3 cold runs, 67 tokens) and greedy text 4/4 were identical in every run.
+- Forced tool calls: the first stack run gave 12/13. One forced call ("tool" 3) diverged about 30 tokens in
+  ("multiple critical" vs "key operational").
+- Determinism check, one server each, all gates rerun: stack 3 more times, 13/13 each; control twice, 12/13 then 13/13.
+- The control's miss is on the same call, with a byte-identical alternate answer. So this is a near-tie in the
+  shared path that flips run to run without the flags: 1 run in 4 for the control, 1 in 5 for the stack. It is
+  not a numeric change from the stack.
+- Verdict: exact against the control on these prompts. Merged into vision 2ff94de with all three flags off, and
+  listed commented in the qwen3-vl vision job yaml (09adbe7).
+  - Kept on purpose although under the +5% line: about +4.6% at 13 streams, with no cost at 1 and 6.
+  - QWEN3_VL_LOWC_WIDE refuses OUT_BF16, so the three flags do not go with WIDE.
+- The refuted opt-ins from the profile entry also ride along, default off: DYN, FIRST, TSO and OVAT.
+- Logs: /tmp/trf/joblogs/q3vl-e13-logs/stk (ab_*, gate_*, g13_*, cache/e13stk/summary.txt and det.txt).
+  Scripts: /tmp/trf/joblogs/q3vl-e13-scripts (run_stack.sh, run_stack_e2e.sh, det.sh, tt.py; tt.py is an unrun
+  teacher-forced scorer for the 13 constrained answers).
