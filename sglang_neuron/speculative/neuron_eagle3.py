@@ -260,8 +260,13 @@ def worker_class():
             if req_to_token.device.type != "cpu":
                 req_to_token = req_to_token.cpu()
             t1 = time.perf_counter()
+            si = getattr(batch, "sampling_info", None)
+            if si is not None:
+                # the batch's grammars on its sampling info, as SGLang's ForwardBatch.init_new sets them (no
+                # ForwardBatch is built here), for the plain decode's mask fill
+                si.grammars = [req.grammar for req in batch.reqs] if any(grammar) else None
             logits_output = runtime.run_spec_step(rows, lens, deltas, req_to_token, alloc,
-                                                  sampling_info=getattr(batch, "sampling_info", None),
+                                                  sampling_info=si,
                                                   no_drafts=grammar if any(grammar) else None)
             t2 = time.perf_counter()
             clock.rows += len(rows)
