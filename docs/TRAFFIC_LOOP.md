@@ -1333,3 +1333,52 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
   exactly (image and 4/4 text). Teacher-forced gate not run: refuted on speed first.
 - **Refuted**: +2.5% at 13 streams against a +10% line, on twice the chips. The 1P2D layout is the better use of
   12 chips. Logs in /tmp/trf/joblogs/q3vl-tp32-*.
+
+### 2026-12-21: split serving's first token comes from the prefill server (q3vl-pdttft-early 7bbd3d9)
+
+- Question: split serving (one prefill + one decode server) adds 13-17 ms of first token and ~14 ms of moderation end
+  to end against the normal server (472f914). Where do they go, and can the largest movable part go?
+- Layout: two 4-device pods, prefill on -22, decode, balancer and client on -72 (cross-node = same-node, d81222e).
+  Customer config, vision bb02192. Each request named with a `tft` rid, timed by QWEN3_VL_TFT_TRACE on both servers,
+  SGLang's `--enable-request-time-stats-logging` and the balancer's trace, joined per request.
+- One request at 1 stream, median of 12 (control, ms from the client's send; parts add up to the client's number):
+  - Chat (1222 in): client to balancer to prefill 2.2; tokenize 3.6; to the scheduler and the bootstrap 3.0 (the
+    decode's destination pages had arrived at 6.5, before the prefill scheduler had the request at 6.6); batch
+    build 1.5; prefill forward with its launch 66.4; KV transfer, its status and the decode's poll 6.8 (30 MB a
+    rank at 4.06 GB/s, 16 ranks = 65 GB/s of the pod's 4 x 200 Gb/s EFA); decode admission and its first chunk
+    2.0; balancer to client 0.4. Total 85.9 (client 85.9).
+  - Moderation (522 in): 2.5 / 2.3 / 3.4 / 1.4 / 51.0 / transfer 4.3 (15 MB a rank) / 2.2 / 0.6 = 67.7.
+  - The first token never waits for a decode step: the decode streams it as it merges the request.
+- Ceilings: transfer floor 480 MB / 100 GB/s = 4.8 ms, so ~2 ms movable; bootstrap ~2 ms (optimistic prefill
+  could hide it); HTTP hop ~1 ms. Streaming the prefill's own first token skips transfer + status + decode admission
+  (~8.8 ms) for a ~0.7 ms prefill output path: the largest movable part.
+- Change (opt-in, both off = today): `SGLANG_NEURON_PD_PREFILL_FIRST_TOKEN=1` on the prefill streams a streamed
+  request's first token right after its result is processed and its last send queued
+  (sglang_patches/pd_prefill_first_token). The balancer's `--prefill-first-token` sends the client the prefill's
+  opening and first text chunk when they come before the decode's first event, then the decode's stream without
+  its opening chunk and that text; both halves get one rid so every chunk has one id. Plain streamed chat only
+  (no tools, stop strings, logprobs, n > 1). A request whose first token came from the prefill is not retried after
+  a later failure. The env registry entry changes the kernel stamp, so the prefill compiled into a fresh cache; the
+  decode ran bb02192 unchanged.
+- A/B: both balancers on the same two servers (prefill with the flag), alternating, 5 bench runs each
+  (`--stagger --mixed`, 3 rounds) and 4 traced pairs; the very first control (prefill without the hook) 85.9 ms.
+  - Chat first token, 1 stream: 90, 85, 85, 91, 86 against 78, 78, 77, 78, 76 ms (bench); traced pairs 90.6 / 80.8,
+    88.6 / 81.1, 85.2 / 79.7, 86.8 / 78.0 (-5.5 to -9.8, median -8). 6 streams 89-97 against 77-79; 13 streams
+    89-99 against 77-82.
+  - Decode tok/s (bench, runs 3-5, quiet node): 1 stream 266.3, 266.4, 265.9 against 263.3, 264.7, 263.1; 6 streams
+    159.1-159.6 against 158.7-158.8; 13 streams 124.2-124.5 against 123.8-124.0. The bench times decode from the
+    first token, which now comes ~10 ms earlier (token 1 to token 2: 6-8 ms against 13-16 ms). From the second token
+    the pace is the same: 265.0-266.6 against 266.1-267.2 tok/s (median gap 3.75 ms both).
+  - Moderation end to end unchanged (140-147 against 140-141 ms): its last token still waits for the KV. Its first
+    token: 66-73 against 60-62 ms. Mixed 13: moderation 232-252 against 232-243 ms, chat 112.8-124.4 against
+    116.2-124.1 (runs 1-2 noisy on both sides).
+  - Runs 1-2 were on a busy node (one early run at 1 stream 179.7 tok/s, one control at 13 streams 115.1); runs 3-5
+    are the clean ones.
+- Gate: image gate 3 cold runs identical (65 tokens) on both, early identical to control; 4 greedy text prompts
+  (cache flushed before each) 4/4 identical non-streamed and 4/4 streamed (one opening chunk each); 1301 of 1309
+  early-balancer requests took the prefill's token, no prefix mismatch, no errors.
+- **Confirmed** for chat first token: -8 ms median at 1 stream (kill line 5), -11 at 6 and 13 streams; decode pace
+  unchanged, the bench's decode number -0.4 to -1.1% only from its earlier first token. Not a fix for moderation end
+  to end (still ~140 against ~127 on the normal server, target ~115); left there: transfer ~2 ms, bootstrap ~2 ms,
+  hop ~1 ms. Not wired for forced tool calls (the customer's), whose first chunk is a tool-call name with a
+  per-server random id. Logs in /tmp/trf/joblogs/q3vl-pdt-*.
