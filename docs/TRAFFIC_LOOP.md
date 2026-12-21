@@ -2911,3 +2911,42 @@ End to end, one normal 4-chip server (customer config, TP16 LNC2, node -72): con
   layer alone.
 - Logs: /tmp/trf/joblogs/q3vl-e13-logs (pq13_*, pqr13_ctl13, pqg13_ctl13, pqt13_*, srv_*_pq,
   ab_ctl1_cand1_from_session.txt); scripts: /tmp/trf/joblogs/q3vl-e13-scripts.
+### 2026-12-21: split serving hand-off, first measurements (q3vl-pdkv-levers 12d6c97; in progress, A/B not run)
+
+- Question: remove what is left of the split-serving hand-off (second token 14.5 ms after the first against 3.4 on
+  the normal server) with three opt-in levers: each KV head sent once, the decode's cold first step, and the greedy
+  tail on the prefill's local decode (SGLANG_NEURON_PD_PREFILL_LOCAL), which did not shorten its step.
+- Layout: prefill pod on -22, decode pod on -95 (4 devices each, KV over EFA across nodes; -59 was taken mid-compile).
+  Full stack: prefill with first token, local path, LOWC_WIDE and greedy tail; decode with row split, LOWC_WIDE,
+  greedy tail, 26 rows. Plugin q3vl-pdkv-levers 12d6c97 (vision b9aa05b plus a KV probe that is off and a log of the
+  greedy-tail choice). QWEN3_VL_TFT_TRACE on both, SGLANG_NEURON_HOST_TRACE on TP0 of both. Less loaded nodes than
+  the 6a811f0 run, so absolute numbers are lower.
+- Control, traced (medians):
+  - Moderation through the split path (14 calls): 127.4 ms; second token 10.1 ms after the first; steady step 3.33 ms
+    (the greedy tail runs on the decode).
+  - Moderation on the local path (14 calls): 124.4 ms; steady step 3.54 ms.
+  - Chat 1233 in / 400 out (8 calls): 1436 ms; second token 12.8-13.1 ms after the first.
+- Chat hand-off, ms from the client's send: prefill result 80.35; KV send 79.35-79.66; WRITEs start 79.8-80.2 (when
+  the prefill forward is done); prefill ranks see Success 82.3 to 86.4 (first to last rank, 4.0-6.9 ms after the send;
+  480 MB over the pod's 4 EFA devices, ~72 GB/s against ~100); decode ranks see Success 0.9 ms after their prefill
+  rank; pop 87.8; first decode launch 88.5-91.5; its result 95.3; second token at the client 96.05.
+- Decode's first step against a steady step (host trace, 33 first steps): input build 1.26 ms and submit 0.84 before
+  the device starts (steady 1.1 + 0.65, hidden behind the previous step); from the submit to its result 4.19 ms against
+  3.29 for the next step (+0.9 on the device). No program-switch fence on the first step.
+- Greedy tail on the local path: it does run (TP0 log: every local decode step takes the greedy-tail program). The step
+  is host-bound: per decode step on TP0 the local loop spends launch 1.81, result 1.14, request receive 0.32 and
+  select 0.21 ms (3.48, against the 3.33 device step), where the decode server's receive is 0.05 ms. The receive is
+  SGLang's gloo broadcast of the requests to the 16 ranks, every loop iteration; the decode hands them over the
+  shared-memory message queue (serving_policy.request_broadcast_shm, on for a decode only). The opt-in
+  SGLANG_NEURON_REQUEST_BROADCAST_SHM=1 that turns it on in every role was missing from env_registry, so a launch that
+  set it was refused; listed in 710a70b. Expected: local step to ~3.33, moderation ~4 ms lower (not measured yet).
+- Each KV head once (SGLANG_NEURON_PD_KV_ONCE_PROBE, benchmark only, wrong decode answers: each prefill rank of a head
+  sends only the layers l with l % 4 == its share): built, not yet run. Ceiling from the numbers above: 120 MB instead
+  of 480 at ~72 GB/s cuts the last rank's Success from ~6.9 to ~2.2 ms after the send for chat (~4.5 ms), ~2 ms for
+  moderation, before the decode's fan-out over the device fabric (a collective program on the decode: a launch of
+  ~2 ms on the critical path unless fused into the first decode step).
+- Pickup knob SGLANG_NEURON_NIXL_AWAIT_POLL_US (052855c, default 1000 as before): the prefill's transfer worker
+  sleeps 1 ms between polls of its WRITE handles, so it sees the last WRITE up to 1 ms late. Not yet run.
+- Stopped here: the prefill pod was moved off -22 for a training run and no node had 4 devices for it. The decode
+  pod keeps compiling 052855c on -95. Logs in /tmp/trf/joblogs/q3vl-pdkv-run_{mctl,cctl,mloc}(.txt) and
+  q3vl-pdkv-state-p, scripts in /tmp/trf/joblogs/q3vl-pdkv-scripts.
