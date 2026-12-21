@@ -729,7 +729,7 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         return out
 
     def run_spec_step(self, req_rows, lengths, rope_deltas, req_to_token, alloc_lens, sampling_info=None,
-                      no_drafts=None):
+                      no_drafts=None, grammar_barrier=None):
         """Launch one QWEN3_VL_SPEC_EAGLE3 verify step of n requests: their request rows, the lengths the host has
         committed (a step still in flight adds up to k + 1 more, which the device knows: eagle3's step state) and RoPE
         shifts (M-RoPE: the shifted position less the text position), from SGLang's req_to_token and allocated lengths.
@@ -770,10 +770,22 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         # the batch's sampling parameters in this sampler mode (SGLang's SamplingBatchInfo, as a plain decode's)
         fb = types.SimpleNamespace(sampling_info=sampling_info)
         drawn = self._sampling_kwargs(fb) if sampling_info is not None else {}
-        # SGLANG_NEURON_DEVICE_GRAMMAR: the grammar rows' masks, filled as a plain decode fills them
-        self._note_grammar(fb, md)
-        kwargs = self.build_model_inputs(md, token_ids=torch.zeros(n, dtype=torch.int32), bucket=bucket,
-                                         context=context, **drawn)
+        if grammar_barrier is None:
+            self._note_grammar(fb, md)
+            kwargs = self.build_model_inputs(md, token_ids=torch.zeros(n, dtype=torch.int32), bucket=bucket,
+                                             context=context, **drawn)
+        else:
+            # SGLANG_NEURON_DEVICE_GRAMMAR, a batch with a grammar request: as a plain decode's early inputs, the step's
+            # inputs are built while the device runs the previous step; then SGLang's grammar barrier (the grammars
+            # take the previous step's tokens), and only the mask is filled and uploaded before the launch
+            md.grammar_placeholder = True
+            kwargs = self.build_model_inputs(md, token_ids=torch.zeros(n, dtype=torch.int32), bucket=bucket,
+                                             context=context, **drawn)
+            md.grammar_placeholder = False
+            placeholder = kwargs["sampling_vocab_mask"]
+            grammar_barrier()
+            self._note_grammar(fb, md)
+            kwargs["sampling_vocab_mask"] = self._grammar_input(md, placeholder.shape[0], placeholder.device)
         res = self._run(kwargs, n_real=n, phase="decode")
         lag = int(os.environ.get("QWEN3_VL_SPEC_DEBUG_LAG", "0"))
         if lag:

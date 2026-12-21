@@ -243,12 +243,14 @@ def worker_class():
             rows, lens, deltas, alloc, grammar = [], [], [], [], []
             if any(req.grammar is not None for req in batch.reqs):
                 # a grammar request verifies no draft: one row, masked as a plain decode's, after the grammars have
-                # taken the previous step's tokens (SGLang's grammar barrier); the other requests keep their drafts
+                # taken the previous step's tokens (SGLang's grammar barrier, which the runtime takes after it builds
+                # the step's other inputs); the other requests keep their drafts
                 if not getattr(self.model._runtime_for("decode"), "_device_grammar", False):
                     raise RuntimeError(f"{ALGORITHM} masks grammar requests on the device: SGLANG_NEURON_DEVICE_GRAMMAR=1")
                 if grammar_barrier is None:
                     raise RuntimeError(f"{ALGORITHM}: a grammar batch without SGLang's grammar barrier")
-                grammar_barrier()
+            else:
+                grammar_barrier = None
             for req in batch.reqs:
                 grammar.append(req.grammar is not None)
                 rows.append(int(req.kv.req_pool_idx))
@@ -267,7 +269,8 @@ def worker_class():
                 si.grammars = [req.grammar for req in batch.reqs] if any(grammar) else None
             logits_output = runtime.run_spec_step(rows, lens, deltas, req_to_token, alloc,
                                                   sampling_info=si,
-                                                  no_drafts=grammar if any(grammar) else None)
+                                                  no_drafts=grammar if any(grammar) else None,
+                                                  grammar_barrier=grammar_barrier)
             t2 = time.perf_counter()
             clock.rows += len(rows)
             # the host's lengths lag the device's by the step in flight; publish them without waiting for it
