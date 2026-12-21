@@ -162,8 +162,13 @@ class Attention(nn.Module):
             sliding_window=None,
             sink=None,
         ) for j in range(segments)]
-        out = outs[0] if segments == 1 else torch.cat(outs, dim=1)
-        out = out.transpose(0, 1).reshape(tokens, -1) @ self.o_weight
+        if segments == 1:
+            out = outs[0].transpose(0, 1).reshape(tokens, -1) @ self.o_weight
+        else:
+            # each segment's output projection, then the rows joined: a cat of the attention kernel's own outputs
+            # comes back with the first segment's rows wrong (device test, packattn_check), a cat of the projections
+            # is exact
+            out = torch.cat([o.transpose(0, 1).reshape(seg, -1) @ self.o_weight for o in outs], dim=0)
         # SGLANG_NEURON_PREFILL_AR_PIECES=n: the all-reduce as n row blocks (collectives.all_reduce_split)
         pieces = int(os.environ.get("SGLANG_NEURON_PREFILL_AR_PIECES", "1"))
         return neuron_collectives.all_reduce_split(self.attn_tp_group, out, pieces)
