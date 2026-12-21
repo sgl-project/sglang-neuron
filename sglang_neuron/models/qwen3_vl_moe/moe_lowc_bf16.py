@@ -114,7 +114,9 @@ WIDE_MAX = 2 * CW
 # after the main tiles (no longer between the first ones). Unused slots add exact zeros today, so the output is
 # byte-identical to the default whenever no overflow slot is routed; with an overflow slot routed only the order of
 # the fp32 down sums changes. At 13 rows uniformly random routing reaches an overflow slot in ~1% of the layers.
-DYN_MODE = int(os.environ.get("QWEN3_VL_LOWC_DYN", "0"))  # 1: default PE order, two loops a tile; 2: one loop a tile
+# 1: default PE order, two loops a later tile; 2: one loop a later tile; 3: the main tiles as today, all overflow tiles in
+# one loop
+DYN_MODE = int(os.environ.get("QWEN3_VL_LOWC_DYN", "0"))
 DYN = DYN_MODE > 0
 
 
@@ -804,7 +806,23 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
             nisa.register_load(r, used[0:1, tile(i)[1] : tile(i)[1] + 1])
             return r
 
-        if DYN_MODE == 2:
+        if DYN_MODE == 3:
+            # every main tile in the default PE order; all the overflow tiles in one 0/1-trip loop at the end
+            NM = len(main)
+            for i in range(NM):
+                pre(i)
+                if i + 1 < NM:
+                    gu_at(i + 1)
+                dn_at(i)
+            if NM < len(order):
+                def body3(_it):
+                    gu_at(NM)
+                    for i in range(NM, len(order)):
+                        if i + 1 < len(order):
+                            gu_at(i + 1)
+                        dn_at(i)
+                nl.fori_loop(0, trips(NM), body3)
+        elif DYN_MODE == 2:
             # each later tile's gate/up and down back to back in one 0/1-trip loop
             for i in range(ND - 1):
                 pre(i)
