@@ -7,17 +7,15 @@ block's step (``forward_editing`` / ``forward_avatar``) and Avatar condition att
 shared by the 24 blocks. Each compiles at the first call of its shapes (a chunk's shapes repeat once the window is full)
 and is cached as NEFFs.
 
-The refiner's latent upscaler, a convolution network like the video VAE, stays eager: as a graph neuronx-cc runs it
-slower (25.7 vs 14.6 ms an Editing window), as it does the VAE (107 vs 57 ms for a one-frame encode). ``bilinear_resize``
-replaces its ``F.interpolate(mode="bilinear", align_corners=False)``, which neuronx-cc fails to compile at the refiner's
-odd latent sizes, with the same interpolation as two matmuls.
+The refiner's latent upscaler runs as ``upscaler_graph``'s NKI graph for a one-sample (Avatar) window and eager
+otherwise. ``bilinear_resize`` replaces its ``F.interpolate(mode="bilinear", align_corners=False)``, which neuronx-cc
+fails to compile at the refiner's odd latent sizes, with the same interpolation as two matmuls.
 """
 
 from __future__ import annotations
 
 import functools
 import os
-import shlex
 
 import torch
 from torch import Tensor
@@ -31,11 +29,9 @@ _installed = False
 
 TRANSFORMER_COMPILER_ARGS = ("--model-type=transformer", "--auto-cast=none", os.environ.get("VIDU_CC_OPT", "-O3"),
                              "--hbm-scratchpad-page-size=2048")
-#: VIDU_REFINER_CC_EXTRA: extra neuronx-cc flags of the refiner graph only (shell-split), for compiler experiments.
 #: VIDU_REFINER_CC_OPT: the refiner graph's optimization level, when it differs from the other DiT graphs'.
 REFINER_COMPILER_ARGS = tuple(os.environ.get("VIDU_REFINER_CC_OPT", "-O2") if a == TRANSFORMER_COMPILER_ARGS[2] else a
-                              for a in TRANSFORMER_COMPILER_ARGS) + tuple(
-    shlex.split(os.environ.get("VIDU_REFINER_CC_EXTRA", "")))
+                              for a in TRANSFORMER_COMPILER_ARGS)
 
 
 @functools.lru_cache(maxsize=None)
@@ -104,33 +100,13 @@ def _cached_positions(prepare_positions):
     return cached
 
 
-#: VIDU_ABLATE_AFFINE=1 (debug, wrong output): the refiner's affines skip their FP32 RMS norm, to time it.
-_ABLATE_AFFINE = os.environ.get("VIDU_ABLATE_AFFINE") == "1"
-#: VIDU_REFINER_BF16_SQ=1 (experiment): the affines square in BF16 (accumulating the mean in FP32).
-_BF16_NORM_STATS = os.environ.get("VIDU_REFINER_BF16_SQ") == "1"
-
-
 def refiner_affine(x, scale, residual=None, *, selector=None):
     """``refiner.refiner_affine`` (fba287ba) with a boolean ``selector`` choosing between ``scale``'s two rows by
     ``torch.where``, not by gathering a ``[rows, hidden]`` FP32 copy of them (``scale[selector.long()]``): the same
     values, without the rows' gather on the one Ulysses rank whose rows cross the window's last-frame boundary, which
     every rank then waits for at the next collective."""
-    from sglang_neuron.diffusion.models.vidu_s3 import nki_affine
-
-    if nki_affine.usable(x, scale, residual):
-        out = nki_affine.affine(x, scale, residual, selector=selector)
-        if out is not None:
-            return out
-    if _ABLATE_AFFINE:  # debug only: no FP32 norm (wrong output), to time what the norms cost
-        values = x
-        normalized = x
-    elif _BF16_NORM_STATS:  # experiment: the mean square and rsqrt in BF16, the normalize and scale in FP32
-        values = x.float()
-        inv = torch.rsqrt(x.square().mean(-1, keepdim=True, dtype=torch.float32) + 1e-6)
-        normalized = values * inv
-    else:
-        values = x.float()
-        normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
+    values = x.float()
+    normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
     if isinstance(selector, Tensor) and selector.dtype == torch.bool and scale.dim() == 2 and scale.shape[0] == 2:
         weight = torch.where(selector.unsqueeze(-1), scale[1], scale[0])
     else:
@@ -230,5 +206,4 @@ def install() -> None:
     from sglang_neuron.diffusion.models.vidu_s3 import whole_step
 
     whole_step.install()
-    whole_step.install_backbone_without_ulysses()
     _installed = True

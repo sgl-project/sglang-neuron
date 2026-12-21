@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``VIDU_UPSCALE_AHEAD=1``: run the refiner's latent upscaler for every window up front, split across the ranks.
+"""``VIDU_UPSCALE_AHEAD`` (default 1): run the refiner's latent upscaler for every window up front, split across the ranks.
 
 Each refiner call upscales its window, ``cat(previous LR frame, this window's LR frames)``, in FP32 on every rank:
 ~14 ms a window on one NeuronCore (FP32 matmuls run at a quarter of the BF16 rate), the same work on all 32 ranks.
@@ -16,7 +16,6 @@ import torch
 
 _STAGES = "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3"
 _installed = False
-_STATS = {"hit": 0, "miss": 0}
 
 
 def enabled() -> bool:
@@ -28,9 +27,7 @@ def upscaled(model, window: torch.Tensor, start: int) -> torch.Tensor:
     if ready is not None:
         state = ready.pop(start, None)
         if state is not None and state.shape[2:] == (window.shape[2], 2 * window.shape[3], 2 * window.shape[4]):
-            _STATS["hit"] += 1
             return state
-    _STATS["miss"] += 1
     return model.upscaler(window)
 
 
@@ -38,13 +35,7 @@ def precompute(model, windows) -> None:
     """Fill ``model._vidu_upscaled`` (latent start -> upscaled window) for the refine loop over ``windows``."""
     import torch.distributed as dist
 
-    import time
-
     model._vidu_upscaled = None
-    if os.environ.get("VIDU_UPSCALE_AHEAD_DEBUG") == "1":
-        print(f"[upscale_ahead] previous request hit/miss {_STATS}", flush=True)
-    _STATS.update(hit=0, miss=0)
-    t0 = time.perf_counter()
     if not isinstance(windows, (list, tuple)) or len(windows) < 2 or not dist.is_initialized():
         return
     rank, world = dist.get_rank(), dist.get_world_size()
@@ -77,8 +68,6 @@ def precompute(model, windows) -> None:
                 for k, i in enumerate(idx[r::world]):
                     ready[starts[i]] = gathered[r * per_rank + k : r * per_rank + k + 1]
     model._vidu_upscaled = ready
-    if os.environ.get("VIDU_UPSCALE_AHEAD_DEBUG") == "1":
-        print(f"[upscale_ahead] {len(ready)} windows queued in {1e3 * (time.perf_counter() - t0):.0f} ms", flush=True)
 
 
 def install() -> None:

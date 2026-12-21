@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``VIDU_REFINER_SP=1``: the Mini refiner's residual stream sequence-parallel over its TP group, each projection's
+"""``VIDU_REFINER_SP`` (default on): the Mini refiner's residual stream sequence-parallel over its TP group, each projection's
 collective inside an FGCC kernel (``sglang_neuron.diffusion.kernels.fgcc``), as MiniMax-H3 runs its DiT.
 
 Under TP (``tp_attention``) every rank of a TP group holds all of its Ulysses rank's ``c`` rows, multiplies them by
@@ -36,9 +36,9 @@ _SBUF_BYTES = 224 * 1024 - 16384 - 8
 _PSUM_BANKS, _BANK_COLS, _TILE, _ROW_BUFFERS = 8, 512, 128, 3
 
 
-def enabled(model: nn.Module | None = None, mini: bool = False) -> bool:
-    """``VIDU_REFINER_SP`` (default on for Editing and Avatar, Mini and Pro: the Pro variants run the Mini refiner too;
-    Avatar Pro's refiner 227.1 -> 201.9 ms a window)."""
+def enabled(model: nn.Module | None = None) -> bool:
+    """``VIDU_REFINER_SP`` (default on for Editing and Avatar, Mini and Pro: the Pro variants run the Mini refiner
+    too)."""
     value = os.environ.get("VIDU_REFINER_SP")
     if value is None:
         return model is not None and getattr(model, "task", None) in ("editing", "avatar")
@@ -120,13 +120,8 @@ def _compiler(rows: int) -> bool:
     """``VIDU_REFINER_SP_KERNEL``: ``compiler`` for the projections as the compiler's matmuls and plain all-gather /
     reduce-scatter collectives, ``fgcc`` for the FGCC kernels. Unset, ``fgcc`` on up to 8 ranks with at most
     ``VIDU_REFINER_FGCC_MAX_ROWS`` video rows a rank (default 1536, 3072 on one device's 4 ranks), else ``compiler``; one choice for all of a forward's
-    projections (Avatar with fgcc for its few audio rows and compiler for the video: 788 ms a window). A window:
-    - 8 ranks, Editing Mini 832x1248 (~1k rows a rank): compiler 203 -> fgcc 171 ms, the request 6.02 -> 5.58 s;
-    - 8 ranks, Avatar Mini 768x1376 (~2k rows a rank): compiler 580, fgcc 640 ms;
-    - 32 ranks, Editing Mini: the FGCC matmuls slower than the compiler's; the SP blocks themselves (compiler)
-      took the window 65 -> 58 ms and the request 37.74 -> 35.30 s;
-    - 4 ranks (one device), Editing Mini (~2k rows a rank): the request compiler 8.41 -> fgcc 8.22 s; its gathers
-      stay on the device, where Avatar's 8-rank ~2k rows a rank lose with fgcc."""
+    projections (mixing them, fgcc for Avatar's few audio rows, was slower). fgcc wins on few ranks with few rows a
+    rank (8-rank Editing Mini: 203 -> 171 ms a window) and loses on 32 ranks or ~2k rows a rank across devices."""
     kernel = os.environ.get("VIDU_REFINER_SP_KERNEL")
     if kernel is None:
         world = dist.get_world_size()
@@ -332,7 +327,7 @@ def _leave(sp: _SP, value: Tensor, count: int) -> Tensor:
 
 def forward_with_positions(self, state: Tensor, audio_ref: Tensor | None, positions) -> Tensor:
     """``ViduS3DenseRefiner.forward_with_positions`` (fba287ba) with the blocks on this TP rank's rows."""
-    from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import gather_sequence, sequence_counts, split_sequence
+    from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import split_sequence
 
     sp = self._vidu_sp
     batch, _, frames, height, width = state.shape

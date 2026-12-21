@@ -3,7 +3,7 @@
 uint8 [K, N], ``w_scale`` [128, N] fp32 replicated over partitions), BF16 matmul, FP32 accumulation.
 
 For few rows (a text encoder's prompt) the matmul is the weight's HBM read; e4m3 halves it, and the rows stay BF16
-(the row-quantized ``fp8_row_matmul`` loses a long prompt's outlier tokens). The weight loads into SBUF as e4m3; each
+(e4m3 rows lose a long prompt's outlier tokens). The weight loads into SBUF as e4m3; each
 128-deep k-tile of a pass's columns converts to BF16 on the vector / scalar engines just before its matmuls, and the
 PSUM eviction applies the column scales. LNC programs take alternate 128-row tiles."""
 

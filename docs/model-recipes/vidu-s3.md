@@ -280,8 +280,8 @@ kept: 128-row MoE blocks (the cost is the expert weights' reload, ~0.1 ms a bloc
 The reduce-scatter after the experts pads each rank's rows out of place (`torch.split` + `torch.cat`): with the
 in-place form (rows assigned into a zero buffer) neuronx-cc compiles the block graph wrong next to the MoE kernel, and
 Avatar Pro drifted to 14-16 dB of its eager run from the second chunk on, with visible artifacts, although every
-graph call's output matched op-by-op execution. It is now 23.2 dB from its eager run, as two correct BF16 runs are
-(the dense expert loop: 24.8 dB). `VIDU_PRO_ISOLATE` with `compile_backend.py`'s `VIDU_ISOLATE_EAGER_PARTS` /
+graph call's output matched op-by-op execution. It is now 23.2 dB from its eager run, as two correct BF16 runs are.
+`VIDU_PRO_ISOLATE` with `compile_backend.py`'s `VIDU_ISOLATE_EAGER_PARTS` /
 `VIDU_ISOLATE_CHECK` (run a part of a split graph op by op, or compare it with op-by-op execution) is how it was found.
 
 ## Accuracy and speed
@@ -376,7 +376,7 @@ Repeated sessions are bit-identical; the two meshes' videos differ by the chunk-
 
 32 核实时 Avatar Pro 默认开启：每 rank 只路由自己的行（专家的 all-gather/reduce-scatter 只带本 rank 的行），滚动 K/V 历史存归一化后的值；`pro_prelude.py`（`VIDU_PRO_PRELUDE`）把每 chunk 的 host→device 拷贝合成一次、patch/音频 embedding 编成图；下一 chunk 的 refiner 噪声提前生成；上一 chunk 的回复等到本 chunk 排进 16 张 block 图后再发（最多 0.1 s，`VIDU_RT_REPLY_AFTER_SUBMIT`），避免回复线程持有 GIL 30–40 ms 卡住 block 提交。剩下的是设备时间：每 block 约 4.4 ms，其中 32 rank collective 约 1.1 ms 与计算串行（每 chunk 约 96 ms），refine+decode 约 147 ms。试过未采用：MoE 128 行分块、FP8 专家、int8 all-gather（820 ms）。
 
-Pro 的 MoE 在 block 图内跑 nkilib blockwise kernel。专家之后的 reduce-scatter 改为 out-of-place 补零（`torch.split` + `torch.cat`）：原来往零 buffer 切片赋值的写法与 MoE kernel 同图时被 neuronx-cc 编译错，Avatar Pro 从第二个 chunk 起漂到与 eager 只有 14–16 dB、画面崩坏，尽管每次图调用的输出都与逐算子执行一致；改后与 eager 23.2 dB（dense 专家循环 24.8 dB），与两次正确 BF16 运行之间的差距相当。
+Pro 的 MoE 在 block 图内跑 nkilib blockwise kernel。专家之后的 reduce-scatter 改为 out-of-place 补零（`torch.split` + `torch.cat`）：原来往零 buffer 切片赋值的写法与 MoE kernel 同图时被 neuronx-cc 编译错，Avatar Pro 从第二个 chunk 起漂到与 eager 只有 14–16 dB、画面崩坏，尽管每次图调用的输出都与逐算子执行一致；改后与 eager 23.2 dB，与两次正确 BF16 运行之间的差距相当。
 
 单芯片（4 个 NeuronCore，`--num-gpus 4 --tp-size 4`，cookbook 短输入：Editing 48 帧 832×1248、Avatar 49 帧 768×1376，seed 42；每个请求换新 prompt，五次热 HTTP 请求中位数，独占整机）：Editing 7.30 s、Avatar 6.97 s。实测 RTX PRO 6000（g7e.4xlarge，SGLang `fba287ba`，SDPA）：INT8 默认 5.14 / 4.81 s，BF16 6.88 / 6.19 s（cookbook 写 5.57 / 5.26 s）。Avatar 的 T5Gemma 在 device 上、MLP 权重为 e4m3（`text_fp8.py`，`VIDU_TEXT_FP8` 单芯片 Avatar Mini 默认 `mlp`；`kernels/fp8_weight_matmul.py`，BF16 行乘 SBUF 里反量化的权重），refiner 走 block graph（`VIDU_REFINER_BLOCK_GRAPH` 同样默认开，24 个 block 共用一张图，每核 23.73→20.69 GB）；675 token prompt 上 FP8 编码器最后一层与 BF16 差 9.3%（FP32 与 BF16 自身差 5.4%）。`VIDU_TEXT_ENCODER_HOST=1` 改回 host，为 8.90 s。单芯片上 backbone 与 refiner 的 FP8 MLP 走 `kernels/swiglu_fp8.py`（`VIDU_FP8_MLP_KERNEL` 默认 `swiglu`，`nkilib` 为 FLUX.3 原 kernel）：gate/up 权重做 stationary，PSUM 直接就是 down 的收缩布局，行 scale 取 L2 范数；refiner 每核 [8112, 4096]×2720 由 2.65 ms 降到 2.12 ms（FP8 峰值 61.3%→76.5%），单次调用最多 12288 行（再多会触发 PE 降频），更长的 window 自动切分。Editing 7.50→7.30 s，Avatar 不变；与 BF16 MLP 的视频距离与 nkilib 相当（Editing 29.9/29.6 dB，Avatar 21.5/23.5 dB）。这组输入是合成彩条，GPU 自己 INT8 与 BF16 都只差 28.9 dB（Editing）/ 16.9 dB（Avatar），PSNR 不能评画质；补齐与未补齐的单芯片视频看起来相同。
 

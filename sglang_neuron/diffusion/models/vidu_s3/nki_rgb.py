@@ -2,7 +2,7 @@
 """A realtime chunk's ``[3, F, H, W]`` float frames to ``[F, H, W, 3]`` RGB24 bytes as one NKI kernel.
 
 The raw-frame transport converts ``(x * 255).clamp(0, 255).to(uint8).permute(1, 2, 3, 0)`` on the output rank. On
-Neuron the eager cast took 72 ms and the permute 53 ms of a ~0.9 s 1376x768 chunk, and copying the FP32 frames to the
+Neuron the eager cast took 72 ms and the permute 53 ms of a 1376x768 chunk, and copying the FP32 frames to the
 host instead took 104 ms (the sample is a non-contiguous view). Here each 128-row tile of a frame loads its three
 channel planes once, scales, clamps and truncates them (an exact FP32 floor of a value in [0, 255], so the uint8 write is
 exact: the same bytes as torch's truncating cast) and interleaves them into one ``[rows, W, 3]`` uint8 tile, so only the
@@ -65,8 +65,6 @@ _CALLER = _wrap(rgb24_kernel)
 def _frame_slab(sample):
     """``sample`` [3, F, H, W] as (tensor, f0): a contiguous tensor holding it from frame f0 on, without a device
     copy when ``sample`` is a frame range of a contiguous [3, Fb, H, W] buffer."""
-    import torch
-
     c, f, h, w = sample.shape
     if sample.is_contiguous():
         return sample, 0

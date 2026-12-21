@@ -19,7 +19,6 @@ import os
 import torch
 import torch.nn.functional as F
 
-_installed = False
 
 
 def enabled() -> bool:
@@ -28,9 +27,8 @@ def enabled() -> bool:
 
 def wanted(x) -> bool:
     """``VIDU_UPSCALER_NKI``: ``auto`` (default) runs the graph for one-sample inputs only, ``1`` for every input,
-    ``0`` never (see ``enabled``). Measured on 32 ranks: an Avatar window (one sample) 25.4 -> 12.7 ms, realtime
-    512 -> 501 ms a chunk and offline Avatar Mini 9.22 -> 9.02 s; an Editing window is 6 samples, one kernel call
-    each, and Editing Mini went 32.83 -> 33.51 s, so ``auto`` leaves it eager."""
+    ``0`` never (see ``enabled``). An Avatar window (one sample) 25.4 -> 12.7 ms on 32 ranks; an Editing window is 6
+    samples, one kernel call each, and ran no faster end to end, so ``auto`` leaves it eager."""
     mode = os.environ.get("VIDU_UPSCALER_NKI", "auto")
     return mode == "1" or (mode == "auto" and x.shape[0] == 1)
 
@@ -94,15 +92,3 @@ def build(upscaler, resize):
         graph = upscaler.__dict__["_vidu_up_graph"] = compile_graph(lambda x: _forward(upscaler, x, resize),
                                                                     _opt_args("UPSCALER"))
     return graph
-
-
-def install(upscaler, resize) -> None:
-    """Swap this ``upscaler`` instance's forward for the NKI graph (a test hook; ``graphs.install`` patches the class)."""
-    eager = upscaler.forward
-
-    def forward(x):
-        if x.device.type != "neuron" or not wanted(x):
-            return eager(x)
-        return build(upscaler, resize)(x.float().contiguous())
-
-    upscaler.forward = forward

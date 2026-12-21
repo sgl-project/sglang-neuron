@@ -37,54 +37,10 @@ def conv3d_kernel(x, w, bias):
     x: [Ci, T, H, W] BF16 (haloed, unpadded conv); w: [Ci, kt, kh, kw, Co] BF16; bias: [Co, 1] FP32.
     Returns [Co, T - kt + 1, H - kh + 1, W - kw + 1] BF16.
     """
-    return _conv_body(x, w, bias, None)
+    return _conv_body(x, w, bias)
 
 
-@nki.jit
-def norm_conv3d_kernel(x, w, bias, g):
-    """``conv3d_kernel`` of ``silu(x * rsqrt(max(sum_ci x^2, 1e-24)) * g[ci])``: the Wan channel RMS norm (no bias)
-    and SiLU applied to the loaded block in SBUF, in FP32 with one rounding to BF16. g: [Ci, 1] FP32 (scale * gamma).
-    Zeros (time padding, the out-of-frame halo) stay zero."""
-    return _conv_body(x, w, bias, g)
-
-
-_NORM_CHUNK = 2048  # pixels per norm step (4 PSUM banks)
-
-
-def _norm_in_place(x_sb, ci_total, n, g):
-    """Normalize + SiLU the first ``cs`` partitions of every input-channel tile of ``x_sb`` (each [ps, n] flat)."""
-    n_ci = len(x_sb)
-    ones = nl.ndarray((_PMAX, _PMAX), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.memset(dst=ones, value=1.0)
-    g_sb = []
-    for i in range(n_ci):
-        c0 = i * _PMAX
-        cs = min(_PMAX, ci_total - c0)
-        gt = nl.ndarray((cs, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=gt, src=g[c0:c0 + cs, 0:1])
-        g_sb.append(gt)
-    for k0 in range(0, n, _NORM_CHUNK):
-        ks = min(_NORM_CHUNK, n - k0)
-        ss = nl.ndarray((_PMAX, ks), dtype=nl.float32, buffer=nl.psum)
-        for i in range(n_ci):
-            cs = min(_PMAX, ci_total - i * _PMAX)
-            sq = nl.ndarray((cs, ks), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.activation(dst=sq, op=nl.square, data=x_sb[i][0:cs, k0:k0 + ks])
-            for j0 in range(0, ks, _PSUM_F):
-                js = min(_PSUM_F, ks - j0)
-                nisa.nc_matmul(dst=ss[0:_PMAX, j0:j0 + js], stationary=ones[0:cs, 0:_PMAX],
-                               moving=sq[0:cs, j0:j0 + js], accumulate=i > 0)
-        inv = nl.ndarray((_PMAX, ks), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=inv, data=ss, op0=nl.maximum, operand0=1e-24)
-        nisa.activation(dst=inv, op=nl.rsqrt, data=inv)
-        for i in range(n_ci):
-            cs = min(_PMAX, ci_total - i * _PMAX)
-            t = nl.ndarray((cs, ks), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_tensor(dst=t, data1=x_sb[i][0:cs, k0:k0 + ks], data2=inv[0:cs, 0:ks], op=nl.multiply)
-            nisa.activation(dst=x_sb[i][0:cs, k0:k0 + ks], op=nl.silu, data=t, scale=g_sb[i])
-
-
-def _conv_body(x, w, bias, g):
+def _conv_body(x, w, bias):
     ci_total, t_in, h_in, w_in = x.shape
     _, kt, kh, kw, co_total = w.shape
     t_out, h_out, w_out = t_in - kt + 1, h_in - kh + 1, w_in - kw + 1
@@ -129,7 +85,7 @@ def _conv_body(x, w, bias, g):
         ps = 2 * cs if pack else cs
         xt = nl.ndarray((ps, nf, ny, w_in), dtype=x.dtype, buffer=nl.sbuf)
         nisa.dma_copy(dst=xt[0:cs, 0:nf, 0:ny, 0:w_in], src=x[c0:c0 + cs, f0:f1, y0:y1, 0:w_in])
-        if pack and g is None:
+        if pack:
             if ny == h_in:
                 n = nf * ny * w_in
                 xf = x.reshape((ci_total, t_in * h_in * w_in))
@@ -139,14 +95,6 @@ def _conv_body(x, w, bias, g):
             else:
                 nisa.dma_copy(dst=xt[cs:ps, 0:nf, 0:ny, 0:w_in - 1], src=x[c0:c0 + cs, f0:f1, y0:y1, 1:w_in])
         x_sb.append(xt)
-    if g is not None:
-        n = nf * ny * w_in
-        flat = [xt.reshape((2 * min(_PMAX, ci_total - i * _PMAX) if pack else min(_PMAX, ci_total - i * _PMAX), n))
-                for i, xt in enumerate(x_sb)]
-        _norm_in_place(flat, ci_total, n, g)
-        if pack:  # the shifted half from the normalized block, one element on (see above)
-            cs = ci_total
-            nisa.dma_copy(dst=flat[0][cs:2 * cs, 0:n - 1], src=flat[0][0:cs, 1:n])
     # (column offset, partitions used) per matmul of a (a, b) tap row
     col_steps = []
     c = 0
@@ -222,13 +170,11 @@ def _wrap(kernel):
 # Wrapped once at import (outside any traced graph): a lazily filled cache read inside a traced forward is a guard
 # whose change re-traces the graph (the first decode of every request re-traced, 16 s).
 _CALLER = _wrap(conv3d_kernel)
-_NORM_CALLER = _wrap(norm_conv3d_kernel)
 
 
-def conv3d(x, weight_ckc, bias, norm_g=None):
+def conv3d(x, weight_ckc, bias):
     """``x`` [1, Ci, T, H, W] (haloed), ``weight_ckc`` from ``weight_layout``, ``bias`` [Co] or None ->
-    [1, Co, T', H', W'] in ``x``'s dtype. ``norm_g`` [Ci, 1] FP32: normalize + SiLU the input first
-    (``norm_conv3d_kernel``)."""
+    [1, Co, T', H', W'] in ``x``'s dtype."""
     import torch
 
     from sglang_neuron.nki import logical_cores
@@ -237,8 +183,4 @@ def conv3d(x, weight_ckc, bias, norm_g=None):
     if bias is None:
         bias = torch.zeros(co, device=x.device, dtype=torch.float32)
     args = (x[0].contiguous(), weight_ckc, bias.float().reshape(co, 1))
-    if norm_g is None:
-        out = _CALLER[logical_cores()](*args)
-    else:
-        out = _NORM_CALLER[logical_cores()](*args, norm_g)
-    return out.unsqueeze(0)
+    return _CALLER[logical_cores()](*args).unsqueeze(0)

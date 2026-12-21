@@ -32,7 +32,6 @@ from sglang_neuron.diffusion.models.vidu_s3 import interleave, moe_kernel
 
 _PRO = "sglang.multimodal_gen.runtime.models.dits.vidu_s3.pro"
 _MINI = "sglang.multimodal_gen.runtime.models.dits.vidu_s3.mini"
-_EXPORT_SLICES = 4
 
 #: Set around ViduS3MoEBackbone.__init__: (rank, world size, full expert width).
 _build: dict = {}
@@ -83,13 +82,6 @@ def run_experts(self, x: Tensor, weights: Tensor, indices: Tensor) -> Tensor:
     if x.device.type == "cpu":
         return _run_experts_sparse(experts, x, weights, indices)
     affinities = torch.stack([(weights * (indices == experts.start + e)).sum(-1) for e in range(experts.local)], 1)
-    if os.environ.get("VIDU_PRO_MOE") == "dense":  # debug: every local expert over every token, masked
-        out = None
-        for e in range(experts.local):
-            hidden = F.gelu(torch.matmul(x, experts.linear_fc1.weight[e]))
-            value = torch.matmul(hidden, experts.linear_fc2.weight[e]).float() * affinities[:, e:e + 1]
-            out = value if out is None else out + value
-        return out.to(x.dtype)
     if _tracing:
         # In the collective chain: the kernel exchanges its partial sums between the two cores of the logical core,
         # and run beside a collective in flight it corrupts that collective's rows.
@@ -222,8 +214,7 @@ def _install_backbone() -> None:
             _build.clear()
         from sglang_neuron.diffusion.models.vidu_s3 import graphs
 
-        # VIDU_PRO_FLASH=0 (debug): the blocks' attention stays on SDPA
-        if graphs.installed() and os.environ.get("VIDU_PRO_FLASH", "1") == "1":
+        if graphs.installed():
             _use_flash(self)
 
     cls.__init__ = __init__
@@ -412,10 +403,9 @@ def reduce_scatter_sequence(value: Tensor, counts, group) -> Tensor:
     if min(counts) == width:
         _reduce_scatter(output, value.contiguous(), group=group)
         return output
-    # Out of place: zero rows concatenated after each rank's rows. The in-place form (rows assigned into a zero
-    # buffer, padded[rank, :count] = ...) is compiled wrong by neuronx-cc in the Pro block graph next to the MoE
-    # kernel: every call's output looks right, yet Avatar Pro drifts to 14-16 dB of its eager run from the second
-    # chunk on (visible artifacts); this form gives 24.5 dB, as the dense expert loop does.
+    # Out of place: zero rows concatenated after each rank's rows. neuronx-cc compiles the in-place form (rows
+    # assigned into a zero buffer) wrong in the Pro block graph next to the MoE kernel: Avatar Pro drifts from its
+    # eager run from the second chunk on.
     parts = torch.split(value, list(counts))
     padded = torch.cat([torch.cat([part, part.new_zeros((width - len(part), *part.shape[1:]))]) for part in parts])
     _reduce_scatter(output, padded.contiguous(), group=group)
@@ -433,10 +423,9 @@ _PADDED_SEQUENCE = os.environ.get("VIDU_PRO_PADDED_SEQUENCE", "1") == "1"
 def moe_forward(self, x: Tensor, counts: tuple[int, ...] | None = None) -> Tensor:
     """``MoE.forward`` over ``width`` padded rows per rank, routing each rank's own rows only.
 
-    SGLang gathers the sequence, then every rank runs the router over all of it: an fp32 all-reduce of the [T, 256]
-    logits (the router's projection is split by width) and sigmoid / top-8 over T rows, the same work on every rank,
-    0.76 ms of a 4.5 ms block at T = 3096 over 32 ranks; and the gathered rows are cut to the real tokens and padded
-    again for the reduce-scatter, two copies of the [T, 4096] sequence. Here the logits are reduce-scattered, each rank
+    SGLang gathers the sequence, then every rank runs the router over all of it (an fp32 all-reduce of the [T, 256]
+    logits and sigmoid / top-8 over T rows, the same work on every rank), and the gathered rows are cut to the real
+    tokens and padded again for the reduce-scatter. Here the logits are reduce-scattered, each rank
     picks the experts of its own ``width`` rows and the picks are gathered (8 weights and 8 indices a row); the
     sequence stays padded throughout, and the padding rows get zero weights, so no expert computes them."""
     group = self.tp_group

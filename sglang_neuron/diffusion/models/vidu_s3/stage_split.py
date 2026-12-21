@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Realtime Avatar Pro as a two-stage pipeline over 64 ranks (``VIDU_RT_STAGES=1``, ``--num-gpus 64``).
 
-Pro's backbone splits its 32 heads over at most 32 ranks, and one realtime chunk is the backbone (~500 ms of device
-time at TP 8 x Ulysses 4) then the refiner and the VAE decode (~300 ms), one after the other on the same 32 cores.
+Pro's backbone splits its 32 heads over at most 32 ranks, and one realtime chunk is the backbone then the refiner and
+the VAE decode, one after the other on the same 32 cores.
 Here the world's two halves each build the 32-rank mesh (SGLang's groups as if ``--dp-size 2``), every rank still
 receives every request, and:
 
@@ -26,8 +26,7 @@ The pipeline only overlaps if nothing in a chunk holds one half to the other:
   waits for that copy before it queues the next handoff (before, frames lagged a whole backbone behind);
 - a session keeps 3 chunks in flight (``VIDU_RT_INFLIGHT``): SGLang's 2 left the pipeline idle on round trips.
 
-Measured warm on a trn2.48xlarge: 543.6 ms a chunk unpaced and 541.8 ms paced (32 cores: 1064.0 / 867.2 ms), with
-the front half's backbone the bound. ``VIDU_STAGES_TRACE=1`` prints both halves' per-chunk host timeline.
+The front half's backbone is the bound (timings: docs/model-recipes/vidu-s3.md). ``VIDU_STAGES_TRACE=1`` prints both halves' per-chunk host timeline.
 """
 
 from __future__ import annotations
@@ -394,7 +393,6 @@ def _frames_to_host(output):
 
 
 def _send_loop(pending: queue.Queue) -> None:
-    import torch
     import torch.distributed as dist
 
     while True:

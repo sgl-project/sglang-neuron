@@ -30,7 +30,7 @@ def _decoder():
 
 
 def _run(rank: int, port: int, kind: str, height: int, width: int, failures) -> None:
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), VIDU_CONV_NKI="0", VIDU_NORM_NKI="0")
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), VIDU_CONV_NKI="0")
     full = _decoder()  # before the process group: built under one, it asks for SGLang's decode group
     dist.init_process_group("gloo", rank=rank, world_size=WORLD)
     try:

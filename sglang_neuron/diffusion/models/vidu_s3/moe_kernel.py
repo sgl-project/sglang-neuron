@@ -15,7 +15,6 @@ three, so the fc1 weight [E, H, I] goes in as a [E, H, 1, I] view, with no copy 
 """
 
 import inspect
-import os
 
 import nki
 import nki.language as nl
@@ -37,13 +36,13 @@ from sglang_neuron.backend.stack import wrap_nki
 from sglang_neuron.ops.moe.moe_blockwise import _mapping_by_kernels
 from sglang_neuron.utils.hardware_config import get_logical_nc_config
 
-# tokens per block: the hybrid kernel takes multiples of 256
+# tokens per block (128 measured no faster: a block's cost is its expert's weight loads, not its rows)
 BLOCK = 256
 # blocks of the static loop; the dynamic loop runs the rest. A static block is ~30 us cheaper on the device, but its
 # weight loads are static DMAs on the call's inputs, and the blocks share one graph over 29 blocks' weights, so the
 # runtime rebuilds those IO rings on every call: at 8 static blocks 0.94 -> 2.59 ms of host time a call
 # (build_static_io_rings), and the backbone waits on the host (block-to-block gaps 0.007 -> 1.97 ms).
-STATIC_BLOCKS = int(os.environ.get("VIDU_MOE_STATIC_BLOCKS", "1"))
+STATIC_BLOCKS = 1
 # slots per row of indexed_flatten: divides BLOCK, and a token count padded to BLOCK splits into a multiple of 16 rows
 _ROW = 16
 

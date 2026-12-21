@@ -24,7 +24,6 @@ pipeline calls it, and so does the CPU reference run's ``sitecustomize``.
 
 from __future__ import annotations
 
-import functools
 import importlib
 import inspect
 import logging
@@ -132,9 +131,7 @@ def install() -> None:
         vae_shard.install()
     from sglang_neuron.diffusion.models.vidu_s3 import interleave
 
-    if not interleave.enabled():
-        _install_replay_latents_on_device()
-    interleave.install()
+    _install_replay_latents_on_device()
     interleave.install_preupload()
     interleave.install_avatar_preupload()
     from sglang_neuron.diffusion.models.vidu_s3 import upscale_ahead
@@ -144,7 +141,7 @@ def install() -> None:
     host_video_encoder.install()
     sequence_exchange.install()
     shared_media.install()
-    _install_stage_sync_debug()  # last: it wraps forwards the patches above rebuild from source
+    _install_stage_sync_debug()  # after the patches above: it wraps forwards they rebuild from source
     from sglang_neuron.diffusion.models.vidu_s3 import window_timing
 
     window_timing.install()
@@ -170,7 +167,7 @@ def _audio_threads() -> int:
 def _install_audio_encoding_threads() -> None:
     """Every rank encodes each Avatar audio chunk on the host (the stage is replicated, the encoders live on the host,
     see ``_install_audio_encoders_on_host``), and each rank's torch thread pool is sized for the whole host: 32 ranks
-    ran ~6000 threads on 192 CPUs and a realtime chunk's DAC + Wav2Vec took 1.39 s (backbone 0.25 s, refine 0.22 s).
+    ran ~6000 threads on 192 CPUs and a realtime chunk's DAC + Wav2Vec took 1.39 s.
     The stage runs with this rank's share of the CPUs; the arithmetic does not change."""
     import functools
 
@@ -237,7 +234,7 @@ def _install_shared_audio_condition() -> None:
     ``VIDU_AUDIO_DAC`` (default ``folded``): DAC on the host, on a copy of its encoder with the weight_norm folded
     into plain convs (the same weights, recomputed from weight_g / weight_v on every call upstream): 71 vs 134 ms a
     chunk, the same tokens bit for bit; ``upstream`` keeps the module as loaded. (On the device it is 9.8 ms, but its
-    copies wait for the core's queued work and the chunk gained nothing: 694.6 vs 682.1 ms.)"""
+    copies wait for the core's queued work, so the chunk gains nothing.)"""
     _DAC_MODE = os.environ.get("VIDU_AUDIO_DAC", "folded")
     if os.environ.get("VIDU_AUDIO_SHARED", "1") == "0":
         return
@@ -617,7 +614,7 @@ def _install_fast_rgb24() -> None:
     upstream's).
 
     Upstream's ``(x * 255).clamp(0, 255).to(uint8).permute(1, 2, 3, 0).contiguous().cpu()`` runs on the output rank's
-    device frames as eager ops: at 12 x 1376 x 768 the cast took 72 ms and the permute 53 ms of a ~0.9 s chunk, and
+    device frames as eager ops: at 12 x 1376 x 768 the cast took 72 ms and the permute 53 ms a chunk, and
     copying the FP32 frames to the host instead took 104 ms (they are a non-contiguous view). ``nki_rgb`` does it as
     one kernel and copies only the uint8 frames (4.2 ms); frames on the host take one threaded pass. Same truncating
     conversion, same bytes."""
@@ -823,8 +820,7 @@ def _install_bf16_tp_attention() -> None:
                     fp8_mlp.convert_backbone(model)
                 from sglang_neuron.diffusion.models.vidu_s3 import sp_refiner
 
-                if component_name == "transformer_2" and sp_refiner.enabled(
-                        model, server_args.model_variant.endswith("-mini")):
+                if component_name == "transformer_2" and sp_refiner.enabled(model):
                     sp_refiner.enable(model, tp)
             from sglang_neuron.diffusion.models.vidu_s3 import flash_attention, graphs
 
