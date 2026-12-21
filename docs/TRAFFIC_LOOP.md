@@ -22,7 +22,87 @@ Resume by pasting the loop command below. It follows the e2e-latency-optimizatio
 - Moderation call about 115 ms end to end.
 - 13 streams per 4-chip replica.
 
-## Current best (2026-12-21, plugin 0661b6a, qwen3-vl d4da8bf)
+## Current best (full stack, 2026-12-21, plugin 09ed50d, qwen3-vl f473e50)
+
+Every merged opt-in win on together, on split serving: 1 prefill + 1 decode server, 4 chips each (TP16, LNC2), both
+pods on -72, the plugin balancer in front with `--prefill-first-token`.
+- Prefill: SGLANG_NEURON_PD_PREFILL_FIRST_TOKEN=1.
+- Decode: SGLANG_NEURON_DEVICE_GRAMMAR_ROW_SPLIT=1, QWEN3_VL_LOWC_WIDE=1, SGLANG_NEURON_SAMPLER_GREEDY_TAIL=1, and
+  `--max-running-requests 26 --max-total-tokens 65536 --cuda-graph-bs-decode 1 2 3 4 6 7 13 26`.
+- Both: the customer config (SGLANG_NEURON_DEVICE_GRAMMAR=1, SGLANG_NEURON_SAMPLER=topk_topp,
+  SGLANG_NEURON_SAMPLED_DECODE_O2=1, 32k context with SGLANG_NEURON_DECODE_CONTEXT_LADDER=2048,4096,
+  QWEN3_VL_TOOL_NAME_EARLY=1, QWEN3_VL_VISION_GRID=1,18,32, `--tool-call-parser qwen`).
+- Control: the previous best (dd140e5), the same servers (decode with the same buckets up to 26
+  rows) without LOWC_WIDE and GREEDY_TAIL. Same prefill server
+  throughout; the decode server restarted as control, stack, control, stack. Each cell is pass 1 / pass 2, medians.
+- Greedy requests send temperature 0; sampled requests send temperature 0.7, top_p 0.8, top_k 20.
+
+Gates, each decode start against the first control (cache flushed before each): image 3 cold runs identical (67
+tokens) and equal to the control; greedy text 4/4; 13/13 constrained streamed (enum, json_schema, forced, strict
+forced); 24/24 seeded sampled answers (plain chat and strict forced tool calls, four samplers). All four starts pass.
+No request errors. The flags stack with no conflict. Warm-up from cache 1043 s for the stack (42 shapes) against
+660 s (24 shapes).
+
+Plain chat, 1.2k in, 400 out, staggered (first token ms; tok/s a stream):
+
+| requests | streams | control first token | stack first token | control tok/s | stack tok/s |
+|---|---|---|---|---|---|
+| greedy | 1 | 77 / 81 | 78 / 78 | 265 / 264 | 285 / 284 |
+| greedy | 6 | 77 / 83 | 76 / 82 | 158 / 158 | 168 / 168 |
+| greedy | 13 | 77 / 78 | 77 / 77 | 124 / 124 | 124 / 124 |
+| sampled | 1 | 75 / 77 | 77 / 75 | 264 / 264 | 264 / 264 |
+| sampled | 6 | 77 / 77 | 77 / 77 | 159 / 158 | 158 / 158 |
+| sampled | 13 | 77 / 78 | 77 / 77 | 124 / 124 | 124 / 124 |
+
+Forced tool calls, staggered (first token ms; first argument ms; tok/s a stream):
+
+| requests | streams | control | stack |
+|---|---|---|---|
+| greedy | 1 | 89 / 93 ; 193 / 199 ; 170 / 169 | 91 / 94 ; 197 / 192 ; 184 / 184 |
+| greedy | 6 | 90 / 99 ; 260 / 271 ; 112 / 112 | 93 / 90 ; 255 / 256 ; 117 / 116 |
+| greedy | 13 | 90 / 100 ; 282 / 292 ; 94 / 94 | 92 / 91 ; 288 / 288 ; 94 / 94 |
+| sampled | 1 | 88 / 92 ; 190 / 198 ; 171 / 170 | 88 / 87 ; 182 / 180 ; 180 / 172 |
+| sampled | 6 | 90 / 97 ; 257 / 259 ; 112 / 118 | 90 / 90 ; 243 / 253 ; 118 / 118 |
+| sampled | 13 | 90 / 99 ; 290 / 291 ; 95 / 94 | 90 / 90 ; 272 / 280 ; 103 / 97 |
+
+Moderation, 522 in, 20 out, end to end ms (beside 12 chat: chat tok/s in brackets):
+
+| requests | run | control | stack |
+|---|---|---|---|
+| greedy | alone | 139 / 140 | 136 / 139 |
+| greedy | beside 12 chat | 232 / 239 (124 / 124) | 231 / 231 (124 / 124) |
+| sampled | alone | 139 / 141 | 140 / 140 |
+| sampled | beside 12 chat | 231 / 239 (124 / 124) | 232 / 231 (124 / 124) |
+
+Chat with the 512x295 JPEG, 400 out, all streams sent at once (first token ms; tok/s a stream):
+
+| requests | streams | control | stack |
+|---|---|---|---|
+| greedy | 1 | 88 / 93 ; 264 / 264 | 92 / 91 ; 277 / 275 |
+| greedy | 6 | 97 / 107 ; 157 / 157 | 102 / 98 ; 167 / 167 |
+| greedy | 13 | 101 / 107 ; 123 / 123 | 102 / 102 ; 123 / 123 |
+| sampled | 1 | 89 / 93 ; 264 / 264 | 92 / 88 ; 264 / 264 |
+| sampled | 6 | 100 / 104 ; 157 / 157 | 101 / 120 ; 157 / 158 |
+| sampled | 13 | 104 / 110 ; 123 / 123 | 100 / 104 ; 123 / 123 |
+
+26 streams of chat, staggered (first token ms; tok/s a stream; aggregate tok/s; moderation beside 25 chat ms):
+
+| requests | control | stack |
+|---|---|---|
+| greedy | 88 / 88 ; 53 / 53 ; 1316 / 1315 ; 454 / 472 | 83 / 82 ; 101 / 101 ; 2332 / 2335 ; 267 / 267 |
+| sampled | 88 / 88 ; 53 / 53 ; 1316 / 1315 ; 454 / 472 | 82 / 82 ; 101 / 101 ; 2322 / 2322 ; 266 / 267 |
+
+- What the stack adds: greedy chat at 1 stream 264-265 -> 284-285 tok/s (+7.5%, at the 285 target), greedy chat
+  and images at 6 streams +6%, greedy tool calls +8% at 1 stream and +4% at 6, and 26 streams 53 -> 101 tok/s a
+  stream (aggregate 1316 -> 2330 tok/s), with first token 88 -> 82 ms and moderation beside 25 chat 454-472 -> 267 ms.
+- What it does not change: every sampled number at 1 / 6 / 13 streams (the greedy tail runs only when all rows are
+  greedy), anything at 13 streams, first token, and moderation (136-140 ms alone, ~231 beside 12 chat). Sampled tool
+  calls at 13 streams read 103 / 97 against 95 / 94 and first argument 272-280 against 290: each run sends different
+  prompts and the sampled answers differ in length, so this is not counted as a gain.
+- Still open against the targets: 285 tok/s for sampled requests (264), moderation ~115 ms (136-140).
+- Scripts in /tmp/trf/joblogs/q3vl-fs-scripts, logs in /tmp/trf/joblogs/q3vl-fs-logs.
+
+## Previous best (2026-12-21, plugin 0661b6a, qwen3-vl d4da8bf)
 
 Recommended deployment, re-measured end to end with every merged win on: split serving, 1 prefill + 1 decode
 server, 4 chips each (TP16, LNC2, so 8 chips for the pair), the plugin balancer in front with
