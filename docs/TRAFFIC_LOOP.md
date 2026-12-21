@@ -2084,3 +2084,49 @@ split (R4) gave no end-to-end gain before. No end-to-end A/B was run, because no
   device gate dump has 2 of 4 forced calls with `{}` arguments (17 tokens). Strict calls are not affected.
 - Not covered: the worker's host time a step, and the host cost of the grammar for k + 1 positions (today's
   forced calls run 166 / 110 / 93 tok/s against 267 / 159 / 124 for chat, from host grammar time).
+
+### 2026-12-21: 1-row attention chain shortened (QWEN3_VL_MOE_ATTN_HS_FAST): bit-identical, refuted end to end
+
+Where the 1-row headsplit attention layer goes. Sources: the serving profile (s1an tables) and a bench profile (the
+headsplit attention slope bench, 4 layers, one device on -22). The bench times a layer at 18.7 us (slope from 1 to 8
+layers). Its profile shows ~27 us a layer, so the profiler inflates this chain. After the input norm, the critical
+path is a chain of small dependent instructions, each ~0.2-0.3 us with its semaphore hop:
+- input RMSNorm 1.7 us, QKV projection and casts 2.1 (weights already in SBUF);
+- q/k norm and RoPE 3.3 us from the QKV casts to Q (~14 Vector/Scalar steps a head group);
+- QK 0.6 us (prior K gathered and transposed off the path in serving);
+- softmax max 1.4 us: [128, 1] -> transpose -> reduce -> clamp -> transpose-broadcast -> copy;
+- exp, sum and PV 1.5 us;
+- 1/sum to all partitions 1.2 us: Vector transpose and four stream shuffles, after PV has ended;
+- output projection 1.5 us, then four [1, 512] PSUM evictions two after two on Scalar and Vector, 1.2 us;
+- store and all-reduce trigger ~2 us.
+The ceiling is ~4 us: 1.5 MB QKV, 0.5 MB W_out and ~0.7 MB K/V a core. The 5.8 us before the norm is the
+previous residual add, which the HS_RESID branch covers.
+
+The lever: QWEN3_VL_MOE_ATTN_HS_FAST=1, fork branch q3vl-a1-hsfast 5cadf34
+(sglang_neuron/ops/attention/attn_hs_fast.py). It shortens four of these chains and keeps nkilib's roundings:
+- q/k norm and RoPE for Q and K together, with the rotate-half partner from half transposes and the gamma/RoPE
+  tables built off the path (7 dependent steps instead of ~14);
+- the max as clamp, one transpose of the free-dim broadcast, and one reduce;
+- 1/sum as one tensor-engine transpose and one copy;
+- the output projection as 16 column tiles over four PSUM bands, with two evictions at once and four strided row
+  stores.
+
+Microbench (1 row, 1400-token context, 2048 graph, 21 x 50 calls), all variants byte-equal to the control at 1, 4
+and 8 layers:
+- control 18.45 / 18.71 us a layer;
+- all four parts 19.14;
+- q/k norm and RoPE alone 18.61; max alone 18.77; 1/sum alone 18.88; output projection alone 19.13.
+In the bench profile the chains did shrink: Q ready 0.7 us earlier, output stored ~2 us earlier, layer ~25 against
+~27 us. The timed layer did not move.
+
+End to end at 1 stream (qwen3-vl bench scripts on fork branch q3vl-a1-bench, in-pod runner), customer config (topk_topp, device grammar, -O2, 32k ladder), one pod (q3vl-a1-dev on -22)
+with servers in turn, 4 x 400-token chat requests each:
+- controls 267.3 / 267.3 / 264.9 tok/s, in turn with the candidate;
+- HS_FAST 263.8 / 262.1 tok/s (a third candidate run was stopped to free the devices).
+Gate: 3 cold runs identical, and the same answers as the control.
+
+**Refuted.** The movable parts are real in the profile, but neither the bench nor serving gets faster; serving is
+1-2% slower. Without the profiler, the 1-row layer is not bound by these chains. The likely bound is DMA latency
+(QKV/W_out weights, the K/V gathers and the output store), with the engine chains hidden under it. Every
+attention-internal chain at 1 row is now closed under the 3 us line. What is left at 1 row is the
+residual/all-reduce boundary (HS_RESID) and the sampler.
