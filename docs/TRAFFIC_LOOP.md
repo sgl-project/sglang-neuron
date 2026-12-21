@@ -1955,3 +1955,48 @@ sha256 over 8 layers). Layer period against the control's 16.7-16.9 us:
 **Closed.** No part of at least 3 us a layer can be moved without changing numerics. The ~0.8 ms a step over the
 ceiling is spread over serial fixed costs: DMA latency, register loads and chains of small ops. The router tile
 split (R4) gave no end-to-end gain before. No end-to-end A/B was run, because nothing passed the microbench.
+
+### 2026-12-21: where the moderation call's 126 ms goes on the normal server (q3vl-mod-a)
+
+- Question: split the moderation call (533 prompt tokens after the chat template, 20 out, streamed, temperature 0)
+  into measured parts that add up, and find a non-sampler part worth at least 5 ms against the 115 ms target.
+  The sampler tail is covered by its own section (SGLANG_NEURON_SAMPLER_GREEDY_TAIL, 127 -> 118 ms).
+- Layout: one 4-device pod on -22 (node shared with another user's 8-device job), normal server, customer config,
+  plugin 0661b6a (cache /cache/sglang/0661b6a). Each call is tagged for QWEN3_VL_TFT_TRACE (HTTP process and TP0
+  scheduler rows) and SGLANG_NEURON_HOST_TRACE on TP0; the client stamps every SSE chunk. 14 calls one after
+  another, medians. Traced 126.1 ms, untraced in the same server 126.3 ms: the traces cost nothing.
+  Scripts in /tmp/trf/joblogs/q3vl-mod-scripts (mod_trace.py, mod_split.py), logs in q3vl-mod-logs and
+  q3vl-mod-split-*.txt.
+- Split, ms (parts add up to 125.9 of the client's 126.0):
+  - Client and HTTP to the chat handler: 0.9. Chat template with its tokenization: 1.5. Tokenizer manager: 0.4.
+    To the scheduler: 0.7.
+  - Scheduler receive and batch pick (prepare_for_extend ~0.7): 0.9. No wait: the device is idle.
+  - Prefill launch: 3.9 (ForwardBatch and the plugin's input build 1.4; the graph call 2.3, of which the
+    program-switch fence 0.5).
+  - Prefill on the device, 1024 graph, with the token read: 42.9 (40.7 in the older system trace).
+  - First decode launch after the prefill (token read, inputs, fence 0.3, submit): 1.0-1.5. The first token
+    reaches the client at 54.4, while that decode runs.
+  - 19 decode steps: 73.4 from the first decode's start to the last token, 3.76 ms a step at the client; the first
+    step carries ~0.4 ms more.
+  - Last token to the end of the stream (finish, usage, [DONE]): 0.2.
+- Ceilings (inputs in the Prefill and Decode sections above): prefill ~4-5 ms (3.8 GB of weights a rank at
+  ~1.2 TB/s, ~3 TFLOP over 16 ranks); decode ~0.3 ms a step (6 GB of active weights over 4 x 4.9 TB/s), 5.7 ms for
+  19; host path ~2-3 ms in all.
+- Ranked by measured minus ceiling:
+  - Decode, ~68 ms over: the sampler is ~6.8 (0.36 a step, the greedy tail's work). The rest is the per-layer fixed
+    cost of attention, experts and all-reduces, already closed below 3 us a layer. The remaining lever is speculative
+    decoding (its own sections).
+  - Prefill device, ~38 ms over: every lever listed in the Prefill section is refuted or closed (fp8 experts,
+    direct submit, SP off, row chunks, collective splits, balance). Padded rows are already masked from the expert
+    blocks (padding_mask). A 512-token bucket would save ~2-3 ms, but 533 tokens do not fit it, and 640 is not a KV
+    segment tile.
+  - Host path, ~6-7 ms over in total, spread over about 8 pieces. None is over 1.7 ms: the graph call (1.7, prefill
+    direct submit already refuted), the two program-switch fences (0.8), prepare_for_extend (0.7), the chat template
+    (1.5, encode alone 0.74), the input builds (0.9), the first decode's submit (0.7), receive (0.4).
+- Bound test of the HTTP layer: the same prompt's ids sent to /generate (no OpenAI layer, template or tokenizer)
+  against /v1/chat/completions, alternating, 3 runs of 14 each. Chat 128.8 / 128.5 / 129.1 against generate
+  128.9 / 131.0 / 129.8 ms (node busier than in the first run). **No gain**: the HTTP-process share cannot pay.
+- **Closed, nothing built.** No non-sampler part of the 126 ms passes the 5 ms line at the smallest scale. With
+  the greedy tail (118 ms), ~3 ms more to the 115 target can come only from several host pieces together (fences,
+  prepare_for_extend, input builds, about 1 ms each), or from speculative decoding at 1 stream (19 steps at ~5.1 ms
+  for ~2.9 tokens each would be ~35 ms instead of 71, an estimate).
