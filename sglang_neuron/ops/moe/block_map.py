@@ -35,8 +35,7 @@ def block_map(sel_t, block_size: int, num_blocks: int):
     E, T = sel_t.shape
     B, N = block_size, num_blocks
     P = nl.tile_size.pmax
-    shift = B.bit_length() - 1
-    assert E <= 8 and 1 << shift == B and T % B == 0 and T % P == 0 and N + 1 <= P
+    assert E <= 8 and T % B == 0 and T % P == 0 and N + 1 <= P
     L = N * B + T
     assert L % P == 0 and L % B == 0
     flat = nl.ndarray((L,), dtype=nl.int32, buffer=nl.shared_hbm)
@@ -64,12 +63,15 @@ def block_map(sel_t, block_size: int, num_blocks: int):
         nisa.tensor_reduce(dst=any_e, op=nl.add, data=sel, axis=1)
 
         # blocks of each expert: ceil(count / B) at its partition, 0 elsewhere
-        blk_i = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=blk_i, data=idx[:, T:T + 1], op0=nl.add, operand0=B - 1, op1=nl.right_shift,
-                           operand1=shift)
+        # (the count of thresholds 0, B, 2B, ... below the count; exact in fp32)
+        cnt = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=cnt, src=idx[:, T:T + 1])
+        nisa.tensor_tensor(dst=cnt, data1=cnt, data2=any_e, op=nl.multiply)
+        thr = nl.ndarray((P, T // B), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.iota(dst=thr, pattern=[[B, T // B]], offset=0, channel_multiplier=0)
+        nisa.tensor_scalar(dst=thr, data=thr, op0=nl.less, operand0=cnt)
         blk = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=blk, src=blk_i)
-        nisa.tensor_tensor(dst=blk, data1=blk, data2=any_e, op=nl.multiply)
+        nisa.tensor_reduce(dst=blk, op=nl.add, data=thr, axis=1)
         blk_b = nl.ndarray((P, 1), dtype=nl.bfloat16, buffer=nl.sbuf)
         nisa.tensor_copy(dst=blk_b, src=blk)
 
