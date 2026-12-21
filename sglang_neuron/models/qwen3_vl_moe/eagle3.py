@@ -341,7 +341,23 @@ class Eagle3Execution(nn.Module):
         inputs = paged_verify_inputs(table, slots, pos, Q, q_heads=attn.num_heads, page=page)
         hidden, aux = g.decode_stack(hidden, cos, sin, inputs, capture=AUX_LAYERS)
         logits = g.verify_logits(g.norm(hidden), B * Q)
-        picked = smp.greedy_sharded_logits(logits, self.group, rank, self.vocabulary_size)
+        temps = sampling.pop("sampling_temperatures", None)
+        if temps is None:
+            picked = smp.greedy_sharded_logits(logits, self.group, rank, self.vocabulary_size)
+        else:
+            # each verify row draws the token after it as a plain decode would at that position: the Gumbel-max
+            # draw keyed by (request seed, the row's input position), so the run accepts a draft exactly when it
+            # equals the token the plain decode draws there, and a seeded request's tokens are the plain decode's
+            def rep(x):
+                return x.repeat_interleave(Q, 0)
+
+            keys = smp.noise_row_keys(rep(sampling.pop("sampling_seeds")), pos)
+            filters = sampling.pop("sampling_filters", None)
+            if filters is None:
+                picked = smp.sample_sharded_logits(logits, self.group, rank, self.vocabulary_size, rep(temps), keys)
+            else:
+                picked = smp.sample_filtered_sharded_logits(logits, self.group, rank, self.vocabulary_size,
+                                                            rep(temps), keys, rep(filters))
         t = picked["token_ids"].to(torch.int64).view(B, Q)
         # greedy acceptance: the leading drafts equal to the target's tokens
         match = (drafts == t[:, :k]).to(torch.int64)

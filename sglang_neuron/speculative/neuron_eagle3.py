@@ -2,7 +2,8 @@
 """``--speculative-algorithm NEURON_EAGLE3`` (opt-in): Qwen3-VL's EAGLE-3 chain draft, verified and drafted inside the
 decode family's graph (models/qwen3_vl_moe/eagle3.py, ``QWEN3_VL_SPEC_EAGLE3=<draft dir>``, ``QWEN3_VL_SPEC_K``).
 
-It serves an aggregated server under SGLang's overlap schedule, greedy requests without a grammar. A prefill runs the
+It serves an aggregated server under SGLang's overlap schedule, requests without a grammar (greedy or drawn: the
+verify rows draw as the plain decode does, keyed by position). A prefill runs the
 target's own prefill (which also writes the prompt's draft K/V and the request's step state) with the chunk's next
 tokens. A decode step's lengths, last tokens and drafts stay on the device (eagle3's step state), so the worker
 launches each step from the host's committed lengths, which lag the device's by the step in flight, and returns at
@@ -238,9 +239,8 @@ def worker_class():
                 clock.add("between", (t0 - clock.last_exit) * 1e3)
             rows, lens, deltas, alloc = [], [], [], []
             for req in batch.reqs:
-                params = req.sampling_params
-                if req.grammar is not None or float(params.temperature) > 0 and int(params.top_k) != 1:
-                    raise ValueError(f"{ALGORITHM} verifies greedy requests without a grammar")
+                if req.grammar is not None:
+                    raise ValueError(f"{ALGORITHM} verifies requests without a grammar")
                 rows.append(int(req.kv.req_pool_idx))
                 lens.append(len(req.origin_input_ids) + len(req.output_ids))
                 deltas.append(rope_delta(req))
@@ -250,7 +250,8 @@ def worker_class():
             if req_to_token.device.type != "cpu":
                 req_to_token = req_to_token.cpu()
             t1 = time.perf_counter()
-            logits_output = runtime.run_spec_step(rows, lens, deltas, req_to_token, alloc)
+            logits_output = runtime.run_spec_step(rows, lens, deltas, req_to_token, alloc,
+                                                  sampling_info=getattr(batch, "sampling_info", None))
             t2 = time.perf_counter()
             clock.rows += len(rows)
             # the host's lengths lag the device's by the step in flight; publish them without waiting for it
