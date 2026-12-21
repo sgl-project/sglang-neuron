@@ -680,11 +680,16 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         index = torch.full((bucket,), k * rows_r, dtype=torch.int32)
         chunk_index = getattr(md, "vl_index", None)
         chunk_rows = getattr(md, "vl_rows", None)
+        # one distinct tensor per segment: the compiled graph's guards cover which inputs alias, so the warm-up's
+        # blocks and every served pack's must alias alike (none do)
+        zeros = getattr(self, "_pack_zero_blocks", None)
+        if zeros is None or len(zeros) < k:
+            zeros = self._pack_zero_blocks = [encoder.zeros().clone() for _ in range(k)]
         blocks, off = [], 0
         for j in range(k):
             a = j * seg
             if j >= len(lens):
-                blocks.append(encoder.zeros())
+                blocks.append(zeros[j])
                 continue
             nj = int(lens[j])
             mrope_t[:, a:a + nj] = mrope[:, off:off + nj]
@@ -692,7 +697,12 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             if chunk_index is not None:
                 local = chunk_index[j]
                 index[a:a + nj] = torch.where(local < rows_r, local + j * rows_r, torch.full_like(local, k * rows_r))
-            blocks.append(chunk_rows[j] if chunk_rows is not None else encoder.zeros())
+            rows = chunk_rows[j] if chunk_rows is not None else None
+            if rows is None or rows is encoder.zeros():
+                rows = zeros[j]
+            elif any(rows is b for b in blocks):
+                rows = rows.clone()  # one image in two requests of the pack
+            blocks.append(rows)
             off += nj
         mrope_d, index_d = upload_many([mrope_t, index], neuron_device())
         return mrope_d, index_d, blocks
