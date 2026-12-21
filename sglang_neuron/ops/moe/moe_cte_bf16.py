@@ -119,8 +119,9 @@ class _HwdgeNisa:
 
 
 @contextlib.contextmanager
-def hybrid_weight_hwdge():
-    """While the hybrid kernel traces: its two weight-load functions issue their dma_copy on hardware DGE."""
+def hybrid_weight_hwdge(mod=None):
+    """While the hybrid kernel traces: its two weight-load functions issue their dma_copy on hardware DGE. ``mod``:
+    the kernel module (default nkilib's; the 128-token copy passes its own)."""
     import importlib
     import os
     import sys
@@ -130,7 +131,7 @@ def hybrid_weight_hwdge():
         return
     import nki.isa as nisa
 
-    mod = importlib.import_module("nkilib.core.moe.moe_cte.bwmm_shard_on_I")
+    mod = mod or importlib.import_module("nkilib.core.moe.moe_cte.bwmm_shard_on_I")
     proxy = _HwdgeNisa(nisa)
     originals = {name: getattr(mod, name) for name in _WEIGHT_LOADS}
 
@@ -177,6 +178,33 @@ def _moe_hybrid_call(conditions, hidden_states, expert_affinities_masked, gate_u
     )
 
 
+# SGLANG_NEURON_MOE_HYBRID_B128=1 (opt-in, default off): the hybrid kernel on 128-token blocks (ops/moe/bwmm_b128): an
+# expert's block of a 1024 / 2048 prefill holds ~30-80 tokens, and the tensor engine streams a 256-token block's padding
+# columns in every matmul and transpose. Bit-identical output.
+HYBRID_B128_ENV = "SGLANG_NEURON_MOE_HYBRID_B128"
+
+
+def hybrid_block() -> int:
+    """The hybrid kernel's block of this process: 128 under SGLANG_NEURON_MOE_HYBRID_B128=1, else HYBRID_BLOCK."""
+    import os
+
+    return 128 if os.environ.get(HYBRID_B128_ENV, "0") == "1" else HYBRID_BLOCK
+
+
+@nki.jit(mode="trace")
+def _moe_hybrid_b128(conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
+                     token_position_to_id, block_to_expert):
+    from sglang_neuron.ops.moe import bwmm_b128
+
+    mod = bwmm_b128.module()
+    with hybrid_weight_hwdge(mod):
+        return mod.blockwise_mm_baseline_shard_intermediate_hybrid(
+            conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
+            block_size=128, token_position_to_id=token_position_to_id, block_to_expert=block_to_expert,
+            num_static_block=0, skip_dma=SkipMode(skip_token=True, skip_weight=False),
+            is_tensor_update_accumulating=True, expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE)
+
+
 def moe_experts_hybrid(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affinities: Tensor, top_k: int,
                        padding_mask: Tensor) -> Tensor:
     """moe_experts_blockwise's result from the hybrid kernel, which runs only the blocks the routing filled. Same
@@ -187,13 +215,14 @@ def moe_experts_hybrid(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affinit
         return moe_experts_blockwise(hidden, gate_up=gate_up, down=down, affinities=affinities, top_k=top_k,
                                      padding_mask=padding_mask)
     tokens = hidden.shape[0]
+    block = hybrid_block()
     token_position_to_id, block_to_expert, conditions = build_blockwise_mapping(
-        affinities, num_local_experts=gate_up.shape[0], num_experts_per_token=top_k, block_size=HYBRID_BLOCK,
+        affinities, num_local_experts=gate_up.shape[0], num_experts_per_token=top_k, block_size=block,
         moe_group=None, tp_degree=1, padding_mask=padding_mask)
     _check_validated(tokens, gate_up.shape[-1])
     # [N + 1]: the loop runs to the count of filled blocks; the last entry stays 0
     conditions = torch.cat([conditions, conditions.new_zeros(1)])
-    out = wrap_nki(_moe_hybrid_bf16)[get_logical_nc_config()](
+    out = wrap_nki(_moe_hybrid_b128 if block == 128 else _moe_hybrid_bf16)[get_logical_nc_config()](
         conditions, hidden, affinities.to(hidden.dtype).reshape(-1, 1), gate_up, down, token_position_to_id,
         block_to_expert.reshape(-1, 1))
     return out[:, 0] if out.dim() == 3 else out
