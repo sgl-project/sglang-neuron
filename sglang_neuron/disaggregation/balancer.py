@@ -767,7 +767,15 @@ async def _stream_early(request: _Request, attempt: _Attempt):
             if out is not None:
                 yield out + b"\n\n"
             if not prefix:
-                async for chunk in content.iter_any():
+                # the rest passes on as it comes, but for the blank line that ended the event read above
+                rest = content.iter_any()
+                async for chunk in rest:
+                    if chunk.startswith(b"\n"):
+                        chunk = chunk[1:]
+                    if chunk:
+                        yield chunk
+                    break
+                async for chunk in rest:
                     yield chunk
                 break
         status = "ok" if failure is None else "failed"
