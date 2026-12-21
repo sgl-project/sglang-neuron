@@ -488,7 +488,17 @@ class Qwen3VLMoeTextGraph(Qwen3MoeGraph):
             return TransformerForCausalLM.forward(self, input_ids, positions, attn_metadata, sampling_positions, rank,
                                                   rope_positions=rope_positions)
         # Qwen3MoeGraph's prefill, with the image splice, the M-RoPE and the deepstack adds
-        real = torch.arange(positions.shape[0], device=positions.device) <= torch.argmax(positions)
+        first = attn_metadata[self.layers[0].self_attn.name]
+        if first["block_table_tensor"].shape[0] > 1:
+            # a packed prefill (sglang_neuron.prefill_pack): every request's segment ends in padding, which writes
+            # the reserved slot 0, and no real token has slot 0
+            real = first["slot_mapping"] > 0
+        else:
+            real = torch.arange(positions.shape[0], device=positions.device) <= torch.argmax(positions)
+        if isinstance(vision_rows, (list, tuple)):
+            # a packed prefill's images, one [rows + 1, width * 4] block per request: their image rows end to end and
+            # one zero row (the host offsets each request's index by its block)
+            vision_rows = torch.cat([r[:-1] for r in vision_rows] + [torch.zeros_like(vision_rows[0][-1:])], dim=0)
         hidden = self.embed_tokens(input_ids, scatter_tokens=False, rank=rank)
         width = hidden.shape[-1]
         if os.environ.get(SPLICE_MATMUL_ENV, "1") == "1":
@@ -591,9 +601,21 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         n = int(md.num_tokens)
         if not hasattr(self.sgl_model.vision, "serving_capture"):
             self.sgl_model.vision.serving_capture = self._decode_serving_capture("vision")
-        mm = (getattr(fb, "mm_inputs", None) or [None])[0]
-        md.vl_rows, md.vl_index = vision.chunk_vision_inputs(self.sgl_model.vision, mm,
-                                                             md.positions[:n].to("cpu", torch.long))
+        if md.batch_size > 1:
+            # a packed prefill (sglang_neuron.prefill_pack): each request's rows and its own chunk's index
+            mms = list(getattr(fb, "mm_inputs", None) or [])
+            positions = md.positions[:n].to("cpu", torch.long)
+            md.vl_rows, md.vl_index, off = [], [], 0
+            for j, nj in enumerate(md.extend_lens):
+                rows, index = vision.chunk_vision_inputs(self.sgl_model.vision, mms[j] if j < len(mms) else None,
+                                                         positions[off:off + nj])
+                md.vl_rows.append(rows)
+                md.vl_index.append(index)
+                off += nj
+        else:
+            mm = (getattr(fb, "mm_inputs", None) or [None])[0]
+            md.vl_rows, md.vl_index = vision.chunk_vision_inputs(self.sgl_model.vision, mm,
+                                                                 md.positions[:n].to("cpu", torch.long))
         mrope = getattr(fb, "mrope_positions", None)
         md.vl_mrope = (mrope.to("cpu", torch.long)[:, :n] if mrope is not None
                        else md.positions[:n].to("cpu", torch.long).unsqueeze(0).expand(3, -1))
@@ -618,7 +640,10 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         n = int(md.num_tokens) if md.is_prefill else int(md.batch_size)
         positions = md.positions[:n].to("cpu", torch.long)
         encoder = self.sgl_model.vision
-        if md.is_prefill:
+        if md.is_prefill and self.is_pack_bucket(bucket):
+            mrope_d, index_d, rows = self._packed_vision_inputs(md, positions, bucket, encoder)
+            out.update(mrope_positions=mrope_d, vision_rows=rows, vision_index=index_d)
+        elif md.is_prefill:
             T = bucket
             mrope = getattr(md, "vl_mrope", None)
             if mrope is None:  # warm-up or an idle rank: text positions
@@ -637,6 +662,40 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         elif "rope_positions" not in out:
             (out["rope_positions"],) = upload_many([self._decode_rope(md, bucket, n)], neuron_device())
         return out
+
+    def _packed_vision_inputs(self, md, positions, bucket, encoder):
+        """A packed prefill's M-RoPE positions, image row index and image blocks (sglang_neuron.prefill_pack): request
+        j at segment j, its image rows at block j of the graph's concatenated rows, text rows at the last (zero) row."""
+        from sglang_neuron.backend.device_io import upload_many
+        from sglang_neuron.model_executor.runtime_init import neuron_device
+
+        seg = self.buckets.prefill_token_buckets[-1]
+        k, n = bucket // seg, int(md.num_tokens)
+        lens = md.extend_lens or [n]
+        mrope = getattr(md, "vl_mrope", None)
+        if mrope is None:  # warm-up: text positions
+            mrope = positions.unsqueeze(0).expand(3, -1)
+        rows_r = encoder.rows
+        mrope_t = torch.zeros((3, bucket), dtype=torch.long)
+        index = torch.full((bucket,), k * rows_r, dtype=torch.int32)
+        chunk_index = getattr(md, "vl_index", None)
+        chunk_rows = getattr(md, "vl_rows", None)
+        blocks, off = [], 0
+        for j in range(k):
+            a = j * seg
+            if j >= len(lens):
+                blocks.append(encoder.zeros())
+                continue
+            nj = int(lens[j])
+            mrope_t[:, a:a + nj] = mrope[:, off:off + nj]
+            mrope_t[:, a + nj:a + seg] = mrope[:, off + nj - 1:off + nj]
+            if chunk_index is not None:
+                local = chunk_index[j]
+                index[a:a + nj] = torch.where(local < rows_r, local + j * rows_r, torch.full_like(local, k * rows_r))
+            blocks.append(chunk_rows[j] if chunk_rows is not None else encoder.zeros())
+            off += nj
+        mrope_d, index_d = upload_many([mrope_t, index], neuron_device())
+        return mrope_d, index_d, blocks
 
     def _decode_rope(self, md, bucket, n):
         """A decode's RoPE positions padded to the bucket: SGLang's M-RoPE-shifted position, else the text position."""

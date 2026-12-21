@@ -894,9 +894,14 @@ def _note_chunked_request(original_fn, self, req, *args, **kwargs):
 
 def _one_request_per_prefill(original_fn, self, req, has_chunked_req, *args, **kwargs):
     """A prefill forward runs one request: the adder stops after the first, and admits nothing beside a chunked
-    request."""
+    request. Under SGLANG_NEURON_PREFILL_PACK (prefill_pack) it admits up to K requests that each fit one chunk whole."""
     from sglang.srt.managers.schedule_policy import AddReqResult
 
+    if self.can_run_list and not has_chunked_req:
+        from sglang_neuron import prefill_pack
+
+        if prefill_pack.admits(self, req):
+            return prefill_pack.add_packed(original_fn, self, req, has_chunked_req, *args, **kwargs)
     if self.can_run_list or has_chunked_req:
         return AddReqResult.OTHER
     return original_fn(self, req, has_chunked_req, *args, **kwargs)

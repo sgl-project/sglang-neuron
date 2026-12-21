@@ -144,18 +144,25 @@ class Attention(nn.Module):
             block_size=page,
             slot_mapping=slots.to(torch.int32).reshape(1, tokens),
         )
-        out = NF.segmented_attention(
-            q.view(tokens, self.num_heads, self.head_dim).transpose(0, 1),
+        heads = q.view(tokens, self.num_heads, self.head_dim).transpose(0, 1)
+        tables, priors = md["block_table_tensor"], md["cached_seq_len"]
+        # a packed prefill (sglang_neuron.prefill_pack): one table row per request, each request one equal segment
+        # of the tokens, attended over its own row and prior only
+        segments = tables.shape[0]
+        seg = tokens // segments
+        outs = [NF.segmented_attention(
+            heads if segments == 1 else heads[:, j * seg:(j + 1) * seg],
             k_cache=k_cache,
             v_cache=v_cache,
-            block_tables=md["block_table_tensor"],
-            prior_tokens=md["cached_seq_len"],
+            block_tables=tables if segments == 1 else tables[j:j + 1],
+            prior_tokens=priors if segments == 1 else priors[j:j + 1],
             block_size=page,
             kv_segment_size=md["kv_segment_size"],
             scale=self.scaling,
             sliding_window=None,
             sink=None,
-        )
+        ) for j in range(segments)]
+        out = outs[0] if segments == 1 else torch.cat(outs, dim=1)
         out = out.transpose(0, 1).reshape(tokens, -1) @ self.o_weight
         # SGLANG_NEURON_PREFILL_AR_PIECES=n: the all-reduce as n row blocks (collectives.all_reduce_split)
         pieces = int(os.environ.get("SGLANG_NEURON_PREFILL_AR_PIECES", "1"))
