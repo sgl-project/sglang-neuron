@@ -65,6 +65,31 @@ def paged_decode_inputs(block_table: Tensor, slots: Tensor, positions: Tensor, *
     )
 
 
+def paged_verify_inputs(block_table: Tensor, slots: Tensor, positions: Tensor, s_active: int, *, q_heads: int,
+                        page: int) -> PagedDecodeInputs:
+    """The kernel inputs of a speculative verify step: each of the B rows of ``block_table`` [B, blocks] brings
+    ``s_active`` consecutive new tokens, ``slots`` and ``positions`` [B * s_active] request-major. Token s of row b
+    attends the row's prior (the positions before its first new token) and new tokens 0 .. s; all s_active K/V rows
+    are written. One KV head a rank (the decode's layout under TP16)."""
+    rows, blocks = block_table.shape
+    S = s_active
+    first = positions.view(rows, S)[:, 0].to(torch.int64)
+    starts = torch.arange(blocks, device=block_table.device, dtype=torch.int64) * page
+    prior = starts[None, :] < first[:, None]
+    table = torch.where(prior, block_table.to(torch.int64), torch.full_like(block_table, -1, dtype=torch.int64))
+    table = table.to(torch.int32).unsqueeze(1)
+    # key s_k is visible to query s_q when s_k <= s_q: mask [s_k, B, q, s_q]
+    active = torch.triu(torch.ones(S, S, dtype=torch.uint8, device=block_table.device))
+    return PagedDecodeInputs(
+        table=table,
+        update_idx=torch.clamp(slots.to(torch.int64), min=0).view(rows, S).to(torch.int32),
+        pos_ids=first.to(torch.float32).view(rows, 1).expand(rows, S).contiguous(),
+        active_mask=active[:, None, None, :].expand(S, rows, q_heads, S).contiguous(),
+        max_context=(positions.to(torch.int64).max() + 1).to(torch.int32).reshape(1),
+        blk_pre=_blk_pre(table, 1),
+    )
+
+
 def _blk_pre(table: Tensor, kv_heads: int) -> Tensor | None:
     from sglang_neuron.ops.attention import attn_hwdge
 

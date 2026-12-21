@@ -20,7 +20,7 @@ from sglang_neuron.layers.embedding import VocabDimShardedEmbedding
 from sglang_neuron.mem_cache.kv_cache import KVSpec, LayerSpec
 from sglang_neuron.models.transformer import weights
 from sglang_neuron.models.transformer.config import DTYPE, TransformerConfig
-from sglang_neuron.ops.attention.attention_decode_paged import attention_decode_paged, paged_decode_inputs
+from sglang_neuron.ops.attention.attention_decode_paged import attention_decode_paged, paged_decode_inputs, paged_verify_inputs
 from sglang_neuron.ops.attention.attention_decode_paged import residual_enabled as attention_residual_enabled
 from sglang_neuron.ops.attention.qkv_paged import qkv_paged
 from sglang_neuron.parallel import collectives as neuron_collectives
@@ -166,7 +166,7 @@ class Attention(nn.Module):
         ``resid`` (with ``norm``): the layer's input is x + resid, and this returns (output, x + resid)."""
         from sglang_neuron.utils.neuron_utils import can_run_kernel
 
-        if self.headsplit and resid is None and x.shape[0] == 1 and can_run_kernel(x):
+        if self.headsplit and resid is None and x.shape[0] == 1 and inputs.table.shape[0] == 1 and can_run_kernel(x):
             import dataclasses
 
             one = dataclasses.replace(inputs, active_mask=inputs.active_mask[:, :, :1].contiguous(), blk_pre=None)
@@ -182,8 +182,10 @@ class Attention(nn.Module):
                 softmax_scale=self.scaling)
             # [2, H]: the caller adds the two rows (DecoderLayer, or the MoE kernel with its residual add)
             return neuron_collectives.all_reduce(self.attn_tp_group, part)
+        rows = inputs.table.shape[0]
+        S = x.shape[0] // rows
         out = attention_decode_paged(
-            x.unsqueeze(1),
+            x.view(rows, S, x.shape[-1]),
             rms_gamma=None if norm is None else norm.weight.reshape(1, -1),
             rms_eps=None if norm is None else norm.eps,
             w_qkv=self.qkv_weight,
@@ -191,9 +193,9 @@ class Attention(nn.Module):
             q_norm=None if self.q_norm is None else self.q_norm.weight.unsqueeze(0),
             k_norm=None if self.k_norm is None else self.k_norm.weight.unsqueeze(0),
             norm_eps=self.norm_eps,
-            # [B, d / 2] -> the kernel's [d / 2, B, 1]
-            cos=cos.t().unsqueeze(-1).contiguous(),
-            sin=sin.t().unsqueeze(-1).contiguous(),
+            # [B * S, d / 2] -> the kernel's [d / 2, B, S] (S new tokens a row: 1, or a speculative verify's k + 1)
+            cos=cos.view(rows, S, -1).permute(2, 0, 1).contiguous(),
+            sin=sin.view(rows, S, -1).permute(2, 0, 1).contiguous(),
             k_cache=self.k_cache,
             v_cache=self.v_cache,
             inputs=inputs,
@@ -203,8 +205,8 @@ class Attention(nn.Module):
         )
         if resid is not None:
             out, xs = out
-            return neuron_collectives.all_reduce(self.attn_tp_group, out), xs
-        return neuron_collectives.all_reduce(self.attn_tp_group, out)
+            return neuron_collectives.all_reduce(self.attn_tp_group, out.reshape(x.shape[0], -1)), xs
+        return neuron_collectives.all_reduce(self.attn_tp_group, out.reshape(x.shape[0], -1))
 
 
 class MLP(nn.Module):
@@ -269,6 +271,30 @@ class DecoderLayer(nn.Module):
         return (x, h) if defer else x + h
 
 
+
+def verify_rows() -> int:
+    """QWEN3_VL_SPEC_VERIFY_ROWS (opt-in, measurement; default 1 = off): decode graphs run S tokens a row (read at
+    trace time)."""
+    return max(1, int(os.environ.get("QWEN3_VL_SPEC_VERIFY_ROWS", "1")))
+
+
+def verify_expand(input_ids, positions, rope_positions, block_table, slot_mapping, S, page):
+    """A decode's B rows as B x S verify tokens: the row's token then S - 1 copies at positions p + 1 .. p + S - 1,
+    written to the row's own slots of those positions (its page, or SGLang's reserved page 0 where the row has no page
+    yet). Request-major [B * S]."""
+    B = input_ids.shape[0]
+    step = torch.arange(S, device=positions.device, dtype=positions.dtype)
+    pos = (positions.view(B, 1) + step.view(1, S)).reshape(-1)
+    ids = input_ids.view(B, 1).expand(B, S).reshape(-1)
+    rope = None if rope_positions is None else (rope_positions.view(B, 1) + step.view(1, S).to(
+        rope_positions.dtype)).reshape(-1)
+    col = (pos // page).view(B, S).clamp(max=block_table.shape[1] - 1).to(torch.int64)
+    blk = block_table.to(torch.int64).gather(1, col)
+    blk = torch.where(blk < 0, torch.zeros_like(blk), blk)
+    slots = blk * page + (pos.view(B, S).to(torch.int64) % page)
+    slots = torch.cat([slot_mapping.view(B, 1).to(torch.int64), slots[:, 1:]], 1).reshape(-1)
+    return ids, pos, rope, slots
+
 def _lm_head_greedy_wanted(config) -> bool:
     """QWEN3_VL_LM_HEAD_GREEDY=1 with the greedy device sampler and no top logprobs, an untied LM head."""
     if os.environ.get("QWEN3_VL_LM_HEAD_GREEDY", "0") != "1" or config.tie_word_embeddings:
@@ -332,14 +358,25 @@ class TransformerForCausalLM(nn.Module):
     def forward(self, input_ids, positions, attn_metadata, sampling_positions, rank, rope_positions=None):
         """``rope_positions``: the positions the RoPE rotates by when they differ from the KV positions (a multimodal
         decode's M-RoPE shift); None: ``positions``."""
+        first = attn_metadata[self.layers[0].self_attn.name]
+        S = verify_rows() if self.phase == "decode" else 1
+        if S > 1:
+            # QWEN3_VL_SPEC_VERIFY_ROWS (measurement): every row brings S tokens, the last token and S - 1 stand-in
+            # drafts (copies of it) at the next positions; the graph returns each row's first-token logits
+            input_ids, positions, rope_positions, slots = verify_expand(
+                input_ids, positions, rope_positions, first["block_table_tensor"], first["slot_mapping"], S,
+                first["block_size"])
         hidden = self.embed_tokens(input_ids, scatter_tokens=False, rank=rank)
         cos, sin = self.rotary_emb(positions if rope_positions is None else rope_positions)
-        first = attn_metadata[self.layers[0].self_attn.name]
         if self.phase == "decode":
             attn = self.layers[0].self_attn
-            inputs = paged_decode_inputs(first["block_table_tensor"], first["slot_mapping"], positions,
-                                         kv_heads=attn.num_kv_heads, q_heads=attn.num_heads,
-                                         page=first["block_size"])
+            if S > 1:
+                inputs = paged_verify_inputs(first["block_table_tensor"], slots, positions, S, q_heads=attn.num_heads,
+                                             page=first["block_size"])
+            else:
+                inputs = paged_decode_inputs(first["block_table_tensor"], first["slot_mapping"], positions,
+                                             kv_heads=attn.num_kv_heads, q_heads=attn.num_heads,
+                                             page=first["block_size"])
             fused_norm = os.environ.get(ATTN_FUSED_NORM_ENV, "0") == "1"
             # QWEN3_VL_MOE_ATTN_RESID: each layer's last residual add is done by the next layer's attention kernel
             defer = fused_norm and attention_residual_enabled()
@@ -361,6 +398,32 @@ class TransformerForCausalLM(nn.Module):
             for layer in self.layers:
                 md = attn_metadata[layer.self_attn.name]
                 hidden = layer(hidden, lambda x, a=layer.self_attn, md=md: a.prefill(x, cos, sin, md))
+        if S > 1:
+            # every row's logits, as a verify computes them; the first token's are returned (+ 0 x the others, so the
+            # compiler keeps their LM head)
+            normed = self.norm(hidden)
+            if self.lm_head_greedy:
+                from sglang_neuron.backend.stack import wrap_nki
+                from sglang_neuron.models.qwen3_vl_moe import lm_head_greedy as lhg
+                from sglang_neuron.utils.hardware_config import get_logical_nc_config
+
+                if lhg.tail_enabled():
+                    raise ValueError("QWEN3_VL_SPEC_VERIFY_ROWS: the fused greedy LM head in its plain form only "
+                                     "(QWEN3_VL_LM_HEAD_TAIL=0)")
+            if self.lm_head_greedy and lhg.supports(sampling_positions.shape[0], normed.shape[1]):
+                # the decode's format for this bucket is the kernel's [B, 3]; it runs over the B x S rows (in blocks
+                # the kernel takes) and returns each row's first token's
+                k = wrap_nki(lhg.lm_head_greedy)[get_logical_nc_config()]
+                blk = max(r for r in range(1, normed.shape[0] + 1)
+                          if normed.shape[0] % r == 0 and lhg.supports(r, normed.shape[1]))
+                logits = torch.cat([k(normed[i:i + blk], self.lm_head.weight)
+                                    for i in range(0, normed.shape[0], blk)], 0)
+            else:
+                logits = self.lm_head(normed)
+            logits = logits.view(-1, S, logits.shape[-1])
+            # + 0 x the other rows' sum, so the compiler keeps their LM head (exact: adds +0.0)
+            rest = logits[:, 1:].float().sum(1) * 0.0
+            return (logits[:, 0].float() + rest).to(logits.dtype).index_select(0, sampling_positions)
         hidden = self.norm(hidden.index_select(0, sampling_positions))
         if self.phase == "decode" and self.lm_head_greedy:
             from sglang_neuron.models.qwen3_vl_moe import lm_head_greedy as lhg
