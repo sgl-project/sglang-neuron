@@ -50,7 +50,7 @@ def admits(adder, req) -> bool:
         return False
     if not 0 < _extend_len(req) <= s:
         return False
-    return all(0 < r.extend_input_len <= s for r in adder.can_run_list)
+    return all(0 < r.extend_len <= s for r in adder.can_run_list)
 
 
 def add_packed(original_fn, adder, req, has_chunked_req, *args, **kwargs):
