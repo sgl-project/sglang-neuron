@@ -153,8 +153,8 @@ def _pipelined(mod):
     """blockwise_mm_baseline_shard_intermediate_hybrid on 128-token blocks with the loop rotated by one block: while
     block i computes, block i + 1's token indices, expert, hidden rows (after block i's transposes free their buffer)
     and gate/up and down weights (after block i's matmuls free theirs) load, so a block starts with its inputs in place.
-    The cores own disjoint hidden halves of the output (zeroed, read and written by their owner only), so no core
-    barrier is needed between blocks. token_position_to_id and block_to_expert carry one extra block past the last the
+    The cores own disjoint hidden halves of the output (zeroed, read and written by their owner only); the barrier on
+    the output after each block orders its store before the next block's read of the same rows. token_position_to_id and block_to_expert carry one extra block past the last the
     routing can fill (empty, any valid expert) for the last block's prefetch. Same sums in the same order as the
     library kernel: bit-identical."""
     TILE_SIZE, PSUM_SIZE, div_ceil = mod.TILE_SIZE, mod.PSUM_SIZE, mod.div_ceil
@@ -216,7 +216,9 @@ def _pipelined(mod):
             zeros = nl.ndarray((TILE_SIZE, half), dtype=output.dtype, buffer=nl.sbuf)
             nisa.memset(zeros, value=0.0)
             nisa.dma_copy(src=zeros[0:rows, 0:half],
-                          dst=output[nl.ds(tile_idx * TILE_SIZE, rows), nl.ds(SHARD_ID * half, half)])
+                          dst=output.ap(pattern=[[H, rows], [1, half]], offset=tile_idx * TILE_SIZE * H + SHARD_ID * half))
+        # the zeros land before any block reads its rows back
+        nisa.core_barrier(output, (0, 1))
 
         cond_sbuf = nl.ndarray((1, 1), buffer=nl.sbuf, dtype=nl.int32)
         conditions_sbuf = nl.ndarray((1, conditions.shape[0]), buffer=nl.sbuf, dtype=nl.int32)
@@ -302,6 +304,8 @@ def _pipelined(mod):
                           oob_mode=nisa.oob_mode.skip if skip_dma.skip_token else nisa.oob_mode.error)
             nisa.tensor_copy(dst=tok_cur, src=tok_next)
             nisa.tensor_copy(dst=exp_cur, src=exp_next)
+            # this block's rows land before the next block reads them back (a token's experts accumulate in order)
+            nisa.core_barrier(output, (0, 1))
             nisa.tensor_scalar(dst=block_idx, data=block_idx, op0=nl.add, operand0=1)
 
         nl.fori_loop(0, cond_reg, body)
