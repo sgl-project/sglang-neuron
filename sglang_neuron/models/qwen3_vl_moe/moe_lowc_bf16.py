@@ -87,6 +87,11 @@ WSPLIT = os.environ.get("QWEN3_VL_LOWC_WSPLIT", "")
 ROUTE_EARLY = os.environ.get("QWEN3_VL_LOWC_ROUTE_EARLY", "0") == "1"
 _WQ2 = os.environ.get("QWEN3_VL_LOWC_WSPLIT_Q2", "s")
 OVAT = int(os.environ.get("QWEN3_VL_LOWC_OVAT", "0"))
+# QWEN3_VL_LOWC_OVSTEP (default 2): main tiles between two overflow tiles in the order, minus one (1: back to back)
+OVSTEP = int(os.environ.get("QWEN3_VL_LOWC_OVSTEP", "2"))
+# QWEN3_VL_LOWC_FIRST (default 0: off): the first main tile split into tiles of this many slots (the PE starts once
+# that many slots landed, not a whole tile)
+FIRST = int(os.environ.get("QWEN3_VL_LOWC_FIRST", "0"))
 _OMS = os.environ.get("QWEN3_VL_LOWC_OMS", "gpsimd")
 # fp8 experts (the kernel called with fp8_gu_scale / fp8_dn_scale, sglang_model's QWEN3_VL_MOE_LOWC_FP8): w_all holds
 # float8_e4m3fn values, gate/up = fp8 * fp8_gu_scale and down = fp8 * fp8_dn_scale (one power of two per layer and
@@ -285,7 +290,7 @@ def tile_plan(T, E, nc, TS):
     main = []
     for t in range(U):
         k0, ns = t * TS, min(TS, cap - t * TS)
-        step = LAST if t == U - 1 and LAST else ns
+        step = LAST if t == U - 1 and LAST else (FIRST if t == 0 and FIRST and U > 1 else ns)
         main += [(k, min(step, k0 + ns - k)) for k in range(k0, k0 + ns, step)]
     k = U * TS
     ovf = []
@@ -593,7 +598,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         order += [("o", i) for i in range(len(ovf))]  # in slot order, after the main tiles
     else:
         for i in range(len(ovf)):
-            order.insert(min(OVAT + 1 + 2 * i, len(order)), ("o", i))
+            order.insert(min(OVAT + 1 + OVSTEP * i, len(order)), ("o", i))
     NOB = 2 if any(order[i][0] == order[i + 1][0] == "o" for i in range(len(order) - 1)) else 1
     obufs = []
     for _ in range(NOB if ovf else 0):  # (after the routing in program order: off its path)
