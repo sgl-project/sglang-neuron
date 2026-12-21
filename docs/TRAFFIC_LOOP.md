@@ -3105,3 +3105,48 @@ counted as control 1). Cells p50 / p90:
 - Logs: /tmp/trf/joblogs/q3vl-modmix-logs (replay JSON with per-chunk stamps, TP0 host and tft traces of the traced
   controls, split joins), scripts in q3vl-modmix-scripts (mix_replay.py with rids and stamps, modsplit.py,
   abtable.py, localwait_gate.py, start/stop/sequence scripts).
+
+### 2026-12-21: the ~10 s slow stretch on split serving was the node, not the code (closed by evidence, no fix)
+
+- Question: in the 219d8bd split greedy replay (node -9, prefill and decode servers of 4 chips each), every stream
+  fell to 35-55 tok/s for ~12 s after a burst (10 arrivals in 3 s, 5 of them images). Which side stalled, and why?
+- What the saved logs show (q3vl-mix-logs):
+  - Decode, 18:30:23-18:30:35 UTC: 17-35 ms a step at 10-13 rows, against ~11 ms at 13 rows elsewhere in the same run.
+  - The prefill slowed at the same time: forward plus KV send 116 ms p50 for a 1232-token chat (75 elsewhere), KV
+    send 0.2-2.7 GB/s a rank against ~4, bootstrap 19 ms against 6.5.
+  - The balancer's own timings were normal (parse 0.1 ms, send to the prefill 0.3, to the decode 0.5).
+  - No error, retraction or new graph. Program-switch fences ran at their usual rate and cost (~1 ms each).
+  - Smaller slow patches at 18:29:24 and 18:29:52 in the same run, and at 18:38:57 in the sampled run on the same pods.
+  - The same arrival sequence on -72 kept every stream at 104 tok/s or more (the moderation helper's run, section above).
+- Node -9's root volume (xvda), from CloudWatch, 1-minute sums (/tmp/trf/joblogs/q3vl-pdstall-cloudwatch.txt):
+
+| UTC | written MB | write ops | read MB | our slow patch |
+|---|---|---|---|---|
+| 18:24-18:28 | 10-11 a minute | 130-190 | 0 | none |
+| 18:29 | 29 | 1742 | 35 | 18:29:24, 18:29:52 |
+| 18:30 | 297 | 9139 | 0 | 18:30:23-35 (the 10 s stretch) |
+| 18:31 | 298 | 10059 | 0.1 | steps back to 9-12 ms from 18:30:36 |
+| 18:32 | 53 | 1204 | 0 | none |
+| 18:33-18:38 | 8-12 a minute | 130-200 | 0 | none |
+| 18:39 | 71 | 4106 | 37 | 18:38:57 (sampled run) |
+| 18:40 | 46 | 2677 | 0 | none |
+
+- Our servers write a few MB of logs in total, so the bursts are another process on the node: the reads followed by
+  ~10 k writes a minute look like a pod setting up (image unpack, pip install, model copy). The 18:39 one lines up
+  with the q3vl-spec-e3c pod starting on -9. The 18:29 one could not be named: Kubernetes events are kept for about
+  an hour and the cluster has no audit logs. -9 also hosted another session's 8-device training job (its pods were
+  deleted and recreated at 20:45-20:52). The 5-minute instance CPU average was 70-80% from 18:20 to 18:35, too
+  coarse to show a 12 s burst. Today -9 also reports throughput warnings on that disk (20:48, 20:58) and excess
+  zombie processes.
+- Root cause: host contention from another pod on the same node, at the moment both servers needed host time. A
+  decode step with grammar rows does not overlap the next one, so its host path is exposed. Both servers and the KV
+  send slowed together, and the same arrivals on another node did not slow. Not reproduced with 8 devices (the
+  coordinator's call: the evidence is enough, and the devices are better spent elsewhere). No code change and no flag.
+- Ops note: keep a serving replica's host free of other pods starting up or doing setup work: no new pods, image
+  pulls, pip installs or model copies on that node during timed or customer traffic. This is the one-timed-job-per-node
+  rule extended from timed benches to serving.
+- Ready if it recurs: /tmp/trf/joblogs/q3vl-pdstall-scripts has the full-stack split pods and servers (start.sh: prefill
+  first token, local path with `--local-max-tokens 32`, scheduler host trace on TP0 and TP15), mix_replay.py with
+  per-chunk stamps, a fixed prompt set and an image burst option, stall_scan.py (gaps over 1 s and slow seconds),
+  ht_steps.py (per-second decode steps from the host trace) and hostmon.py (node-wide load, CPU busy, CPU pressure,
+  disk writes and EFA counters a second, with our processes' CPU and involuntary switches).
