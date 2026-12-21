@@ -99,6 +99,13 @@ FP8_DOUBLE_ROW = os.environ.get("QWEN3_VL_MOE_LOWC_FP8_DOUBLE_ROW", "0") == "1"
 # times down row scale (I:2I), powers of two in bf16. The gate's multiplies the gate/up PSUM before the silu, the other
 # multiplies silu(g) * u; no constant scales.
 FP8_MAX = 448.0
+# QWEN3_VL_LOWC_WIDE=1 (read at trace time; default off): T = 17..64 on this kernel. The T <= 16 layout puts the tokens
+# twice in one 32-row PE column tile (2T rows: the block-diagonal down stationary), so T > 16 does not fit. The wide
+# layout takes the tokens once (chunks of up to 32 rows, one PE column tile each; two chunks above 32 rows, over the
+# same loaded weights) and builds the down stationary as two blocks, [h; 0] and [0; h], one matmul a down half: the
+# gate/up matmuls and the weight stream stay as at T <= 16 (per chunk), the down matmuls double. T <= 16 is unchanged.
+WIDE = os.environ.get("QWEN3_VL_LOWC_WIDE", "0") == "1"
+WIDE_MAX = 2 * CW
 
 
 def tile_slots(T):
@@ -315,7 +322,7 @@ def rstd_rows(x_sb, T, H, eps, col=False):
     return (r_sb, rstd) if col else r_sb
 
 
-def route_consts(T, E, NS, nc, s):
+def route_consts(T, E, NS, nc, s, wide=False):
     """Routing / compaction constants (no inputs: scheduled off the critical path)."""
     c = {}
     i = nl.ndarray((1, E), dtype=nl.int32, buffer=nl.sbuf)
@@ -324,8 +331,9 @@ def route_consts(T, E, NS, nc, s):
     nisa.tensor_scalar(dst=c["nud"], data=i[0:1], op0=nl.multiply, operand0=-(2.0**-22))
     c["ones1"] = nl.ndarray((1, T), dtype=nl.bfloat16, buffer=nl.sbuf)
     nisa.memset(c["ones1"], 1.0)
-    c["selT2"] = nl.ndarray((E, 2, 2 * T), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.memset(c["selT2"], 0.0)
+    if not wide:
+        c["selT2"] = nl.ndarray((E, 2, 2 * T), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.memset(c["selT2"], 0.0)
     c["onesT"] = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.memset(c["onesT"], 1.0)
     tri_i = nl.ndarray((E, E), dtype=nl.int32, buffer=nl.sbuf)
@@ -347,7 +355,7 @@ def route_consts(T, E, NS, nc, s):
     return c
 
 
-def route_slots(lg, c, T, E, NS, aff_scale=None, lg_scale=None):
+def route_slots(lg, c, T, E, NS, aff_scale=None, lg_scale=None, chunks=None):
     """Router logits lg [T, E] (PSUM) -> exactly top-8 (ties to the lower id), the picked experts compacted; core s of
     nc takes compacted positions s, s + nc, ... Returns ids [2, NS] int32 (row 0: unused slots expert 0, for the first
     fill of each weight buffer; row 1: unused slots E, out of range, their loads skipped) and the renormalised slot
@@ -393,6 +401,8 @@ def route_slots(lg, c, T, E, NS, aff_scale=None, lg_scale=None):
     nisa.tensor_scalar(dst=sel, data=sel, op0=nl.multiply, operand0=rk)
     tp = nl.ndarray((E, T), dtype=nl.float32, buffer=nl.psum)
     nisa.nc_transpose(dst=tp, data=sel)
+    if chunks is not None:
+        return ids, _wide_affs(tp, c["msl"], E, NS, chunks, aff_scale)
     selT = c["selT2"]  # [E, 2, 2T]: [sel^T | 0] and [0 | sel^T]
     nisa.tensor_copy(dst=selT.ap(pattern=[[4 * T, E], [3 * T, 2], [1, T]], offset=0),
                      src=tp.ap(pattern=[[T, E], [0, 2], [1, T]], offset=0))
@@ -414,6 +424,28 @@ def route_slots(lg, c, T, E, NS, aff_scale=None, lg_scale=None):
     return ids, affs
 
 
+def _wide_affs(tp, msl, E, NS, chunks, aff_scale):
+    """QWEN3_VL_LOWC_WIDE: the slot affinities in the wide gate/up layout, [128, NCH, NS / 4, 4]: [32cc + r, ch, m,
+    2a + a'] = aff of token t0 + r of chunk ch (t0, tc), r < tc, for slot 4m + cc when a == a', else 0 (a = the down
+    half, a' = the column half of h it multiplies: the [h; 0] / [0; h] down stationaries)."""
+    NCH = len(chunks)
+    NS4 = NS // CT
+    selT = nl.ndarray((E, chunks[-1][0] + chunks[-1][1]), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=selT, src=tp)
+    ps_a = nl.ndarray((P, NCH, NS4), dtype=nl.float32, buffer=nl.psum)
+    for ch, (t0, tc) in enumerate(chunks):
+        for cc in range(CT):
+            nisa.nc_matmul(ps_a[CW * cc : CW * cc + tc, ch, :], selT[:, t0 : t0 + tc],
+                           msl.ap(pattern=[[NS, E], [CT, NS4]], offset=cc), tile_position=(0, CW * cc),
+                           tile_size=(P, CW))
+    affs = nl.ndarray((P, NCH, NS4, 4), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(affs, 0.0)
+    nisa.tensor_scalar(dst=affs.ap(pattern=[[NCH * NS4 * 4, P], [4, NCH * NS4], [3, 2]], offset=0),
+                       data=ps_a.ap(pattern=[[NCH * NS4, P], [1, NCH * NS4], [0, 2]], offset=0), op0=nl.multiply,
+                       operand0=1.0 if aff_scale is None else aff_scale)
+    return affs
+
+
 @nki.jit
 def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn_scale=None, fp8_col_scale=None,
                   fp8_down_bf16=False):
@@ -430,8 +462,12 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     W = GU // H1
     I = W // 2
     WC = GU + (H if MIX else H // 2)
-    kernel_assert(T <= CW // 2 and E == P and w_all.shape[1] == P and GU == H1 * W and W <= P,
-                  f"need T <= 16, E == 128, 2I <= 128 (T={T}, E={E}, I={I})")
+    WD = WIDE and T > CW // 2  # the wide layout (QWEN3_VL_LOWC_WIDE)
+    kernel_assert(T <= (WIDE_MAX if WD else CW // 2) and E == P and w_all.shape[1] == P and GU == H1 * W and W <= P,
+                  f"need T <= 16 (64 with QWEN3_VL_LOWC_WIDE=1), E == 128, 2I <= 128 (T={T}, E={E}, I={I})")
+    # wide: token chunks (first row, rows) of up to 32, one PE column tile's rows each
+    chunks = [(t0, min(CW, T - t0)) for t0 in range(0, T, CW)] if WD else None
+    NCH = len(chunks) if WD else 1
     _, nc, s = get_verified_program_sharding_info("moe_lowc_bf16", (0, 1))
     TS = tile_slots(T)
     TPAD = (T + 15) // 16 * 16
@@ -449,7 +485,8 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         kernel_assert(not MIX or (FP8 and GU % 2 == 0), "bf16 down rows need the constant gate/up scale")
         kernel_assert(not FP8 or fp8_dn_scale is not None, "fp8 experts need both scales")
         kernel_assert(not DR or H1 % 2 == 0, "fp8 double-row gate/up pairs the H tiles")
-        print(f"MOE_LOWC trace: T={T} fp8=1 scale={'col' if COL else 'layer'} down_bf16={int(MIX)} "
+        kernel_assert(not WD or not (COL or DR), "QWEN3_VL_LOWC_WIDE: constant fp8 scales only, not double-row")
+        print(f"MOE_LOWC trace: T={T} wide={int(WD)} fp8=1 scale={'col' if COL else 'layer'} down_bf16={int(MIX)} "
               f"double_row={int(DR)} "
               f"gu_scale={fp8_gu_scale} dn_scale={fp8_dn_scale}", file=sys.stderr, flush=True)
 
@@ -459,7 +496,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     rw = nl.ndarray((P, H1, E), dtype=router_w.dtype, buffer=nl.sbuf)  # rw[p, h1] = router_w[h1 * 128 + p]
     nisa.dma_copy(dst=rw, src=router_w.ap(pattern=[[E, P], [P * E, H1], [1, E]], offset=0),
                   dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
-    cs = route_consts(T, E, NS, nc, s)
+    cs = route_consts(T, E, NS, nc, s, wide=WD)
     if COL:
         # every expert's scale row (partition = expert), and the constants that spread the slots' rows (no inputs)
         NS4U = -(-max(k0 + ns for k0, ns in main + ovf) // CT)  # slot columns of a column tile, up to the worst case
@@ -502,17 +539,22 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     xr = nl.ndarray((P, H1, T), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=xr, data1=tpx[:, :, 0:T], data2=rT.ap(pattern=[[T, P], [0, H1], [1, T]], offset=0),
                        op=nl.multiply)
-    xT = nl.ndarray((P, H1, 2 * T), dtype=nl.bfloat16, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=xT.ap(pattern=[[H1 * 2 * T, P], [2 * T, H1], [T, 2], [1, T]], offset=0),
-                       data1=xr.ap(pattern=[[H1 * T, P], [T, H1], [0, 2], [1, T]], offset=0),
-                       data2=gT.ap(pattern=[[H1, P], [1, H1], [0, 2], [0, T]], offset=0), op=nl.multiply)
+    if WD:  # the tokens once: [128, H1, T]
+        xT = nl.ndarray((P, H1, T), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=xT, data1=xr, data2=gT.ap(pattern=[[H1, P], [1, H1], [0, T]], offset=0),
+                           op=nl.multiply)
+    else:
+        xT = nl.ndarray((P, H1, 2 * T), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=xT.ap(pattern=[[H1 * 2 * T, P], [2 * T, H1], [T, 2], [1, T]], offset=0),
+                           data1=xr.ap(pattern=[[H1 * T, P], [T, H1], [0, 2], [1, T]], offset=0),
+                           data2=gT.ap(pattern=[[H1, P], [1, H1], [0, 2], [0, T]], offset=0), op=nl.multiply)
     if not ROUTE_EARLY:
         nisa.nc_matmul(ps_lg, cs["ones1"], cs["nud"], accumulate=False)
         for h1 in range(H1):
             nisa.nc_matmul(ps_lg, xT[:, h1, 0:T], rw[:, h1, :], accumulate=True)
     ids, affs = route_slots(ps_lg, cs, T, E, NS,
                             aff_scale=fp8_aff_factor(fp8_gu_scale, fp8_dn_scale, SILU_EXP) if FP8 else None,
-                            lg_scale=rcol)
+                            lg_scale=rcol, chunks=chunks)
     xq = fp8_stationary_x(xT, H1, 2 * T, w_all.dtype) if DR else None
     if COL:
         # SS[32c + r, 2I j + n] = scale row n of slot 4j + c (r < 2T), the gate/up output layout: the one-hot slot
@@ -544,10 +586,17 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
 
     # the down output of every tile accumulates in one PSUM bank, [32q + aT + t, j] = token t, column
     # 1024a + 512(q % 2) + j: PE column tile q takes the slots of parity q // 2, 512 columns of both down halves
-    acc = nl.ndarray((P, OCH), dtype=nl.float32, buffer=nl.psum)
+    if WD:
+        # wide: [32q + t, ch, j] = token t0 + t of chunk ch, column 512q + j (q = 2a + b: down half a, 512-column
+        # block b of it); gate/up [32c + t, ch, ...] per chunk; transposes [r, ch, j, a, 32c + t]
+        acc = nl.ndarray((P, NCH, OCH), dtype=nl.float32, buffer=nl.psum)
+        ps_g = [nl.ndarray((P, NCH, TJ * W), dtype=nl.float32, buffer=nl.psum) for _ in range(2)]
+        ps_t = [nl.ndarray((W, NCH, TJ, 2, P), dtype=nl.bfloat16, buffer=nl.psum) for _ in range(2)]
+    else:
+        acc = nl.ndarray((P, OCH), dtype=nl.float32, buffer=nl.psum)
+        ps_g = [nl.ndarray((P, TJ * W), dtype=nl.float32, buffer=nl.psum) for _ in range(2)]
+        ps_t = [nl.ndarray((W, TJ, P), dtype=nl.bfloat16, buffer=nl.psum) for _ in range(2)]
     nisa.memset(acc, 0.0, engine=nisa.engine.vector)
-    ps_g = [nl.ndarray((P, TJ * W), dtype=nl.float32, buffer=nl.psum) for _ in range(2)]
-    ps_t = [nl.ndarray((W, TJ, P), dtype=nl.bfloat16, buffer=nl.psum) for _ in range(2)]
     NS4 = NS // CT
 
     def issue(wb, k0, ns, qmap=_QMAP, split=False):
@@ -582,6 +631,16 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
                                          offset=c * WC + 2 * i * W),
                                    perf_mode=nisa.matmul_perf_mode.double_row, accumulate=(i > 0 or c > 0))
             return
+        if WD:
+            for ch, (t0, tc) in enumerate(chunks):
+                for h1 in range(H1):
+                    for c in range(min(CT, ns)):
+                        nj = len(range(c, ns, CT))
+                        nisa.nc_matmul(ps[CW * c : CW * c + tc, ch, 0 : nj * W], xT[:, h1, t0 : t0 + tc],
+                                       wb.ap(pattern=[[wb.shape[1] * WC, P], [CT * WC, nj], [1, W]],
+                                             offset=c * WC + h1 * W),
+                                       tile_position=(0, CW * c), tile_size=(P, CW), accumulate=(h1 > 0))
+            return
         for h1 in range(H1):
             for c in range(min(CT, ns)):
                 nj = len(range(c, ns, CT))
@@ -589,7 +648,50 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
                                wb.ap(pattern=[[wb.shape[1] * WC, P], [CT * WC, nj], [1, W]], offset=c * WC + h1 * W),
                                tile_position=(0, CW * c), tile_size=(P, CW), accumulate=(h1 > 0))
 
+    def down_wide(wb, k0, ns, ps, pt):
+        nj = -(-ns // CT)
+        NS4A = NS // CT
+        for ch, (t0, tc) in enumerate(chunks):
+            o = ch * TJ * W
+            sg = nl.ndarray((P, nj, I), dtype=nl.float32, buffer=nl.sbuf)
+            gate = ps.ap(pattern=[[NCH * TJ * W, P], [W, nj], [1, I]], offset=o)
+            if SILU_EXP:
+                nisa.activation(dst=sg, op=nl.exp, data=gate, scale=-fp8_gu_scale if FP8 else -1.0)
+                nisa.tensor_scalar(dst=sg, data=sg, op0=nl.add, operand0=1.0)
+                nisa.reciprocal(dst=sg, data=sg)
+                nisa.tensor_tensor(dst=sg, data1=sg, data2=gate, op=nl.multiply)
+            elif FP8:
+                nisa.activation(dst=sg, op=nl.silu, data=gate, scale=fp8_gu_scale)
+            else:
+                nisa.activation(dst=sg, op=nl.silu, data=gate)
+            nisa.tensor_tensor(dst=sg, data1=sg, data2=ps.ap(pattern=[[NCH * TJ * W, P], [W, nj], [1, I]],
+                                                              offset=o + I), op=nl.multiply)
+            # h2[32c + t, j, a, :] = [h, 0] (a = 0) or [0, h] (a = 1), h = silu(g) * u * aff of token t0 + t
+            h2 = nl.ndarray((P, nj, 2, W), dtype=nl.bfloat16, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=h2.ap(pattern=[[nj * 4 * I, P], [4 * I, nj], [I, 4], [1, I]], offset=0),
+                               data1=sg.ap(pattern=[[nj * I, P], [I, nj], [0, 4], [1, I]], offset=0),
+                               data2=tb["affs"].ap(pattern=[[NCH * NS4A * 4, P], [4, nj], [1, 4], [0, I]],
+                                                   offset=(ch * NS4A + k0 // CT) * 4),
+                               op=nl.multiply)
+            for j in range(nj):
+                for a in range(2):
+                    nisa.nc_transpose(dst=pt[:, ch, j, a, :], data=h2[:, j, a, :])
+            hT = nl.ndarray((W, nj, 2, P), dtype=nl.bfloat16, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=hT, src=pt[:, ch, 0:nj])
+            for k in range(ns):
+                c, j = k % CT, k // CT
+                for a in range(2):
+                    for b in range(2):
+                        q = 2 * a + b
+                        col = (GU // 2 if MIX else GU) + b * OCH
+                        wd = wb.view(nl.bfloat16) if MIX else wb
+                        nisa.nc_matmul(acc[CW * q : CW * q + tc, ch, :], hT[:, j, a, CW * c : CW * c + tc],
+                                       wd[0:W, k, col : col + OCH], tile_position=(0, CW * q), tile_size=(P, CW),
+                                       accumulate=True)
+
     def down(wb, k0, ns, ps, pt):
+        if WD:
+            return down_wide(wb, k0, ns, ps, pt)
         nj = -(-ns // CT)
         # h = silu(g) * u * aff [128, j, 2I] bf16: row 32c + t (t < T) has h of token t at columns 0:I, row
         # 32c + T + t at columns I:2I, zeros elsewhere, so the transposed rows 32c .. 32c + 2T are a block-diagonal
@@ -663,6 +765,32 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
             issue(obufs[t % NOB], *ovf[t + NOB], qmap=_OQ)
 
     out = nl.ndarray((T, H), dtype=x.dtype if OUT_BF16 else nl.float32, buffer=nl.shared_hbm)
+    if WD:
+        kernel_assert(not OUT_BF16, "QWEN3_VL_LOWC_WIDE: fp32 output only")
+
+        def store_w(src, a):  # src rows 32b + t (down half a) -> out[t0 + t, 1024a + 512b + j]
+            for ch, (t0, tc) in enumerate(chunks):
+                for b in range(2):
+                    nisa.dma_copy(dst=out[t0 : t0 + tc, (2 * a + b) * OCH : (2 * a + b + 1) * OCH],
+                                  src=src[CW * b : CW * b + tc, ch, :], dge_mode=nisa.dge_mode.hwdge,
+                                  engine=nisa.engine.sync)
+
+        if nc == 1:
+            for a in range(2):
+                half = nl.ndarray((HP, NCH, OCH), dtype=nl.float32, buffer=nl.sbuf)
+                nisa.tensor_copy(dst=half, src=acc[HP * a : HP * a + HP], engine=nisa.engine.scalar)
+                store_w(half, a)
+            return out
+        # LNC2: core s keeps down half s (rows 64s .. 64s + 64) and adds the other core's partial of it
+        mine = nl.ndarray((HP, NCH, OCH), dtype=nl.float32, buffer=nl.sbuf)
+        oth = nl.ndarray((HP, NCH, OCH), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=oth, src=acc[HP * (1 - s) : HP * (1 - s) + HP], engine=nisa.engine.scalar)
+        nisa.tensor_copy(dst=mine, src=acc[HP * s : HP * s + HP], engine=nisa.engine.scalar)
+        recv = nl.ndarray((HP, NCH, OCH), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.sendrecv(src=oth, dst=recv, send_to_rank=1 - s, recv_from_rank=1 - s, pipe_id=0)
+        nisa.tensor_tensor(dst=mine, data1=mine, data2=recv, op=nl.add)
+        store_w(mine, s)
+        return out
     # the two slot parities: rows 64 .. 128 moved onto 0 .. 64 and added -> [32b + aT + t, j] = token t, column
     # 1024a + 512b + j
     hi = nl.ndarray((HP, OCH), dtype=nl.float32, buffer=nl.sbuf)
