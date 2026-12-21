@@ -239,7 +239,8 @@ def _head_patches(mod):
 
         out["load_token_indices_dynamic_block"] = load_token_indices_dynamic_block
         out["load_dynamic_block_expert"] = load_dynamic_block_expert
-    if _env(HYBRID_OWN_ROWS_ENV) == "1":
+    # the 128-token module's blocks need every row's affinity on both cores (they split H, not rows)
+    if _env(HYBRID_OWN_ROWS_ENV) == "1" and not hasattr(mod, "_b128_prefetched"):
         def load_old_block(output, token_indices, NUM_TILES, dtype, skip_dma=mod.SkipMode(), shard_id=None,
                            token_indices_offset=0):
             mod.kernel_assert(shard_id is None and token_indices_offset == 0 and NUM_TILES == 2,
