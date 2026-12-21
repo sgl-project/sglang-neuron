@@ -178,17 +178,37 @@ def _moe_hybrid_call(conditions, hidden_states, expert_affinities_masked, gate_u
     )
 
 
-# SGLANG_NEURON_MOE_HYBRID_B128=1 (opt-in, default off): the hybrid kernel on 128-token blocks (ops/moe/bwmm_b128): an
+# SGLANG_NEURON_MOE_HYBRID_B128 (opt-in, default off): 1 = the hybrid kernel on 128-token blocks (ops/moe/bwmm_b128): an
 # expert's block of a 1024 / 2048 prefill holds ~30-80 tokens, and the tensor engine streams a 256-token block's padding
-# columns in every matmul and transpose. Bit-identical output.
+# columns in every matmul and transpose; 2 = the same blocks with the loop rotated, so each block's inputs load while
+# the block before it computes (bwmm_b128.hybrid_b128_pipelined). Both bit-identical.
 HYBRID_B128_ENV = "SGLANG_NEURON_MOE_HYBRID_B128"
 
 
-def hybrid_block() -> int:
-    """The hybrid kernel's block of this process: 128 under SGLANG_NEURON_MOE_HYBRID_B128=1, else HYBRID_BLOCK."""
+def hybrid_b128_mode() -> int:
     import os
 
-    return 128 if os.environ.get(HYBRID_B128_ENV, "0") == "1" else HYBRID_BLOCK
+    mode = os.environ.get(HYBRID_B128_ENV, "0") or "0"
+    if mode not in ("0", "1", "2"):
+        raise ValueError(f"{HYBRID_B128_ENV}={mode!r}: set 0, 1 or 2")
+    return int(mode)
+
+
+def hybrid_block() -> int:
+    """The hybrid kernel's block of this process: 128 under SGLANG_NEURON_MOE_HYBRID_B128, else HYBRID_BLOCK."""
+    return 128 if hybrid_b128_mode() else HYBRID_BLOCK
+
+
+@nki.jit(mode="trace")
+def _moe_hybrid_b128_pipelined(conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight,
+                               down_proj_weight, token_position_to_id, block_to_expert):
+    from sglang_neuron.ops.moe import bwmm_b128
+
+    mod = bwmm_b128.module()
+    with hybrid_weight_hwdge(mod):
+        return mod.hybrid_b128_pipelined(conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight,
+                                         down_proj_weight, token_position_to_id, block_to_expert,
+                                         skip_dma=SkipMode(skip_token=True, skip_weight=False))
 
 
 @nki.jit(mode="trace")
@@ -222,7 +242,14 @@ def moe_experts_hybrid(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affinit
     _check_validated(tokens, gate_up.shape[-1])
     # [N + 1]: the loop runs to the count of filled blocks; the last entry stays 0
     conditions = torch.cat([conditions, conditions.new_zeros(1)])
-    out = wrap_nki(_moe_hybrid_b128 if block == 128 else _moe_hybrid_bf16)[get_logical_nc_config()](
+    kernel = _moe_hybrid_b128 if block == 128 else _moe_hybrid_bf16
+    if hybrid_b128_mode() == 2:
+        # one more block for the last block's prefetch: empty, and every block's expert a valid one
+        kernel = _moe_hybrid_b128_pipelined
+        token_position_to_id = torch.cat([token_position_to_id, token_position_to_id.new_full((block,), -1)])
+        block_to_expert = torch.cat([block_to_expert, block_to_expert.new_zeros(1)]).clamp(max=gate_up.shape[0] - 1)
+        conditions = torch.cat([conditions, conditions.new_zeros(1)])
+    out = wrap_nki(kernel)[get_logical_nc_config()](
         conditions, hidden, affinities.to(hidden.dtype).reshape(-1, 1), gate_up, down, token_position_to_id,
         block_to_expert.reshape(-1, 1))
     return out[:, 0] if out.dim() == 3 else out
