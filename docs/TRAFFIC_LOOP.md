@@ -1610,3 +1610,30 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
     positions [B, S]. Measure the whole verify step at 6 x 2 rows.
   - Add the EAGLE-3 worker under the plugin's seam, with the greedy-identical gate in serving.
   - Add grammar masks for the draft position (forced tool calls).
+
+### 2026-12-21: time between decode steps on the split decode server: closed (device idle ~8 us a step)
+
+- Question: the split decode server runs 124.4 / 159 / 266 tok/s a stream at 13 / 6 / 1 streams (8.04 / 6.29 / 3.76
+  ms a token), against device decode steps measured earlier at ~7.5 / ~5.8 / ~3.4 ms. Is ~0.4-0.5 ms a step idle
+  device time between steps (scheduling, output handling, launch, input upload)? Kill line: device idle under 0.3 ms
+  a step at 13 streams.
+- Layout: one pod on -95 (q3vl-dgap, 8 devices), prefill on cores 0-15, decode on 16-31, nixl, plugin balancer in
+  front; customer config, plugin vision (code = bb02192), qwen3-vl aef619c, cold node (weights and compile from
+  scratch, ~25 min). Two decode runs: host trace on rank 0 with spans on the split-decode loop (decode queue,
+  batch selection, request intake, sample launch); then the same plus the runtime's system profile on rank 0.
+- Speed unchanged by either trace: 266.0 / 158.9 / 124.3 and 265.5 / 159.1 / 124.3 tok/s at 1 / 6 / 13 streams.
+  Image gate 3 cold runs identical (65 tokens, the same answer as 1P1D); 4 greedy text answers as before.
+- Device (system trace, 8.13 s of the 13-stream level and its tail, both physical cores of rank 0): busy 99.66%.
+  13-row program: 926 runs, 8.040 ms each (median), gap to the next run 6-7 us median, 8-9 us mean. 6-row program
+  6.29 ms, 1-row program 3.75 ms, each 6-8 us gap median; the only larger gaps (1.5-2.5 ms, a few dozen) are the
+  batch-size changes as streams finish.
+- Host (13 rows, mean ms a step, the parts add up to 7.92 of the 7.99 ms period): the result 5.38, of which waiting
+  for the device 5.02 and streaming 0.17; the launch 2.10 (submit 0.70, input build the rest); batch selection
+  0.25; request intake 0.12; decode queue 0.07. No step of 1025 had a wait under 50 us; at 1 row 16 of 2044 did.
+  All host work runs while the device computes the previous step.
+- Reading: the step is device time. The 13-row customer-config program takes 8.04 ms on the device; the 7.5 ms
+  figure was the greedy sampler on an older build, so the extra ~0.5 ms is inside the program (the topk_topp
+  sampler and the grammar-on graph, by the 1-row sampler result; not split here). Idle between steps is ~0.008 ms
+  at 13 rows, 1/40 of the kill line; nothing on the host is worth moving.
+- **Closed**, nothing built. Next lever for this gap is the sampler inside the decode program (13-row topk_topp
+  cost). Logs and scripts in /tmp/trf/joblogs/q3vl-dgap*.
