@@ -88,11 +88,15 @@ def _spec_algo_class():
     return NeuronEagle3SpecAlgo
 
 
-def placeholder_draft_input():
+def placeholder_draft_input(n: int = 0):
+    """The step's draft input for SGLang's bookkeeping: the drafts live on the device. Under the overlap schedule SGLang
+    relays its ``bonus_tokens`` to the next step (FutureMap.stash), which reads none of them: n zeros."""
     from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
     from sglang.srt.speculative.eagle_info import EagleDraftInput
 
-    return EagleDraftInput(capture_hidden_mode=CaptureHiddenMode.NULL)
+    draft = EagleDraftInput(capture_hidden_mode=CaptureHiddenMode.NULL)
+    draft.bonus_tokens = torch.zeros(n, dtype=torch.int64)
+    return draft
 
 
 def register() -> None:
@@ -212,7 +216,7 @@ def worker_class():
                     raise ValueError(f"{ALGORITHM} stage 1 serves requests without a grammar")
                 eagle3.PREFILL_NEXT[int(req.kv.req_pool_idx)] = next_ids_of(req, int(start), int(n), self.vocab)
             result = self._target_worker.forward_batch_generation(batch)
-            result.next_draft_input = placeholder_draft_input()
+            result.next_draft_input = placeholder_draft_input(len(batch.reqs))
             result.new_seq_lens = batch.seq_lens
             return result
 
@@ -252,7 +256,7 @@ def worker_class():
             # the host's lengths lag the device's by the step in flight; publish them without waiting for it
             res = GenerationBatchResult(
                 logits_output=logits_output, next_token_ids=None, accept_lens=None,
-                next_draft_input=placeholder_draft_input(), speculative_num_draft_tokens=self.k + 1,
+                next_draft_input=placeholder_draft_input(len(rows)), speculative_num_draft_tokens=self.k + 1,
                 new_seq_lens=torch.tensor(lens, dtype=torch.int64), can_run_cuda_graph=True)
             t3 = time.perf_counter()
             clock.add("inputs", (t1 - t0) * 1e3)
