@@ -122,6 +122,15 @@ WIDE_MAX = 2 * CW
 # 1: default PE order, two loops a later tile; 2: one loop a later tile; 3: the main tiles as today, all overflow tiles in
 # one loop
 DYN_MODE = int(os.environ.get("QWEN3_VL_LOWC_DYN", "0"))
+# QWEN3_VL_LOWC_XCH26=1: the LNC2 exchange sends only the rows of the other core's down half (2 x T rows, two
+# sendrecvs of one 32-row block's T rows), not all 64 rows of the folded partial; the same adds on the rows stored
+XCH26 = os.environ.get("QWEN3_VL_LOWC_XCH26", "0") == "1"
+# QWEN3_VL_LOWC_RWQ=a: the router weight load on the Scalar hardware queue (default s, Sync: behind the x load's wait)
+_RWQ = os.environ.get("QWEN3_VL_LOWC_RWQ", "s")
+# QWEN3_VL_LOWC_AFFQ=p: the affinity chain's SBUF-only ops (max scale, pick-weighted sum, reciprocal, renormalise) on
+# GpSimd, off Vector, which carries the slot-id chain the weight loads wait for (default: Vector)
+_AFFQ = os.environ.get("QWEN3_VL_LOWC_AFFQ", "")
+_AFF_KW = {"engine": nisa.engine.gpsimd} if _AFFQ == "p" else {}
 DYN = DYN_MODE > 0
 
 
@@ -402,20 +411,20 @@ def route_slots(lg, c, T, E, NS, aff_scale=None, lg_scale=None, chunks=None):
     nmx = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
     ex = nl.ndarray((T, E), dtype=nl.float32, buffer=nl.sbuf)
     if lg_scale is None:
-        nisa.tensor_scalar(dst=nmx, data=top8[:, 0:1], op0=nl.multiply, operand0=-1.0)
+        nisa.tensor_scalar(dst=nmx, data=top8[:, 0:1], op0=nl.multiply, operand0=-1.0, **_AFF_KW)
         nisa.activation(dst=ex, op=nl.exp, data=lg, bias=nmx)
     else:
         # unscaled logits (QWEN3_VL_LOWC_ROUTE_EARLY): exp(rstd * l - rstd * max)
         nisa.tensor_scalar(dst=nmx, data=top8[:, 0:1], op0=nl.multiply, operand0=lg_scale, op1=nl.multiply,
-                           operand1=-1.0)
+                           operand1=-1.0, **_AFF_KW)
         nisa.activation(dst=ex, op=nl.exp, data=lg, bias=nmx, scale=lg_scale)
     sel = nl.ndarray((T, E), dtype=nl.float32, buffer=nl.sbuf)
     ksum = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.scalar_tensor_tensor(dst=sel, data=msk, op0=nl.multiply, operand0=1.0, op1=nl.multiply, operand1=ex,
-                              reduce_op=nl.add, reduce_res=ksum)
+                              reduce_op=nl.add, reduce_res=ksum, **_AFF_KW)
     rk = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.reciprocal(dst=rk, data=ksum)
-    nisa.tensor_scalar(dst=sel, data=sel, op0=nl.multiply, operand0=rk)
+    nisa.reciprocal(dst=rk, data=ksum, **_AFF_KW)
+    nisa.tensor_scalar(dst=sel, data=sel, op0=nl.multiply, operand0=rk, **_AFF_KW)
     tp = nl.ndarray((E, T), dtype=nl.float32, buffer=nl.psum)
     nisa.nc_transpose(dst=tp, data=sel)
     if chunks is not None:
@@ -513,7 +522,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     bufs = [nl.ndarray((P, TMAX, WC), dtype=w_all.dtype, buffer=nl.sbuf) for _ in range(NBUF)]
     rw = nl.ndarray((P, H1, E), dtype=router_w.dtype, buffer=nl.sbuf)  # rw[p, h1] = router_w[h1 * 128 + p]
     nisa.dma_copy(dst=rw, src=router_w.ap(pattern=[[E, P], [P * E, H1], [1, E]], offset=0),
-                  dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+                  dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar if _RWQ == "a" else nisa.engine.sync)
     cs = route_consts(T, E, NS, nc, s, wide=WD)
     if COL:
         # every expert's scale row (partition = expert), and the constants that spread the slots' rows (no inputs)
@@ -928,7 +937,15 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         return out if xo is None else (out, xo)
     # LNC2: core s keeps down half s and adds the other core's partial of it
     recv = nl.ndarray((HP, OCH), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.sendrecv(src=accs[0:HP], dst=recv, send_to_rank=1 - s, recv_from_rank=1 - s, pipe_id=0)
+    if XCH26:
+        # rows 32b + aT + t hold down half a: send this core's partial of half 1 - s, receive the other's of half s
+        # (the same row numbers on the two cores); the rows not received are added but not stored
+        for b in range(2):
+            nisa.sendrecv(src=accs[CW * b + (1 - s) * T : CW * b + (1 - s) * T + T],
+                          dst=recv[CW * b + s * T : CW * b + s * T + T], send_to_rank=1 - s, recv_from_rank=1 - s,
+                          pipe_id=0)
+    else:
+        nisa.sendrecv(src=accs[0:HP], dst=recv, send_to_rank=1 - s, recv_from_rank=1 - s, pipe_id=0)
     nisa.tensor_tensor(dst=accs, data1=accs, data2=recv, op=nl.add)  # (both halves: ops start at 32-aligned rows)
     store(s)
     return out if xo is None else (out, xo)
