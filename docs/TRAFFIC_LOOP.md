@@ -1540,3 +1540,73 @@ QKV_SB2SB. Tested alone, kill line 6.25 us a layer against a 75 us control.
 - **Confirmed**: forced tool call first token -10 to -11 ms at 1 / 6 / 13 streams, gates identical. Merged into vision
   (408d118), both flags default off; the qwen3-vl job lists them, commented, under its split-serving settings.
   Logs in /tmp/trf/joblogs/q3vl-pdt-tool-*, q3vl-pdt-gbench.log, q3vl-pdt-gate13.log.
+
+### 2026-12-21: speculative decoding, first build pieces: the draft head and the verify attention pass their kill lines
+
+- Plan from the section above, smallest killer first: the draft head at TP16, then the verify rows, acceptance under
+  the customer's sampler, and an estimate for the expert kernel above 16 rows. Tools on fork branch
+  q3vl-spec-eagle3 f6c69b1 (tools/spec). Plugin bb02192, serving switches; pods q3vl-spec-dev (4 devices, -22) and
+  q3vl-spec-cpu (CPU only, -95). Logs in /tmp/trf/joblogs/q3vl-spec-dev.log and q3vl-spec-sim*.
+- Draft head at TP16, measured (draft_head_tp16.py, 16 ranks, k chained steps in one graph, plain torch):
+  - Each step has 2 all-reduces and an argmax all-gather.
+  - 0.18 / 0.22 / 0.28 ms a step at 1 / 6 / 13 rows. Kill line 0.4 ms at 6 rows: **passes**.
+  - One rank's share alone takes 0.27 ms, of which attention is 0.13. The NKI decode attention would take ~0.04,
+    so ~0.1 ms more is still there to take.
+- Verify attention, measured: the served decode attention kernel (attention_decode_paged) with S new tokens per
+  request, causal among them (attn_verify_bench.py). Microseconds a layer on one rank:
+  - S = 1 (decode): rows 1 / 2 / 4 / 6 / 12 / 13: 17.4 / 19.1 / 35.4 / 37.0 / 51.1 / 54.4.
+  - S = 2: 1 / 6 / 13 requests: 18.7 / 39.0 / 63.2.
+  - S = 3: 1 / 6 / 13 requests: 22.1 / 40.3 / 65.0.
+  - S = 4: 1 / 13 requests: 30.6 / 60.9.
+  - So 6 requests x 2 rows cost 39.0 against 54.4 for the 13-row decode: 0.74 ms less a step. Attention reads each
+    request's history once, whatever S is.
+  - Gate: with 6 requests x 2 tokens, both tokens' outputs are bit-identical to two 1-token decodes in a row (the
+    second after the first's K/V write).
+  - The decode experts kernel (moe_lowc, fp8) at 12 rows, each of 6 tokens twice, is bit-identical row for row to
+    6 rows (moe_rowid_check.py). Norms, all-reduces, the LM head and the sampler work row by row. So a verify step
+    returns the decode's logits for the same graph inputs. The greedy-identical gate in serving still waits for the
+    worker.
+- Verify step at 6 streams x 2 rows, estimated from these parts: the 13-row step 8.06 ms minus 0.74 ms of attention
+  is ~7.3 ms. Kill line 8.06: **passes** (not measured as a whole graph).
+- Acceptance under topk_topp, measured (spec_sample_sim.py): the full speculative loop on CPU, with HF bf16 target
+  and KV cache. The AngelSlim EAGLE-3 chain draft runs from the verify's features, with rejection sampling at
+  temperature 0.7, top_k 20, top_p 0.8, seeded. 12 chat + 12 tool-call prompts; 4492 + 4806 sampled tokens.
+  - Tokens a verify step at k = 1 / 2 / 3 / 4: chat 1.51 / 1.76 / 1.88 / 1.95; tool calls 1.57 / 1.86 / 2.01 / 2.08.
+  - That is the same as greedy: this sampler is peaked.
+  - The same loop at temperature 0 gives 1.52-1.56 / 1.81-1.88 / 1.93-2.07 on 2 chat prompts, which matches the
+    teacher-forced numbers.
+- Estimate per stream with these parts (tool calls, chat in parentheses):
+  - 1 stream, k = 2: 3-row step ~4.95 ms minus 0.24 of attention, plus 2 draft steps 0.36 = ~5.07 ms: **367 (347)
+    tok/s** against 266.
+  - 6 streams, k = 1: 7.32 + 0.22 = 7.54 ms: **208 (200) tok/s**, +31% (+27%) over 158.3.
+  - 13 streams: k = 1 puts 26 rows over the expert kernel's 16-row cap, onto moe_block_tkg (26 rows 18.65 ms
+    measured): about -35%.
+- Expert kernel (moe_lowc_bf16) above 16 rows, estimated, not built:
+  - What it takes:
+    - The cap is the kernel's column layout: T <= CW / 2 = 16, the two down halves in one 32-column PE tile.
+    - Extend it by running the tokens as groups of 16 over each expert's weights, loaded once.
+    - The down projection's PSUM accumulation ([2048 columns x T] in fp32, 64*T bytes a partition) fits up to
+      T = 256.
+    - Routing masks and affinities grow with T. Gates: rows bit-identical to the 16-row path, and the accuracy
+      check of moe_decode_bench.
+    - About 2-4 days with compile and gates.
+  - Cost model: the kernel is bound by expert weight loads, about 2.69 ms a step for ~71 distinct experts at 13 rows.
+    - The distinct experts at 26 / 32 / 39 / 52 / 64 rows are ~104 / 112 / 118 / 124 / 126 of 128.
+    - So experts cost ~3.9 / 4.2 / 4.5 / 4.7 / 4.8 ms a step.
+  - Rest of the step above the 13-row 8.06 ms:
+    - Verify attention: +0.42 / +0.51 / +0.31 ms at 2 / 3 / 4 rows a stream.
+    - All-reduces of [26-52, 2048], extrapolated from the size sweep: +0.55 / +0.9 / +1.3 ms.
+    - The sampler: +0.15 / +0.25 / +0.35 ms.
+  - Verify step at 13 streams: k = 1 ~10.4 ms, k = 2 ~11.5, k = 3 ~12.0. With the draft (0.28 ms a step):
+    - k = 1: 147 (141) tok/s, +18% (+14%).
+    - k = 2: 154 (145), +24% (+17%).
+    - k = 3: 156 (146), +26% (+18%).
+    - Against 124.1. Over the +15% line on tool calls; chat sits at the line at k = 1.
+  - Without speculation it gains nothing: 13 rows already fit under 16.
+- **Both kill pieces pass.** Speculation now clears at 1 and 6 streams by estimate from measured parts. At 13
+  streams it clears only with the expert kernel extended past 16 rows (estimate).
+- Next, in order:
+  - Wire S tokens a request into the Qwen3-VL decode graph: the attention call's x [B, S, H] and inputs, slots and
+    positions [B, S]. Measure the whole verify step at 6 x 2 rows.
+  - Add the EAGLE-3 worker under the plugin's seam, with the greedy-identical gate in serving.
+  - Add grammar masks for the draft position (forced tool calls).
