@@ -4100,3 +4100,27 @@ How it works:
 - The prefill needs `--watchdog-timeout 3600` when it compiles on its first request.
 
 Logs are in /tmp/trf/joblogs/q3vl-spec-pd-n95.
+
+### 2026-12-22: two attention levers on top of the speculative verify stack, refuted in the 26-row serving profile
+
+- Base: the stack merged as vision 901e69b (IOTA_EARLY, SMALL_ACT, wide OUT_BF16, LOWC_RESID with RESID_MAX=64).
+  13-stream speculative profile, rank 0, medians over 48 layers. Stack alone (node 9): attention 67.6 us a layer,
+  experts 70.7, all-reduces 14.3 + 13.6.
+- QKV weight loads on the Scalar queue (QWEN3_VL_MOE_ATTN_QKV_WQ=a, fork q3vl-att26-qkvq e958348), node 9:
+  - The flag took effect: one QKV weight load a layer moved from Sync to Scalar.
+  - Attention 67.7 / 67.4 us a layer. The QKV matmul still starts at 22.7 us into the segment, the same as without
+    the flag. So the weights were not what held it.
+  - Gates: image identical, greedy repeat identical, constrained 10/13 against the first control (the same summary
+    near-tie).
+  - **Refuted, no gain.** Its plain 13-row bench gain (-4.2 us, ~2.5% of the step) is under the line, so the plain pair
+    was not run.
+- K gather split 8 + 5 (QWEN3_VL_MOE_ATTN_KGAT=split, fork q3vl-kgat bb72c8d), node 22, which three other pods
+  shared (load 35-65):
+  - The flag was active (13-row gather logged as 8- and 4-row calls).
+  - Attention 65.9 / 66.0 us a layer (-1.7). Experts 71.0 / 71.3 and all-reduces 14.7 + 14.1, both slightly worse
+    on the busier node. Net about -1 us a layer, under 1% of the step.
+  - The bench's 83.5 -> 74.7 us at 26 rows does not carry over to serving. Gates: constrained 10/13 against the
+    first control.
+  - **Refuted under 1%.** No timed pair was run. Nothing merged.
+- Logs: /tmp/trf/joblogs/q3vl-v32-logs (n9/, n22/). Profiles: /cache/profile/v32_wq0_*.tar on node 9 and
+  v32_kg0_*.tar on node 22.
