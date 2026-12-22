@@ -3708,3 +3708,47 @@ Against the targets: 285 tok/s is met at 1 stream for chat and image (389 on the
 met for tool calls at 1 stream (219), or at 6 and 13 streams for any kind.
 
 Logs: /tmp/trf/joblogs/q3vl-spec-e3a-cb, q3vl-spec-pd-spec and q3vl-spec-final-*.
+
+### 2026-12-22: prefill attention without the dynamic loops on a fresh prefill (SGLANG_NEURON_PREFILL_ATTN_FRESH, fork q3vl-pfatt-skip a27e03b, not merged)
+
+- One rank's attention (TP16: 2 query heads, 1 KV head), 8 layers chained, node 72 (another session's training job on
+  it; load average 90-170 while timing, 400-1700 during the first profile).
+- Why the flash kernel is ~12x over its ceiling (profile of the stock kernel at 1024 and 2048, no prior):
+  - the real attention work is small: QK, softmax and PV ~15 us a layer at 1024;
+  - the kernel's five dynamic loops (partial prior, active, stats reload, full-prior accumulate, final), their register
+    loads and the prior's scalar maths each put a barrier across all five engines and both cores. That is 69
+    barriers a layer at 2048, 82 us of waiting, including a ~36 us drain at entry and ~13 us after the active segment;
+  - at 1024 the K load also runs one block at a time (DMA, PE transpose, copy; ~2.3 us a block, 8 blocks), since the
+    DMA-transpose path needs a multiple of 16 blocks.
+- Build (plugin copy of nkilib's segmented kernel, sglang_neuron/nki/segattn, selected at import by the flag):
+  - the active segment runs first as straight-line code, not inside a loop;
+  - every prior region sits inside one loop that runs once when a prior exists, with their trip counts loaded
+    inside it. A fresh prefill pays one loop, not five;
+  - every head is normalized once after that loop, from the running output and sum the last region left;
+  - the 512 and 1024-bucket K load gathers 16 blocks with one DMA transpose and keeps the real ones. The extra slots
+    index page 0. A first form read the block table past its end and gave NaN at a 512 bucket near the table's end;
+    fixed.
+- Byte-equal to the stock kernel for 27 of 27 cases (buckets 512 / 1024 / 2048, prior 0, partial, full, full plus
+  partial, two full, and up to the table's end), and on both 8-layer chains.
+- Microbench, per layer (two rounds each, interleaved):
+
+  | bucket | stock | fresh | per prefill (48 layers) |
+  |---|---|---|---|
+  | 1024 (moderation) | 205.3-206.0 us | 152.2-152.7 | -2.5 ms |
+  | 2048 (chat, image) | 288.9-290.5 | 243.0-244.2 | -2.2 ms |
+
+  - Steps on the way, at 2048: the active segment out of its loop -13 us; prior regions in one loop -41; normalize
+    after the loop -45. Floor with no prior code at all: -61. The 1024 K gather adds -10 at 1024.
+  - Moving Q and the block table off the kernel's private copies: 0.
+  - 1-layer graphs are host-bound: 232 -> 196 and 329 -> 282 us in one round, the second round noisy.
+- Passes the 2 ms kill line in the microbench (chat bucket -2.2 ms on the rank measured).
+- End to end, not finished. Control on node 72 (customer settings, SGLANG_NEURON_MOE_BLOCK_MAP=1, 12 requests a
+  kind): chat 72.0 ms, moderation 54.4, image 78.3 at 1 stream; image gate and cached prefix identical. The
+  candidate server was still warming when the node was handed back to the training session; it has no numbers.
+  Not merged; the A/B (control, candidate, control, candidate, with the gates) is the next step.
+- A cost to watch: with a partial prior (most prefix-cache hits), the active segment is computed twice. The
+  partial-prior region recomputes it, so those prefills pay its compute again. That is ~25-50 us a layer by the
+  floor numbers; not measured.
+- Logs /tmp/trf/joblogs/q3vl-pfatt-logs (r1-r8 timing rounds, x*/y0/z1 exactness, pq*/seq* profile digests, b/ A/B
+  control); scripts /tmp/trf/joblogs/q3vl-pfatt-scripts (pfar_bench.py, seg_exact.py, rounds3.sh, pq_bar.py, ab.sh,
+  seq_ab.sh).
