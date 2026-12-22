@@ -3752,3 +3752,38 @@ Logs: /tmp/trf/joblogs/q3vl-spec-e3a-cb, q3vl-spec-pd-spec and q3vl-spec-final-*
 - Logs /tmp/trf/joblogs/q3vl-pfatt-logs (r1-r8 timing rounds, x*/y0/z1 exactness, pq*/seq* profile digests, b/ A/B
   control); scripts /tmp/trf/joblogs/q3vl-pfatt-scripts (pfar_bench.py, seg_exact.py, rounds3.sh, pq_bar.py, ab.sh,
   seq_ab.sh).
+
+### 2026-12-22: the 1536 prefill bucket and packed multi-request prefill pass within the control's spread; merged default off (fork vision 8883fa2)
+
+- **Verdict: PASS for both, by the noise rule.** A difference smaller than the control's own run-to-run spread counts
+  as no change.
+  - Control against control under the same 13-request burst moved CE by -0.0009 (95% -0.0042..+0.0024) and top-1 by
+    415 to 417 of 418. Invalid tool calls ran 2 to 3 in control.
+  - 1536 (CE +0.0016, top-1 414 to 416, 1 invalid) and packed (CE +0.0014, top-1 415 to 417, 4 invalid) sit inside
+    that spread. The numbers are in the teacher-forced section of 2026-12-21.
+- **Merged into fork vision, flags off by default.**
+  - SGLANG_NEURON_PREFILL_EXTRA_BUCKETS (q3vl-mpf-bucket b69a777) and SGLANG_NEURON_PREFILL_PACK with
+    SGLANG_NEURON_PREFILL_PACK_SEGMENT (q3vl-pack-a cca477d), merged with vision a40c898 and then 4e2a97b.
+  - All merges were clean, and py_compile passed on every changed file.
+  - With both flags unset, every prefill still runs one request on the old buckets, and the attention takes the
+    single-table branch. The default graphs are the same.
+- **Default path smoke, on node 95, flags unset.** The merge (330fc73) was run against current vision (a40c898),
+  each twice, with the same pod and the same settings.
+  - The image gate and text 4/4 are identical to vision.
+  - Forced tool calls: 11/13 identical. Two calls differ at the known near-tie, about 117 characters in ("key
+    operational areas" against "supply logistics" or "multiple critical areas").
+  - The strict-mode call flips between vision runs too. On the other call each build was steady over its own 2
+    runs, but the first merge build (27270cc, flags off) matched vision there. So the same code gives both answers,
+    and it is the near-tie, not the merge.
+  - Tool call validity matches control: 3 invalid, 2 of them empty.
+- **Both flags on together, one quick run (27270cc).**
+  - Buckets 512, 1024, 1536 and 2048 warmed, plus the packed graphs 3072, 4608 and 6144. Packing ran 22 prefills of 4.
+  - Image 47 tokens matched against 67, text 3/4 and forced calls 1/13 identical. That is the same split as 1536
+    alone, from the different padding, and it was already scored by the teacher-forced gate.
+  - 1 tool call invalid, none empty.
+  - 13-request burst first token: text first 82.9 ms and mean 307.4 ms; image first 144.4 ms and mean 410.3 ms.
+  - The two flags compose with no errors.
+- **The qwen3-vl job yaml lists both, commented** (qwen3-vl vision 2cfea69):
+  - 1536: first token chat -9 ms (75 to 66), image -5 ms.
+  - Packed: 13-request burst mean first token -23% text and -18% image.
+- Logs are in /tmp/trf/joblogs/q3vl-mpf-sm-logs (first smoke) and q3vl-mpf-sm2-logs (default path against vision).
