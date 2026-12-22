@@ -3546,3 +3546,70 @@ End to end, one normal 4-chip server (customer config), control and candidate st
   in the speculative worker first.
 - Logs: /tmp/trf/joblogs/q3vl-att13-logs (prof_c13, pqa/pqh/dmaq/semdep tables, bench13, bench2632, bench_s,
   ab_spec_ctl1). Scripts are in q3vl-att13-scripts.
+
+### 2026-12-22: split hand-off A/B: request broadcast over shared memory and a faster KV poll on the prefill (merged b86e7ba, f3e23a8, default off); each KV head once closed by estimate
+
+- Follows the 2026-12-21 first measurements above. The cold first decode step is unchanged here (see the end).
+- The local path's step was host-bound on SGLang's gloo request broadcast, 0.22-0.32 ms every loop iteration. The
+  normal server pays it too; a PD decode already uses the shared-memory message queue.
+- Normal server first, on the decode pod alone (-95, node load 35-50), control / flag / control / flag:
+  - SGLANG_NEURON_REQUEST_BROADCAST_SHM=1 (listed in env_registry, b86e7ba). Before that, a launch that set it was
+    refused.
+  - Receive on TP0 went from 0.216 to 0.089 ms an iteration.
+  - Moderation alone, 14 traced calls: 120.1, 120.4 / 117.0, 117.2 ms (-3.1).
+  - Moderation beside 12 chat: 213, 214 / 213, 213.
+  - Chat: 1 stream 300, 287 / 289, 300 tok/s; 13 streams 101.5 / 101.6.
+  - Gates against the first control: image 3 cold runs identical (67 tokens), text 4/4, constrained 13/13.
+- Split serving A/B. Prefill on -22 next to a training run (node load logged at each pass), decode on -95.
+  Plugin q3vl-pdkv-levers 052855c, full stack as above.
+  - Control: the prefill without the broadcast flag and with the 1 ms poll.
+  - Candidate: SGLANG_NEURON_REQUEST_BROADCAST_SHM=1 and SGLANG_NEURON_NIXL_AWAIT_POLL_US=100 on the prefill.
+  - Order control, candidate, control, candidate. Prefill node load 780 / 115-160 / 140-250 / 115-150.
+
+| | control 1 | candidate 1 | control 2 | candidate 2 |
+|---|---|---|---|---|
+| moderation alone, local path (14 traced, ms) | 128.7 | 118.4 | 126.5 | 118.8 |
+| local decode step (ms) | 3.75 | 3.33 | 3.69 | 3.33 |
+| moderation beside 12 chat (p50 ms) | 127 | 119 | 128 | 122 |
+| moderation, split path only (14 traced, ms) | 128.6 | 126.4 | 128.0 | 126.0 |
+| second token after first, split moderation (ms) | 10.5 | 9.7 | 10.3 | 9.9 |
+| second token after first, chat (ms) | 13.3 | 12.6 | 13.3 | 12.5 |
+| KV send to decode pop, chat / moderation (ms) | 8.6 / 5.0 | 7.3 / 5.0 | 7.95 / 5.05 | 6.75 / 4.45 |
+| chat first token, traced (ms) | 81.3 | 74.5 | 75.2 | 74.0 |
+| chat 1 stream / 13 streams (tok/s) | 297.8 / 123.9 | 298.2 / 124.2 | 298.7 / 124.0 | 298.3 / 124.3 |
+| forced tool calls 1 stream, greedy / topk_topp (tok/s) | 187 / 175 | 194 / 179 | 194 / 180 | 192 / 181 |
+
+- Gates: every pass against the first control.
+  - Image 3 cold runs identical (67 tokens).
+  - Text 4/4.
+  - Constrained 13/13.
+  - The 21 short answers that take the local path: 21/21.
+- **Confirmed:**
+  - The broadcast flag takes 8-10 ms off moderation on the local path and 6-8 ms beside 12 chat. The local decode step
+    is now device-bound at 3.33 ms, the decode server's step. That explains why the greedy tail "did not take effect"
+    there: it ran, but the host loop was the bound.
+  - The 100 us poll takes 0.6-1.2 ms off the hand-off and 0.6-0.8 ms off the second-token gap. That is under the 4 ms
+    line, merged opt-in as asked.
+  - The two flags were not separated on split serving.
+  - Merged default off: vision b86e7ba (broadcast listed) and f3e23a8 (poll knob). Both are in the job yaml,
+    commented.
+- Moderation on the full stack is now ~118-119 ms against the ~115 target.
+- Each KV head sent once: **closed by estimate**, the probe (SGLANG_NEURON_PD_KV_ONCE_PROBE, branch only) not run.
+  - Inputs: chat KV 480 MB, last prefill rank's Success 6.1-7.1 ms after the send, ~72 GB/s over the pod's 4 EFA
+    devices (ranks finish 4.0-6.9 ms after the send). Moderation is 240 MB in 3.4-3.9 ms.
+  - Head-once is 120 / 60 MB: ~1.7 / ~1.0 ms on the wire. Gross saving ~4.5 ms for chat, ~2.5 for moderation.
+  - The decode must then fan each head out to its 4 ranks over the device fabric. Qwen3-VL's decode attention has no
+    context-parallel path (the kernel's DCP), so the fan-out is a collective program on the decode. On the critical
+    path that costs its launch (input build ~1.3 + submit ~0.8 ms, measured for a decode step), a program-switch fence
+    each way (~0.2-0.3 ms) and the copy (~0.2 ms).
+  - Net: ~1.5-2 ms for chat and under 1 ms for moderation, under the 4 ms line.
+  - Only a fan-out fused into the first decode step (new programs for every batch bucket) could reach ~4 ms for chat,
+    and still not for moderation.
+- Cold first decode step: not changed.
+  - Measured parts: pop to first launch 0.7 ms; launch 2.1 ms before the device starts (input build 1.26 + submit 0.84,
+    hidden behind the previous step in steady state); the first step's device time +0.9 ms over a steady step.
+  - Taking these off needs the step built before the KV lands, while SGLang has not yet made the batch. That is a
+    scheduler change of ~2 ms at most, under the line. Closed by estimate.
+- Logs: /tmp/trf/joblogs/q3vl-pdkv-run_{pm,ps,pc}{C1,T1,C2,T2}(.txt), q3vl-pdkv-ab.log, q3vl-pdkv-normal (normal
+  A/B and gates), q3vl-pdkv-logs (pod tarballs). Scripts: q3vl-pdkv-scripts (start.sh, sab.sh, pass.sh, npass.sh,
+  gatepass.sh).
