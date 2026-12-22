@@ -27,7 +27,8 @@ import math
 import os
 
 # SGLANG_NEURON_PREFILL_ATTN_MODE (read at trace time): 0 = nkilib's region layout; 1 = the active segment (no partial
-# prior) runs as straight-line code, not inside a dynamic loop; 9 = only that (prior_tokens must be 0; a bench floor).
+# prior) runs as straight-line code, not inside a dynamic loop; 2 = 1 with every prior region inside one loop that
+# runs once when a prior exists; 9 = only the active segment (prior_tokens must be 0; a bench floor).
 _PFATT_MODE = int(os.environ.get("SGLANG_NEURON_PREFILL_ATTN_MODE", "0") or 0)
 
 import nki.isa as nisa
@@ -1465,7 +1466,7 @@ def fused_segmented_attention_impl_multihead(
             do_interleaved_normalize, norm_sum_recip, norm_o_batch, norm_o_tp, result, v_scale_sb, bs_offset, tp_out,
             head_dim, sb_p, num_grps, seqlen_q, num_d_tiles, d_tile_size_par_dim,
         )
-    if _PFATT_MODE != 9:
+    if _PFATT_MODE not in (2, 9) or is_kvp:
         nl.fori_loop(0, is_partial_reg, _mh_active_partial_prior)
 
     # Active segment with no partial prior (the common case).
@@ -1628,7 +1629,7 @@ def fused_segmented_attention_impl_multihead(
                     dst=bufs_list[h].exp_running_sum, src=sum_prev_hbm[h : h + 1].ap(pattern=sm_pat, offset=0)
                 )
 
-        if _PFATT_MODE != 9:
+        if _PFATT_MODE not in (2, 9) or is_kvp:
             nl.fori_loop(0, is_partial_reg2, _mh_reload_partial_stats)
 
     # Full prior segments, accumulated into the running output (section_idx=1).
@@ -1738,7 +1739,7 @@ def fused_segmented_attention_impl_multihead(
                 allow_vector_exp=allow_vector_exp,
             )
 
-    if _PFATT_MODE != 9:
+    if _PFATT_MODE not in (2, 9) or is_kvp:
         nl.fori_loop(0, num_prior_m1_reg, _mh_accumulate_prior_segment)
 
     # Final full-prior segment (runs iff num_full >= 1), also normalizes.
@@ -1812,11 +1813,28 @@ def fused_segmented_attention_impl_multihead(
                 allow_vector_exp=allow_vector_exp,
             )
 
-    if _PFATT_MODE != 9:
+    if _PFATT_MODE not in (2, 9) or is_kvp:
         nl.fori_loop(0, has_full_reg, _mh_final_prior_segment)
 
-    # Write each head's final running stats to HBM for the caller to normalize.
-    for h in range(num_heads):
+    if _PFATT_MODE == 2 and not is_kvp:
+        # Mode 2: every prior region inside one loop that runs once when a prior exists, so a fresh prefill pays one
+        # dynamic-loop barrier instead of four. The regions and their order are mode 0's.
+        has_prior_i32 = allocator.alloc_sbuf_tensor(shape=(1, 1), dtype=nl.int32)
+        nisa.tensor_scalar(dst=has_prior_i32, data=prior_tokens_sbuf, op0=nl.greater, operand0=0)
+        has_prior_reg = nisa.register_alloc()
+        nisa.register_load(dst=has_prior_reg, src=has_prior_i32)
+
+        def _mh_all_prior(_):
+            nl.fori_loop(0, is_partial_reg, _mh_active_partial_prior)
+            nl.fori_loop(0, is_partial_reg2, _mh_reload_partial_stats)
+            nl.fori_loop(0, num_prior_m1_reg, _mh_accumulate_prior_segment)
+            nl.fori_loop(0, has_full_reg, _mh_final_prior_segment)
+
+        nl.fori_loop(0, has_prior_reg, _mh_all_prior)
+
+    # Write each head's final running stats to HBM for the caller to normalize (only KVP reads them; mode 0 writes
+    # them always).
+    for h in range(num_heads if (_PFATT_MODE == 0 or is_kvp) else 0):
         nisa.dma_copy(dst=neg_max_prev_hbm[h : h + 1].ap(pattern=sm_pat, offset=0), src=bufs_list[h].mm1_running_max)
         nisa.dma_copy(dst=sum_prev_hbm[h : h + 1].ap(pattern=sm_pat, offset=0), src=bufs_list[h].exp_running_sum)
 
