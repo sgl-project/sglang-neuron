@@ -65,6 +65,16 @@ def grammar_drafts() -> bool:
     return os.environ.get(GRAMMAR_DRAFTS_ENV, "1") == "1"
 
 
+# QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT=1 (default 0): the host's TP ranks fill a grammar step's verify-row masks together,
+# request j by rank j % size, into one shared bitmask (grammar_rows.SharedGrammarRows.fill_groups); exact: each rank
+# fills the same rows the same way as SGLang's generate_token_bitmask, which rolls the grammar back after its drafts
+GRAMMAR_ROW_SPLIT_ENV = "QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT"
+
+
+def grammar_row_split() -> bool:
+    return os.environ.get(GRAMMAR_ROW_SPLIT_ENV, "0") == "1"
+
+
 def draft_dir() -> str:
     return os.environ.get(DRAFT_ENV, "")
 
