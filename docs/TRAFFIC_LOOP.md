@@ -3787,3 +3787,32 @@ Logs: /tmp/trf/joblogs/q3vl-spec-e3a-cb, q3vl-spec-pd-spec and q3vl-spec-final-*
   - 1536: first token chat -9 ms (75 to 66), image -5 ms.
   - Packed: 13-request burst mean first token -23% text and -18% image.
 - Logs are in /tmp/trf/joblogs/q3vl-mpf-sm-logs (first smoke) and q3vl-mpf-sm2-logs (default path against vision).
+
+### 2026-12-22: K cache read in fewer or smaller DMA transposes (QWEN3_VL_MOE_ATTN_KDMA_CAP, fork q3vl-kread-a 65e5bf1, not merged)
+
+- Why the K gather lands at ~60% of the DMA rate (from the 13-row serving tables and nkilib's source; the raw
+  profile stayed on -59):
+  - At the 2048 bucket, with the prior split over the two cores, each row is one fold of 128 sub-blocks of 8 tokens a
+    core. Each sub-block is a 2 KB read that lands as 16 bytes on each of 128 partitions (indirect DMA transpose on
+    software DGE).
+  - nkilib caps one transpose at 64 tokens on trn3 and groups rows only by a divisor of the batch. 13 is prime, so the
+    13-row decode (and the 13 x 2 verify) issues 13 calls of 256 KB, each with its own GpSimd descriptor setup. The
+    16-row bucket gets 2 calls of 8 rows (2 MB).
+  - The tables fit: 32 queues x 65 packets ~ 13 x 160 packets of ~1.6 KB, 3.3 MB a core.
+  - Inactive blocks are read too (index -1 becomes page 0 for the transpose), so all 2048 tokens are read at ~1.4k
+    positions.
+  - The ~7 us hold after the data lands is most likely the last of the 13 calls completing, and then the Sync release
+    ~2 us later. Not confirmed on the raw profile.
+- Lever: QWEN3_VL_MOE_ATTN_KDMA_CAP=<cap> swaps nkilib's K cap (V untouched). 128 puts 13 or 16 rows in one call;
+  32 / 16 put 4 / 2 rows a call at 16 rows.
+- Bench: tools/spec/attn_verify_bench.py, 4->8 layer slope, one pod on -95 (node load 2-4), control in the same pod,
+  two passes, us a layer:
+  - 32 rows (16 requests x 2): control 63.1 / 63.1. One call does not compile (NCC_IBIR233, the transpose with a
+    dynamic offset). 4 rows a call 64.3 / 64.1, 2 rows 65.0 / 64.8.
+  - 26 rows (13 x 2): control 63.1 / 63.1, one call 59.0 / 59.3 (-4).
+  - 13 rows: control 54.8 / 55.1, one call 55.4 / 55.4.
+  - Outputs max abs 0 against the control at every size and cap. A separate simulator check was also byte-equal.
+- **Refuted** under the 6 us line at 32 rows. The 13-stream verify runs the 16-row bucket, where the only working
+  regroupings are slower. The -4 us at 13 x 2 would matter only with a 13-request bucket. The speculative A/B was not
+  run. Left: skipping the inactive blocks needs a K read whose length depends on the context, which isn't built.
+- Logs: /tmp/trf/joblogs/q3vl-kread-logs/bench.log. Scripts: /tmp/trf/joblogs/q3vl-kread-scripts.
