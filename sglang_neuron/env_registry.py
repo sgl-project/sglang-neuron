@@ -131,6 +131,18 @@ KNOBS: dict = {
     "SGLANG_NEURON_CC_EXTRA_PREFILL": DEBUG,
     # the prefill MoE hybrid kernel's weight loads on hardware DGE (ops/moe/moe_cte_bf16.hybrid_weight_hwdge)
     "SGLANG_NEURON_MOE_HYBRID_HWDGE": DEBUG,
+    # the prefill MoE hybrid kernel on 128-token blocks (ops/moe/bwmm_b128)
+    "SGLANG_NEURON_MOE_HYBRID_B128": DEBUG,
+    # prefill MoE hybrid kernel options (ops/moe/moe_cte_bf16, ops/moe/bwmm_b128): gate/up stored contiguous per core,
+    # block index loads on hardware DGE, own-half gathers, two pipelined blocks a loop iteration, no per-block barrier
+    "SGLANG_NEURON_MOE_HYBRID_GU_CONTIG": CONFIG,
+    "SGLANG_NEURON_MOE_HYBRID_IDX_HWDGE": CONFIG,
+    "SGLANG_NEURON_MOE_HYBRID_OWN_ROWS": CONFIG,
+    "SGLANG_NEURON_MOE_B128_UNROLL2": CONFIG,
+    "SGLANG_NEURON_MOE_B128_NOBAR": CONFIG,
+    # measurement only: the hybrid kernel without its weight loads; a 128-token block on its first rows only
+    "SGLANG_NEURON_MOE_HYBRID_NO_WEIGHTS": DEBUG,
+    "SGLANG_NEURON_MOE_B128_ROWS": DEBUG,
     # the prefill MoE token-to-block mapping in one NKI kernel (ops/moe/block_map)
     "SGLANG_NEURON_MOE_BLOCK_MAP": DEBUG,
     # the prior-KV segment tile of a prefill bucket that is not a supported tile (graph_runner.prefill_kv_tile)
