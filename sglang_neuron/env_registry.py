@@ -37,6 +37,8 @@ KNOBS: dict = {
     # the scheduler hands its requests to the TP group over the shared-memory message queue in every role, not only on
     # a decode (serving_policy, distributed.request_broadcast)
     "SGLANG_NEURON_REQUEST_BROADCAST_SHM": CONFIG,
+    # a NIXL transfer worker's sleep between polls of its WRITE handles (sglang_patches/nixl_await_poll)
+    "SGLANG_NEURON_NIXL_AWAIT_POLL_US": CONFIG,
     # GPT-OSS's expert numeric format (models/gpt_oss/config.expert_format)
     "SGLANG_NEURON_GPT_OSS_EXPERTS": CONFIG,
     # GLM-5.2 (models/glm52): the decode's weight store, the prefill's MTP rows for a drafting decode, the decode
