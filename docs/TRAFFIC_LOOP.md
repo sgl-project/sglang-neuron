@@ -3487,3 +3487,62 @@ End to end, one normal 4-chip server (customer config), control and candidate st
 - Logs in /tmp/trf/joblogs: q3vl-spec-e3c-mixall (closed-loop and replay logs from node 9), q3vl-spec-e3c-m5,
   q3vl-spec-e3a-t3, e3gate (constrained answers, content compare, teacher scores), q3vl-spec-e3b-save; scripts in
   q3vl-spec-scripts; tools in /tmp/trf/spec_tools.
+
+### 2026-12-22: the attention layer and its tail at 13 rows, split; two queue fixes refuted by microbench (q3vl-att13-a 80a04d8)
+
+- Fresh serving profile, rank 0, 2 decode steps at 13 streams. Customer config, plugin vision (code = 3cdb82c),
+  one pod on -59 shared with a training job (node load 100-180). Profiled step 8.04 ms; timed 13-row step 8.55 ms,
+  6 rows 6.50, 1 row 3.80. Each layer is split by its two all-reduces (new script pq_att13.py):
+  - Attention, with the residual add before it: 59.0 us (2.82 ms a step).
+  - Experts: 66.4 us (3.23 ms).
+  - All-reduce after attention 12.7 us, after the experts 13.7 us (1.29 ms together).
+  - Tail after the last layer (LM head, sampler): 0.64 ms.
+- Inside the attention segment, in us from the end of the experts' all-reduce:
+  - Residual add done 0.9.
+  - K gather-transpose (GpSimd, attention_tkg.py:2380): issued at -15, data lands 3-12, the instruction ends at
+    19.2. About 3.3 MB a core in ~9 us, ~370 GB/s against 614.
+  - x load 0.6-6.6; input norm and QKV 11-15.7.
+  - Q path (q/k norm, RoPE) 23-25.4. QK 24.2-37.4; mask 22.7-30.7; softmax 31.9-38.1; V gather 22.6-28.4;
+    PV 40.9-46.6.
+  - Cross-core exchange 42-53; output projection 44-55; all-reduce trigger at 59.
+- Ceilings, per core per layer:
+  - K and V reads 6.8 MB: ~11 us at 614 GB/s.
+  - QKV and output weights: ~2.5 us.
+  - QK and PV: ~9.5 us each on the tensor engine.
+  - All-reduce: 9-11 us of fixed cost (size sweep).
+  So the layer could take ~25-30 us plus two ~10 us all-reduces, against 59 + 26 measured.
+- What holds the Q path: the Sync queue waits ~14 us a layer (652 us a step). Its wait ends ~2 us after the K
+  gather-transpose instruction (pq_semdep). RoPE's cos/sin, the position ids and the mask blocks sit behind it on
+  that queue. So QK starts at 24 although K is in by ~19.
+- Ranked by measured minus ceiling: attention ~30 us a layer; all-reduces ~6 us; experts are another helper's.
+  Inside attention the two byte-exact pieces were the Q path's wait (~5 us) and the x load (~10 us to the norm).
+- Lever 1, QWEN3_VL_MOE_NORM_DMA_MAX_ROWS=1: the strided x load only at 1 row, and nkilib's contiguous load plus PE
+  transposes above. Kill line 6.25 us a layer at 24-32 rows.
+  - Attention slope bench (attn_decode_bench.py, one logical core, two pairs, 8-layer totals in us). The 26 and
+    32 rows are 26 or 32 single-token rows (two kernel calls of 13 or 16), a stand-in for verify rows.
+    - 13 rows: 537.6 / 543.7 against 553.5 / 548.9 (4 layers 292.7 / 293.0 against 284.1 / 284.4), about 0.
+    - 26 rows: 680.7 / 682.0 against 675.2 / 674.4, -0.9 us a layer.
+    - 32 rows: 778.8 / 777.8 against 749.3 / 746.5, -3.9 us a layer.
+  - sha256 identical at every size. **Refuted.** The x load waits behind the K gather's traffic, not on its own
+    16-byte runs.
+- Lever 2, QWEN3_VL_MOE_ATTN_SMALL_ACT=1: cos/sin, the position ids and the mask blocks on the Scalar hardware DMA
+  queue, off the waiting Sync queue. Same bench, same kill line.
+  - 13 rows: 539.4 / 543.5 against 534.7 / 535.4 (-0.8 us a layer).
+  - 26 rows: 685.7 / 685.4 against 680.5 / 681.6 (-0.6).
+  - 32 rows: 783.6 / 779.6 against 768.1 / 779.7 (~-1).
+  - sha256 identical. **Refuted.** Even with the small loads off Sync, the Q path doesn't move QK earlier.
+- The speculative arm (the merged settings: 2 drafts up to 8 rows, 1 above, buckets 1 8 16, wide experts, grammar
+  drafts), control only, same pod:
+  - Drive (topk_topp, 400 tokens) at 13 / 6 / 1 streams: 108-137 / 189 / 489 tok/s a stream.
+  - Chat traffic: 143.4 / 208.4 / 380.8.
+  - Gates ran: image, 4 text, 13 forced tool calls.
+  - The serving profile hook did not fire under the speculative worker, so there is no 24/32-row device split yet.
+  - The candidate servers were stopped after both levers failed the microbench.
+- Not merged; the branch stays on the fork. Both flags would help the 24- and 32-row verify by at most ~1-4 us a
+  layer (0.05-0.19 ms a step).
+- Left for the next attention lever: the K gather lands at ~60% of the DMA rate, and the GpSimd instruction holds
+  the queue ~7 us after the data is in. That chain (gather issue, then transpose completion, then the Sync release) is
+  where the 13-row attention's remaining ~20 us above its ceiling sits. A 24/32-row profile needs the profile hook
+  in the speculative worker first.
+- Logs: /tmp/trf/joblogs/q3vl-att13-logs (prof_c13, pqa/pqh/dmaq/semdep tables, bench13, bench2632, bench_s,
+  ab_spec_ctl1). Scripts are in q3vl-att13-scripts.
