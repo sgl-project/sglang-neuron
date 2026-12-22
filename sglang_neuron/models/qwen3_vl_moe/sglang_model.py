@@ -907,6 +907,20 @@ class Qwen3VLRuntime(NeuronModelRuntime):
                     traverse_tree(nxt[j], sibling[j], tokens[j], reqs[j].grammar, part, vocab_size=si.vocab_size)
 
             md.grammar_bitmask = shared.fill_groups(n * Q, Q, write)
+            if eagle3.grammar_row_split_check():
+                # (test) SGLang's own fill of the same rows beside the split one: the bitmasks must be equal
+                ref, _ = generate_token_bitmask(reqs, nxt, sibling, tokens, si.vocab_size)
+                seen = self.__dict__.setdefault("_spec_split_check", [0, 0])
+                seen[0] += 1
+                if not torch.equal(ref, md.grammar_bitmask):
+                    seen[1] += 1
+                    if seen[1] <= 10:
+                        rows = (ref != md.grammar_bitmask).any(1).nonzero().flatten().tolist()
+                        logging.getLogger(__name__).warning("[eagle3] grammar row split check: step %d differs in "
+                                                            "rows %s of %d", seen[0], rows, n * Q)
+                if seen[0] % 500 == 0:
+                    logging.getLogger(__name__).info("[eagle3] grammar row split check: %d of %d steps differ",
+                                                     seen[1], seen[0])
             return
         mask, _ = generate_token_bitmask(reqs, nxt, sibling, tokens, si.vocab_size)
         md.grammar_bitmask = mask
