@@ -851,6 +851,22 @@ class Qwen3VLRuntime(NeuronModelRuntime):
 
             if eagle3.grammar_drafts():
                 rows *= eagle3.drafts_for(rows) + 1
+            bitmask = getattr(md, "grammar_bitmask", None)
+            if (eagle3.grammar_lean() and bitmask is not None and not getattr(md, "grammar_placeholder", False)
+                    and dev is not None and getattr(dev, "type", str(dev)) != "cpu"):
+                # QWEN3_VL_SPEC_GRAMMAR_LEAN=1: the shard into a fixed device buffer of its shape (3 a shape, each
+                # rewritten only after the graph that read it finished; run_spec_step marks it used at the launch)
+                from sglang_neuron import sampling
+                from sglang_neuron.backend import device_io
+
+                width = -(-self.vocab_size // self.model_tp_size)
+                host = sampling.grammar_shard_mask(bitmask, rows, self.model_tp_rank * width, width)
+                rings = self.__dict__.setdefault("_spec_mask_rings", {})
+                ring = rings.get(rows)
+                if ring is None:
+                    ring = rings[rows] = device_io.UploadRing((rows, width), torch.uint8, dev, size=3)
+                self._spec_mask_ring = ring
+                return ring.put(host)
         return super()._grammar_input(md, rows, dev)
 
     def _note_spec_grammar(self, fb, md, req_rows, known, ctrl, k) -> None:
@@ -870,8 +886,11 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         si = fb.sampling_info
         grammars = getattr(si, "grammars", None) or []
         n, Q = len(req_rows), k + 1
-        drafts = torch.full((n, k), -1, dtype=torch.long)
         pending, prev_rows, prev_k = self._spec_last if self._spec_last is not None else (None, [], 0)
+        if eagle3.grammar_lean() and eagle3.grammar_row_split():
+            if self._note_spec_grammar_lean(si, grammars, md, req_rows, known, ctrl, k, pending, prev_rows, prev_k):
+                return
+        drafts = torch.full((n, k), -1, dtype=torch.long)
         if any(known):
             dbg = device_io.readback(pending.outputs["spec_debug"], pending.launch_event)
             new = dbg[:len(prev_rows), 1].to(torch.long)  # each request's state after that step: L, token, drafts
@@ -924,6 +943,72 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             return
         mask, _ = generate_token_bitmask(reqs, nxt, sibling, tokens, si.vocab_size)
         md.grammar_bitmask = mask
+
+    def _note_spec_grammar_lean(self, si, grammars, md, req_rows, known, ctrl, k, pending, prev_rows, prev_k) -> bool:
+        """QWEN3_VL_SPEC_GRAMMAR_LEAN=1 under QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT: _note_spec_grammar's split fill with each
+        request's draft chain as ints (the drafts up to the first missing one) and eagle3.fill_chain. False (nothing
+        done) for a batch without a live grammar, which takes the general path."""
+        from sglang_neuron import grammar_rows
+        from sglang_neuron.backend import device_io
+        from sglang_neuron.models.qwen3_vl_moe import eagle3
+
+        live = [g if g is not None and not g.finished else None for g in grammars]
+        if all(g is None for g in live):
+            return False
+        n, Q = len(req_rows), k + 1
+        chains = [()] * n
+        if any(known):
+            dbg = device_io.readback(pending.outputs["spec_debug"], pending.launch_event)
+            cols = min(k, prev_k)
+            new = dbg[:len(prev_rows), 1, eagle3.STATE_COLUMNS:eagle3.STATE_COLUMNS + cols].tolist()
+            at = {int(r): i for i, r in enumerate(prev_rows)}
+            device = ctrl[:n, 0].tolist()
+            for i, r in enumerate(req_rows):
+                if known[i] and device[i] == eagle3.CTRL_DEVICE:
+                    chain = []
+                    for tok in new[at[int(r)]]:
+                        if tok < 0:
+                            break
+                        chain.append(int(tok))
+                    chains[i] = chain
+        shared = getattr(self, "_spec_grammar_rows", None)
+        if shared is None:
+            words = -(-int(si.vocab_size) // 32)
+            most = int(self.buckets.num_seqs_buckets[-1]) * (eagle3.drafts_for(1) + 1)
+            shared = self._spec_grammar_rows = grammar_rows.SharedGrammarRows(
+                self.tp_group.cpu_group, self.tp_rank, self.tp_size, max(64, most), words)
+        vocab = si.vocab_size
+
+        def write(j, part):
+            if j < n and live[j] is not None:
+                eagle3.fill_chain(live[j], part, chains[j], vocab)
+
+        md.grammar_bitmask = shared.fill_groups(n * Q, Q, write)
+        if eagle3.grammar_row_split_check():
+            # (test) SGLang's own fill of the same rows beside the lean split one: the bitmasks must be equal
+            import types
+            from sglang.srt.speculative.spec_utils import generate_token_bitmask
+
+            nxt = torch.full((n, Q), -1, dtype=torch.long)
+            tokens = torch.zeros((n, Q), dtype=torch.long)
+            for i, chain in enumerate(chains):
+                for j, tok in enumerate(chain):
+                    nxt[i, j] = j + 1
+                    tokens[i, j + 1] = tok
+            reqs = [types.SimpleNamespace(grammar=g) for g in live]
+            ref, _ = generate_token_bitmask(reqs, nxt, torch.full((n, Q), -1, dtype=torch.long), tokens, vocab)
+            seen = self.__dict__.setdefault("_spec_split_check", [0, 0])
+            seen[0] += 1
+            if not torch.equal(ref, md.grammar_bitmask):
+                seen[1] += 1
+                if seen[1] <= 10:
+                    rows = (ref != md.grammar_bitmask).any(1).nonzero().flatten().tolist()
+                    logging.getLogger(__name__).warning("[eagle3] grammar lean check: step %d differs in rows %s of "
+                                                        "%d", seen[0], rows, n * Q)
+            if seen[0] % 500 == 0:
+                logging.getLogger(__name__).info("[eagle3] grammar lean check: %d of %d steps differ", seen[1],
+                                                 seen[0])
+        return True
 
     def run_spec_step(self, req_rows, lengths, rope_deltas, req_to_token, alloc_lens, sampling_info=None,
                       no_drafts=None, grammar_barrier=None, seeds=None):
@@ -999,6 +1084,9 @@ class Qwen3VLRuntime(NeuronModelRuntime):
                 self._note_grammar(fb, md)
             kwargs["sampling_vocab_mask"] = self._grammar_input(md, bucket, placeholder.device)
         res = self._run(kwargs, n_real=n, phase="decode")
+        ring = self.__dict__.pop("_spec_mask_ring", None)
+        if ring is not None:
+            ring.used()  # QWEN3_VL_SPEC_GRAMMAR_LEAN: the launch that reads its buffer
         # the step's result, whose state output tells the next grammar batch each request's drafts
         pending = getattr(res, "neuron_pending_sample", None)
         self._spec_last = (pending, list(req_rows), k) if pending is not None else None

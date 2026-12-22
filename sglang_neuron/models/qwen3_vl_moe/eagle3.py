@@ -80,6 +80,41 @@ def grammar_row_split_check() -> bool:
     return os.environ.get(GRAMMAR_ROW_SPLIT_ENV, "0") == "check"
 
 
+# QWEN3_VL_SPEC_GRAMMAR_LEAN=1 (default 0; with QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT): the grammar step's host path in plain
+# Python: each request's draft chain read as ints (not torch tensors of chains), each rank's requests filled by
+# fill_chain (traverse_tree's walk of a chain, with ints for its scalar tests), and the mask shard uploaded into one of
+# a few fixed device buffers (device_io.UploadRing) instead of the staged compare, copy and a new device tensor a step.
+# Exact: the same grammar calls in the same order, the same bytes uploaded
+GRAMMAR_LEAN_ENV = "QWEN3_VL_SPEC_GRAMMAR_LEAN"
+
+
+def grammar_lean() -> bool:
+    return os.environ.get(GRAMMAR_LEAN_ENV, "0") == "1"
+
+
+def fill_chain(grammar, part, chain, vocab_size) -> None:
+    """SGLang's traverse_tree over one request's draft chain (a tree whose node i + 1 is the only child of node i and
+    holds draft ``chain[i]``), into ``part`` [len(chain) + 1, words] (rows that start all allowed): node 0 is the
+    target's token, always taken; each draft is taken if its parent row allows it, then its row is filled unless the
+    grammar terminated; the grammar rolls back one token a taken draft, deepest first, as the walk returns."""
+    if grammar.is_terminated():
+        return
+    grammar.fill_vocab_mask(part, 0)
+    taken = 0
+    for i, tok in enumerate(chain, start=1):
+        if vocab_size and tok >= vocab_size:
+            break
+        if not (int(part[i - 1, tok >> 5]) >> (tok & 31)) & 1:
+            break
+        grammar.accept_token(tok)
+        taken += 1
+        if grammar.is_terminated():
+            break
+        grammar.fill_vocab_mask(part, i)
+    for _ in range(taken):
+        grammar.rollback(1)
+
+
 def draft_dir() -> str:
     return os.environ.get(DRAFT_ENV, "")
 
