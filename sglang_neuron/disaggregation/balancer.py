@@ -35,6 +35,17 @@ the streams in flight. The client's session headers go on to both halves unchang
 every server the balancer asks on its behalf, so servers started with SGLang's ``--api-key`` check the client's own
 key; the balancer checks none. ``--trace-file PATH`` appends one JSON line per run of each request.
 
+The prefill's first token (``--prefill-first-token``, opt-in). A prefill server launched with
+SGLANG_NEURON_PD_PREFILL_FIRST_TOKEN=1 streams a request's first token as soon as its prefill has sampled it, while
+the KV still moves to the decode. For a streamed chat request with no stop strings, logprobs or n > 1, and tools only with a named tool_choice,
+the balancer then sends the client the prefill's opening chunk and first text chunk, if they come before the decode's
+first event, and passes on the decode's stream without its opening chunk and without the text the client already has
+(sse.without_prefix). A forced tool call (a tool_choice that names one function, served with QWEN3_VL_TOOL_NAME_EARLY)
+works the same way on the call's opening chunk, its id and name: the decode's own opening of the call loses its name
+and id (sse.without_first_name). The client gets the same answer about one KV transfer earlier. Both halves carry one rid, so
+every chunk names the same id. A request whose first token came from the prefill is not run again after a later
+failure: the decode's failure ends its stream as an error event. Every other request keeps the path above.
+
     python -m sglang_neuron.disaggregation.balancer --prefill http://P:30000 --decode http://D:30000
 """
 
@@ -97,6 +108,10 @@ class Backends:
     outstanding: Dict[Tuple[int, int], int] = field(default_factory=dict)
     in_flight: Dict[int, int] = field(default_factory=dict)
     retry: bool = True           # False under --no-retry
+    prefill_first_token: bool = False  # --prefill-first-token
+    local_max_tokens: int = 0          # --local-max-tokens
+    local_max_outstanding: int = 0     # --local-max-outstanding
+    local_runs: int = 0
     retries: int = 0
     _sizes: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
@@ -154,13 +169,16 @@ class Backends:
     def finish(self, decode: int) -> None:
         self.in_flight[decode] = max(0, self.in_flight.get(decode, 0) - 1)
 
-    def fork(self, request: dict, server: int, room: int, decode_rank: Optional[int]) -> Tuple[dict, dict]:
+    def fork(self, request: dict, server: int, room: int, decode_rank: Optional[int],
+             rid: Optional[str] = None) -> Tuple[dict, dict]:
         """The prefill and decode halves of one request; ``decode_rank`` is the DP rank of its decode server, or None
-        for the server to pick."""
+        for the server to pick; ``rid``, the id both halves take when the request names none."""
         prefill_rank = room % self.prefill_dp[server]
         host = urlparse(self.prefill[server]).hostname
         common = dict(request, bootstrap_host=f"[{host}]" if ":" in host else host,
                       bootstrap_port=self.bootstrap_port, bootstrap_room=room, disagg_prefill_dp_rank=prefill_rank)
+        if rid is not None and request.get("rid") is None:
+            common["rid"] = rid
         prefill_half = dict(common, routed_dp_rank=prefill_rank)
         decode_half = dict(common)
         decode_half.pop("routed_dp_rank", None)
@@ -230,6 +248,7 @@ class _Request:
         self.headers = {"Content-Type": "application/json", **session, **self.auth}
         self.retried = False
         self.origin = origin
+        self.early = backends.prefill_first_token and _prefill_first_token_eligible(endpoint, body)
 
     def may_retry(self, failure: _Failure) -> bool:
         # a request that names its own rid runs once (see the module docstring)
@@ -261,7 +280,8 @@ class _Attempt:
             raise
         try:
             self.marks: Optional[Dict[str, float]] = {} if request.origin is not None else None
-            prefill_half, decode_half = backends.fork(request.body, self.server, self.room, self.decode_rank)
+            prefill_half, decode_half = backends.fork(request.body, self.server, self.room, self.decode_rank,
+                                                      uuid4().hex if request.early else None)
             prefill_body, decode_body = _dumps(prefill_half), _dumps(decode_half)
             self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=backends.timeout_s))
         except BaseException:
@@ -269,6 +289,8 @@ class _Attempt:
             self.finish()
             raise
         self.chunks = None
+        self.first_source: Optional[str] = None
+        self.first_kind: Optional[str] = None  # content or name: what the prefill's first chunk held
         self.p_task = asyncio.ensure_future(self._half("p", backends.prefill[self.server], prefill_body))
         self.d_task = asyncio.ensure_future(self._half("d", backends.decode[self.decode], decode_body))
 
@@ -296,7 +318,7 @@ class _Attempt:
             await response.read()
         return response
 
-    async def accepted(self) -> Optional[_Failure]:
+    async def accepted(self, either: bool = False) -> Optional[_Failure]:
         """Wait until both halves answer 200, or for the first failure, which cancels the other half. A non-streamed
         prefill answers once its prefill is done, which releases its target. A streamed request waits for the decode's
         200 only: the prefill half may still run, and first_event watches it."""
@@ -317,9 +339,64 @@ class _Attempt:
                 response = task.result()
                 text = (await response.read()).decode(errors="replace")
                 return _Failure(source, response.status, text, response.status >= 500)
-            if self.request.streamed and self.d_task in done:
+            if self.request.streamed and (self.d_task in done or (either and self.p_task in done)):
                 return None
         return None
+
+    async def _half_ready(self, half: str) -> Optional[_Failure]:
+        """Wait for one half's response headers: None for a 200, else its failure. The task is shielded, so a
+        cancelled wait leaves the half running."""
+        source, task = ("prefill", self.p_task) if half == "p" else ("decode", self.d_task)
+        try:
+            response = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001 - a transport error of the half
+            return _Failure.of_exception(source, error)
+        if response.status != 200:
+            text = (await response.read()).decode(errors="replace")
+            return _Failure(source, response.status, text, response.status >= 500)
+        return None
+
+    async def _prefill_first_text(self) -> Tuple[bytes, Optional[str], Optional[_Failure]]:
+        """The prefill stream's bytes through its first text chunk and that text, or (b"", None, None) when another
+        event (a finish, a tool call) or the stream's end comes first, or the prefill's failure."""
+        failure = await self._half_ready("p")
+        if failure is not None:
+            return b"", None, failure
+        held = bytearray()
+        async for raw in self.p_task.result().content:
+            line = raw.rstrip()
+            held += raw
+            if not line.startswith(b"data:"):
+                continue
+            error, status = sse.stream_failure(line) if line != sse.DONE else (None, None)
+            if error is not None:
+                return b"", None, _Failure.of_event("prefill", error, status)
+            kind, text = sse.first_token_text(line) if line != sse.DONE else ("other", None)
+            if kind == "name" and not _named_tool_choice(self.request.body):
+                break
+            if kind in ("content", "name"):
+                self.first_kind = kind
+                return bytes(held) + (b"" if raw.endswith(b"\n\n") else b"\n"), text, None
+            if kind != "role":
+                break
+        return b"", None, None
+
+    async def prefill_first(self) -> Tuple[bytes, Optional[str], Optional[_Failure]]:
+        """Race the prefill's first text chunk (_prefill_first_text) against the decode's response: the prefill's
+        bytes and text when they come first, (b"", None, None) when the decode answers first or the prefill gives no
+        text, or the prefill's failure."""
+        first = asyncio.ensure_future(self._prefill_first_text())
+        decode = asyncio.ensure_future(self._half_ready("d"))
+        try:
+            await asyncio.wait({first, decode}, return_when=asyncio.FIRST_COMPLETED)
+            if first.done():
+                return first.result()
+            return b"", None, None
+        finally:
+            _drop(first)
+            _drop(decode)
 
     async def _prefill_failure(self) -> Optional[_Failure]:
         """The failure the prefill half reports (a broken connection, a status that is not 200, or an error event in
@@ -528,6 +605,8 @@ async def _forward(client: Request, endpoint: str):
     try:
         request = _Request(await client.body(), client.headers, endpoint, origin)
         await backends.dp_sizes(request.auth)
+        if _local_eligible(endpoint, request.body):
+            return await _local(client, request)
         attempt = _Attempt(request)
     except HTTPException as error:
         if origin is not None:
@@ -539,19 +618,117 @@ async def _forward(client: Request, endpoint: str):
     return await _unless_client_leaves(client, _answer(request, attempt))
 
 
+# the bootstrap host of a request the prefill serves whole (sglang_patches/pd_prefill_local.LOCAL_HOST)
+LOCAL_HOST = "pd-local"
+
+
+def _local_eligible(endpoint: str, body: dict) -> bool:
+    """Whether a request runs whole on a prefill (--local-max-tokens N): at most N output tokens, one answer, and no
+    prefill outstanding on any server, so the prefill is idle and the request does not wait behind others; with
+    --local-max-outstanding K, at most K outstanding (prefills and local runs), so it waits behind at most K."""
+    limit = backends.local_max_tokens
+    if limit <= 0 or (body.get("n") or 1) != 1 or body.get("routed_dp_rank") is not None:
+        return False
+    sampling = body.get("sampling_params") if endpoint == "generate" else None
+    tokens = ((sampling or {}).get("max_new_tokens") if endpoint == "generate"
+              else body.get("max_completion_tokens") or body.get("max_tokens"))
+    if not isinstance(tokens, int) or tokens > limit:
+        return False
+    return sum(backends.outstanding.values()) <= backends.local_max_outstanding
+
+
+class _LocalRun:
+    """One run of a request on a prefill alone: its target, its session and its trace milestones."""
+
+    number, retry_reason, decode, decode_rank, first_source = 0, None, 0, None, "local"
+
+    def __init__(self, request: _Request):
+        self.request = request
+        self.server, self.room, self.target = backends.pick_prefill()
+        self.marks: Optional[Dict[str, float]] = {} if request.origin is not None else None
+        self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=backends.timeout_s))
+        self.ended = False
+        backends.local_runs += 1
+
+    def mark(self, milestone: str) -> None:
+        if self.marks is not None:
+            self.marks[milestone] = perf_counter()
+
+    async def post(self) -> aiohttp.ClientResponse:
+        prefill_rank = self.room % backends.prefill_dp[self.server]
+        body = dict(self.request.body, bootstrap_host=LOCAL_HOST, bootstrap_port=backends.bootstrap_port,
+                    bootstrap_room=self.room, disagg_prefill_dp_rank=prefill_rank, routed_dp_rank=prefill_rank)
+        self.mark("p_sent")
+        response = await _post(self.session, f"{backends.prefill[self.server]}/{self.request.endpoint}", _dumps(body),
+                               self.request.headers)
+        self.mark("p_headers")
+        return response
+
+    async def end(self, status: str, failure: Optional[_Failure] = None) -> None:
+        if self.ended:
+            return
+        self.ended = True
+        backends.release(self.target)
+        self.mark("done")
+        if self.request.origin is not None:
+            trace.put(_trace_item(self.request.origin, status, failure, self))
+        # a client that left cancels the stream, and its end runs under that cancellation: the close still completes
+        await asyncio.shield(self.session.close())
+
+
+async def _local(client: Request, request: _Request):
+    """A request the prefill serves whole: its answer is the prefill's, passed on as it comes."""
+    run = _LocalRun(request)
+    try:
+        response = await run.post()
+    except BaseException as error:
+        await run.end("failed", None if isinstance(error, asyncio.CancelledError)
+                      else _Failure.of_exception("p", error))
+        raise
+    if request.streamed and response.status == 200:
+        async def stream():
+            status = "client_left"
+            try:
+                first = True
+                async for chunk in response.content.iter_any():
+                    if first:
+                        run.mark("first_chunk")
+                        first = False
+                    yield chunk
+                status = "ok"
+            finally:
+                await run.end(status)
+        return StreamingResponse(stream(), media_type="text/event-stream")
+
+    async def whole():
+        try:
+            body = await response.read()
+        except BaseException:
+            await run.end("client_left")
+            raise
+        run.mark("first_chunk")
+        await run.end("ok" if response.status == 200 else "failed")
+        return Response(body, status_code=response.status,
+                        media_type=response.headers.get("Content-Type", "application/json"))
+    if request.streamed:
+        return await whole()
+    return await _unless_client_leaves(client, whole())
+
+
 async def _answer(request: _Request, attempt: _Attempt):
     """The answer to a request whose first attempt runs: a failure, the stream, or the decode's whole body. A
     cancellation (the client left) ends the attempt as ``client_left``."""
     try:
-        failure = await attempt.accepted()
+        failure = await attempt.accepted(either=request.early)
         if failure is not None and request.may_retry(failure):
             attempt = await request.retry(attempt, failure)
-            failure = await attempt.accepted()
+            failure = await attempt.accepted(either=request.early)
         if failure is not None:
             await attempt.end("failed", failure)
             return JSONResponse(failure.answer(), status_code=failure.status)
         if request.streamed:
-            return StreamingResponse(_stream(request, attempt), media_type="text/event-stream")
+            stream = _stream_early(request, attempt) if request.early else _stream(request, attempt)
+            return StreamingResponse(stream, media_type="text/event-stream")
         response = attempt.d_task.result()
         body = await response.read()
         attempt.mark("first_chunk")
@@ -628,6 +805,110 @@ async def _stream(request: _Request, attempt: _Attempt):
         await attempt.end(status, failure)
 
 
+# the chat request fields that make a request keep the decode's first token: its text may be cut after the first token
+# (stop strings), its chunks carry more than the first token's text or call (logprobs, reasoning), or there are
+# several answers
+EARLY_REFUSING_FIELDS = ("functions", "function_call", "stop", "logprobs", "top_logprobs", "separate_reasoning",
+                         "return_hidden_states", "chat_template_kwargs")
+
+
+def _named_tool_choice(body: dict) -> bool:
+    choice = body.get("tool_choice")
+    return (isinstance(choice, dict) and choice.get("type") == "function"
+            and isinstance(choice.get("function"), dict) and bool(choice["function"].get("name")))
+
+
+def _prefill_first_token_eligible(endpoint: str, body: dict) -> bool:
+    """Whether a request may take its first token from the prefill (--prefill-first-token): a streamed chat request
+    with one answer and none of EARLY_REFUSING_FIELDS, whose tools, if any, come with a tool_choice naming one of them
+    (a forced call, whose first chunk is the call's opening; a call the model may or may not make is held back by the
+    tool-call parser, and the prefill's finish could flush what it holds)."""
+    if endpoint != "v1/chat/completions" or not body.get("stream") or body.get("n") not in (None, 1):
+        return False
+    if any(body.get(name) not in (None, False, [], {}) for name in EARLY_REFUSING_FIELDS):
+        return False
+    if body.get("tools") or body.get("tool_choice") not in (None, "none", "auto"):
+        return bool(body.get("tools")) and _named_tool_choice(body)
+    return True
+
+
+async def _stream_early(request: _Request, attempt: _Attempt):
+    """A streamed answer under --prefill-first-token: the prefill's first token when it comes before the decode's
+    first event, then the decode's stream without what the client has (sse.without_prefix); otherwise _stream's."""
+    status, failure = "client_left", None
+    try:
+        held, text, failure = await attempt.prefill_first()
+        if failure is not None or text is None:
+            if failure is None:
+                failure = await attempt._half_ready("d")
+            if failure is not None and request.may_retry(failure):
+                attempt = await request.retry(attempt, failure)
+                failure = await attempt.accepted()
+            if failure is not None:
+                status = "failed"
+                yield b"data: " + _dumps(failure.answer()) + b"\n\n"
+                yield sse.DONE + b"\n\n"
+                return
+            status = "ok"
+            async for chunk in _stream(request, attempt):
+                yield chunk
+            return
+        attempt.first_source = "prefill"
+        attempt.mark("first_chunk")
+        yield held
+        failure = await attempt._half_ready("d")
+        if failure is not None:
+            status = "failed"
+            yield b"data: " + _dumps(failure.answer()) + b"\n\n"
+            yield sse.DONE + b"\n\n"
+            return
+        attempt.release()  # the decode has the KV, so the prefill is done
+        content = attempt.d_task.result().content
+        prefix = text
+        async for raw in content:
+            line = raw.rstrip()
+            if not line:
+                continue
+            if not line.startswith(b"data:") or line == sse.DONE:
+                yield line + b"\n\n"
+                if line == sse.DONE:
+                    break
+                continue
+            if sse.stream_error(line) is not None:
+                failure = _Failure.of_event("decode", sse.stream_error(line), None)
+                yield line + b"\n\n"
+                continue
+            if attempt.first_kind == "name":
+                out, opened, mismatch = sse.without_first_name(line, text)
+                prefix = "" if opened else prefix
+            else:
+                out, prefix, mismatch = sse.without_prefix(line, prefix)
+            if mismatch:
+                log.warning("%s: the decode's stream does not start with the prefill's first token %r: %s",
+                            request.endpoint, text, line[:300])
+            if out is not None:
+                yield out + b"\n\n"
+            if not prefix:
+                # the rest passes on as it comes, but for the blank line that ended the event read above
+                rest = content.iter_any()
+                async for chunk in rest:
+                    if chunk.startswith(b"\n"):
+                        chunk = chunk[1:]
+                    if chunk:
+                        yield chunk
+                    break
+                async for chunk in rest:
+                    yield chunk
+                break
+        status = "ok" if failure is None else "failed"
+    except Exception as error:
+        status, failure = "failed", failure or _Failure.of_exception("decode", error)
+        raise
+    finally:
+        if status != "ok" or attempt.first_source == "prefill":
+            await attempt.end(status, failure)
+
+
 class Trace:
     """--trace-file: one JSON line for each run of each request (two for a request run again), and one for a request
     the balancer refused (status ``rejected``). The request path only queues an item (put_nowait); run(), started with
@@ -683,6 +964,7 @@ def _trace_item(origin: _Origin, status: str, failure: Optional[_Failure], attem
     """What a run of a request queues for its trace line: references only, which the writer turns into the line."""
     return {"origin": origin, "status": status, "failure": failure, "attempt": attempt and attempt.number,
             "marks": attempt.marks if attempt else {}, "retry_reason": attempt and attempt.retry_reason,
+            "first_source": attempt and attempt.first_source,
             "picks": attempt and (backends.prefill[attempt.server], attempt.target[1], attempt.room,
                                   backends.decode[attempt.decode], attempt.decode_rank)}
 
@@ -699,6 +981,7 @@ def _trace_line(item: dict) -> dict:
                 error=failure and failure.error[:300], error_status=failure and failure.status,
                 retry_reason=reason and reason.error[:300])
     line.update(zip(("prefill", "replica", "room", "decode", "decode_rank"), item["picks"] or (None,) * 5))
+    line["first_source"] = item.get("first_source")
     return line
 
 
@@ -825,6 +1108,18 @@ def main(argv=None) -> None:
     parser.add_argument("--trace-file", help="append one JSON line for each run of each request here (Trace)")
     parser.add_argument("--no-retry", action="store_true",
                         help="run each request once, so a server failure reaches the client (the e2e tests' setting)")
+    parser.add_argument("--prefill-first-token", action="store_true",
+                        help="send a streamed chat request's first token from the prefill server as soon as it has it "
+                             "(the prefill servers launched with SGLANG_NEURON_PD_PREFILL_FIRST_TOKEN=1; see the "
+                             "module docstring)")
+    parser.add_argument("--local-max-tokens", type=int, default=0,
+                        help="send a request with at most this many output tokens, while no prefill is outstanding, "
+                             "to a prefill server alone, which serves it whole (prefill servers launched with "
+                             "SGLANG_NEURON_PD_PREFILL_LOCAL=1); 0, the default, sends every request to both")
+    parser.add_argument("--local-max-outstanding", type=int, default=0,
+                        help="with --local-max-tokens: send a short request to the prefill alone while at most this "
+                             "many prefills and local runs are outstanding (it waits behind them there) instead of "
+                             "only while none is; 0, the default, keeps the idle-only rule")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     # the decode halves bootstrap from the --prefill URL's host (fork): a loopback one is the decode's own host
@@ -833,7 +1128,9 @@ def main(argv=None) -> None:
         log.warning("--prefill %s is a loopback address, which the decode servers are told to bootstrap from: a decode "
                     "server on another host fails at its bootstrap timeout; give the prefill server's own address",
                     ", ".join(loopback))
-    backends = Backends(args.prefill, args.bootstrap_port, args.decode, args.timeout_s, retry=not args.no_retry)
+    backends = Backends(args.prefill, args.bootstrap_port, args.decode, args.timeout_s, retry=not args.no_retry,
+                        prefill_first_token=args.prefill_first_token, local_max_tokens=args.local_max_tokens,
+                        local_max_outstanding=args.local_max_outstanding)
     trace = Trace(args.trace_file) if args.trace_file else None
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 

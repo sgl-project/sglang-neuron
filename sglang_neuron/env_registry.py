@@ -22,7 +22,23 @@ CONFIG, DEBUG, INTERNAL, BENCHMARK = "config", "debug", "internal", "benchmark"
 KNOBS: dict = {
     # the device sampler
     "SGLANG_NEURON_SAMPLER": CONFIG,
+    "SGLANG_NEURON_DEVICE_GRAMMAR": CONFIG,
+    "SGLANG_NEURON_DEVICE_GRAMMAR_EARLY_INPUTS": CONFIG,
+    "SGLANG_NEURON_DEVICE_GRAMMAR_ROW_SPLIT": CONFIG,
+    "SGLANG_NEURON_TOOL_ARGS_WS": CONFIG,
     "SGLANG_NEURON_MAX_TOP_LOGPROBS": CONFIG,
+    "SGLANG_NEURON_SAMPLED_DECODE_O2": CONFIG,
+    "SGLANG_NEURON_SAMPLER_GREEDY_TAIL": CONFIG,
+    "SGLANG_NEURON_SAMPLER_GREEDY_TAIL_MAX_ROWS": CONFIG,
+    # a PD prefill streams each streamed request's first token while its KV moves (sglang_patches/pd_prefill_first_token)
+    "SGLANG_NEURON_PD_PREFILL_FIRST_TOKEN": CONFIG,
+    # a PD prefill serves the balancer's short requests whole, prefill and decode (sglang_patches/pd_prefill_local)
+    "SGLANG_NEURON_PD_PREFILL_LOCAL": CONFIG,
+    # the scheduler hands its requests to the TP group over the shared-memory message queue in every role, not only on
+    # a decode (serving_policy, distributed.request_broadcast)
+    "SGLANG_NEURON_REQUEST_BROADCAST_SHM": CONFIG,
+    # a NIXL transfer worker's sleep between polls of its WRITE handles (sglang_patches/nixl_await_poll)
+    "SGLANG_NEURON_NIXL_AWAIT_POLL_US": CONFIG,
     # GPT-OSS's expert numeric format (models/gpt_oss/config.expert_format)
     "SGLANG_NEURON_GPT_OSS_EXPERTS": CONFIG,
     # GLM-5.2 (models/glm52): the decode's weight store, the prefill's MTP rows for a drafting decode, the decode
@@ -85,6 +101,11 @@ KNOBS: dict = {
     "SGLANG_NEURON_STATE_CKPT_RESERVE_GB": CONFIG,
     # the in-flight bound (backend.device_io), which the giga-kernel decode's result lag takes as its lag
     "SGLANG_NEURON_MAX_INFLIGHT_LAUNCHES": CONFIG,
+    # opt-in: every decode graph (not only a megakernel's) under tensor guards and the direct submit
+    # (model_executor.graph_runner.NeuronModelRuntime.build_compiled, backend.direct_submit)
+    "SGLANG_NEURON_DECODE_DIRECT_SUBMIT": CONFIG,
+    # opt-in: torch's intra-op thread count in each rank process, 2 when unset (model_executor.runtime_init)
+    "SGLANG_NEURON_SCHED_TORCH_THREADS": CONFIG,
     # no Neuron device: the CPU tests run the torch paths
     "SGLANG_NEURON_CPU_MODE": DEBUG,
     # diagnostics and profiling
@@ -101,10 +122,24 @@ KNOBS: dict = {
     # (models/kimi_k3/prefill_dump.py) and the logits both roles sample from (models/kimi_k3/logits_dump.py)
     "SGLANG_NEURON_KIMI_K3_TEST_DUMP_DIR": DEBUG,
     "SGLANG_NEURON_KIMI_K3_TEST_DUMP_RID": DEBUG,
+    # the prefill's attention and expert all-reduces as n row blocks (parallel/collectives.all_reduce_split)
+    "SGLANG_NEURON_PREFILL_AR_PIECES": DEBUG,
+    # extra neuronx-cc arguments appended to one graph family's list (graph_runner._compile_options)
+    "SGLANG_NEURON_CC_EXTRA_PREFILL": DEBUG,
+    # the prefill MoE hybrid kernel's weight loads on hardware DGE (ops/moe/moe_cte_bf16.hybrid_weight_hwdge)
+    "SGLANG_NEURON_MOE_HYBRID_HWDGE": DEBUG,
+    # the prefill MoE token-to-block mapping in one NKI kernel (ops/moe/block_map)
+    "SGLANG_NEURON_MOE_BLOCK_MAP": DEBUG,
+    # the prior-KV segment tile of a prefill bucket that is not a supported tile (graph_runner.prefill_kv_tile)
+    "SGLANG_NEURON_PREFILL_KV_TILE": DEBUG,
+    "SGLANG_NEURON_DECODE_CONTEXTS": DEBUG,
+    # the decode contexts below the whole one, replacing its quarter and half (graph_runner.BucketConfig)
+    "SGLANG_NEURON_DECODE_CONTEXT_LADDER": DEBUG,
+    "SGLANG_NEURON_CC_EXTRA_DECODE": DEBUG,
     "SGLANG_NEURON_PROFILE_DIR": DEBUG,
     "SGLANG_NEURON_PROFILE_RANKS": DEBUG,
     "SGLANG_NEURON_PROFILE_DEVICE_MODE": DEBUG,
-    **{f"SGLANG_NEURON_PROFILE_SERVE_{field}": DEBUG for field in ("RANKS", "START", "STEPS")},
+    **{f"SGLANG_NEURON_PROFILE_SERVE_{field}": DEBUG for field in ("RANKS", "START", "STEPS", "PHASE")},
     # the SGLang Diffusion platform (sglang_neuron/diffusion/envs.py; docs/model-recipes/flux1-dev.md)
     "SGLANG_NEURON_REQUIRE_NKI_KERNELS": DEBUG,
     "SGLANG_NEURON_DISABLE_NKI_KERNELS": DEBUG,

@@ -82,10 +82,11 @@ def _is_remote_dram(server_args) -> bool:
 def _unserved_speculative(server_args, spec=None) -> bool:
     """An algorithm other than NEURON_MTP and those the model's own speculative worker serves
     (catalog.ModelSpec.speculative_algorithms)."""
+    from sglang_neuron.speculative.neuron_eagle3 import is_neuron_eagle3
     from sglang_neuron.speculative.neuron_mtp import is_neuron_mtp
 
     algorithm = getattr(server_args, "speculative_algorithm", None)
-    return (bool(algorithm) and not is_neuron_mtp(algorithm)
+    return (bool(algorithm) and not is_neuron_mtp(algorithm) and not is_neuron_eagle3(algorithm)
             and str(algorithm).upper() not in getattr(spec, "speculative_algorithms", ()))
 
 
@@ -480,6 +481,8 @@ def _check_plugin_env(server_args) -> None:
     env_registry.refuse_unknown()
     # before sampling, whose import reads it with a bare int()
     env_registry.non_negative_int("SGLANG_NEURON_MAX_TOP_LOGPROBS")
+    if os.environ.get("SGLANG_NEURON_SAMPLED_DECODE_O2") is not None:
+        env_registry.zero_or_one("SGLANG_NEURON_SAMPLED_DECODE_O2")
     from sglang_neuron import envs, sampling
     from sglang_neuron.distributed import pp_boundary_dump
     from sglang_neuron.model_executor import host_trace, profiling
@@ -552,6 +555,15 @@ def check_host_sampler(server_args, megakernel=None, spec=None) -> None:
     from sglang_neuron import sampling
     from sglang_neuron.sglang_patches import source_guard
 
+    if sampling.device_grammar() and sampling.sampler_mode() != sampling.HOST_SAMPLER:
+        # under the overlap schedule a batch with a grammar row launches at its delayed sample
+        # (graph_runner._grammar_defers); the others stay overlapped
+        algorithm = getattr(server_args, "speculative_algorithm", None)
+        # NEURON_EAGLE3 masks its grammar requests itself (one verify row each, after SGLang's grammar barrier)
+        eagle3 = str(algorithm or "").upper() == "NEURON_EAGLE3"
+        if (getattr(server_args, "enable_speculative_decoding", False) or algorithm) and not eagle3:
+            raise ValueError("SGLANG_NEURON_DEVICE_GRAMMAR=1 is not served with speculative decoding")
+        return
     if sampling.sampler_mode() != sampling.HOST_SAMPLER:
         return
     source_guard.check_targets(_HOST_SAMPLER_SOURCES_MD5, __name__)
@@ -656,7 +668,7 @@ class NeuronSRTPlatform(SRTPlatform, NeuronDeviceMixin):
         # backend resolves, even a PD prefill server's disabled one (cuda_graph_setup.capture_decode_graph)
         server_args.enable_torch_compile = True
         # the device sampler refuses constrained requests at admission; the host sampler uses SGLang's grammar backend
-        if sampling.sampler_mode() != sampling.HOST_SAMPLER:
+        if sampling.sampler_mode() != sampling.HOST_SAMPLER and not sampling.device_grammar():
             server_args.grammar_backend = "none"
         # SGLang's idle mem-leak check counts pool slots the NEFF still holds
         # between steps; make it a warning.

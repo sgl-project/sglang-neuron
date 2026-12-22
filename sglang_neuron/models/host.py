@@ -4,6 +4,7 @@ graphs (both on an aggregated server), follows each with the device sampler unle
 forward or the host samples, and loads their weights. A model's host names itself and builds its graphs."""
 
 import logging
+import os
 import shlex
 from types import MappingProxyType
 from typing import Iterable, Mapping, Tuple
@@ -19,6 +20,17 @@ from sglang_neuron.parallel.state import initialize_neuron_parallel_state
 
 logger = logging.getLogger(__name__)
 
+
+
+
+def sampling_decode_o2() -> bool:
+    """SGLANG_NEURON_SAMPLED_DECODE_O2: whether a decode that traces the device sampler's top-k (topk_topp, or top
+    logprobs) compiles at -O2. Default on under topk_topp (gated: same seeded draws, teacher-forced gate unchanged),
+    off for top logprobs on the other modes; 0 or 1 sets it for both."""
+    raw = os.environ.get("SGLANG_NEURON_SAMPLED_DECODE_O2")
+    if raw is None:
+        return sampling.sampler_mode() == "topk_topp"
+    return raw == "1"
 
 class ModelHost(NeuronModel):
     """``name`` names the model in messages; ``build_graph(phase, config)`` builds one role graph on the host."""
@@ -54,6 +66,12 @@ class ModelHost(NeuronModel):
         # a prefilling role keeps its forwards on the chunk grid the segmented kernel's tiles are compiled for
         segmented_prefill_cache_policy(self.phase)
         phases = ("prefill", "decode") if self.phase == "all" else (self.phase,)
+        if self.phase == "prefill":
+            from sglang_neuron.sglang_patches import pd_prefill_local
+
+            if pd_prefill_local.enabled():
+                # a PD prefill that serves short requests whole runs their decode steps too
+                phases = ("prefill", "decode")
         # Built on the host: load_weights replaces each parameter with its device tensor, so the weights reach the
         # device once. Building on the device would hold two copies at the peak and leave no room for the LNC2
         # scratchpad at the top of HBM, and the NEFF load would fail.
@@ -101,7 +119,10 @@ class ModelHost(NeuronModel):
     def neuron_compiler_args(self, phase: str, default_args: list[str]) -> list[str]:
         """The decode compiles at -O2, without the modular-flow threshold, unless it traces the device sampler's top-k
         (top logprobs, or topk_topp), which -O2 miscompiles; a router's top-k is unaffected. Prefill keeps defaults."""
-        if phase != "decode" or sampling.MAX_TOP_LOGPROBS > 0 or sampling.sampler_mode() == "topk_topp":
+        # SGLANG_NEURON_SAMPLED_DECODE_O2 (default 1 under topk_topp, 0 otherwise): -O2 for those decodes too. Their
+        # top-k now runs in NKI kernels (sampling_topk), which the XLA optimization level does not compile; 0 keeps -O1
+        if phase != "decode" or ((sampling.MAX_TOP_LOGPROBS > 0 or sampling.sampler_mode() == "topk_topp")
+                                 and not sampling_decode_o2()):
             return default_args
         prefix = "--internal-hlo2tensorizer-options="
         args = []
@@ -219,12 +240,22 @@ class SampledExecution(nn.Module):
 
     def forward(self, **kwargs):
         rank = self.group.rank_in_group_tensor
+        vocab_mask = kwargs.pop("sampling_vocab_mask", None)  # SGLANG_NEURON_DEVICE_GRAMMAR
+        temps = kwargs.get("sampling_temperatures")
+        if self.mode == "topk_topp" and temps is not None and temps.ndim == 2:
+            # topk_topp's all-greedy decode steps (SGLANG_NEURON_SAMPLER_GREEDY_TAIL, temperatures [rows, 1]): the
+            # tokens its temperature-0 rows take, without the draw's noise, filter pool and their gather
+            for name in ("sampling_temperatures", "sampling_seeds", "sampling_filters"):
+                kwargs.pop(name, None)
+            return sampling.greedy_sharded_logits(sampling.mask_vocab(self.model_graph(**kwargs), vocab_mask),
+                                                  self.group, rank, self.vocabulary_size)
         if self.mode == "greedy":
-            return sampling.greedy_sharded_logits(self.model_graph(**kwargs), self.group, rank, self.vocabulary_size)
+            return sampling.greedy_sharded_logits(sampling.mask_vocab(self.model_graph(**kwargs), vocab_mask),
+                                                  self.group, rank, self.vocabulary_size)
         temperatures = kwargs.pop("sampling_temperatures")
         seeds = kwargs.pop("sampling_seeds")
         filters = kwargs.pop("sampling_filters", None)
-        logits = self.model_graph(**kwargs)
+        logits = sampling.mask_vocab(self.model_graph(**kwargs), vocab_mask)
         keys = sampling.noise_row_keys(seeds, sampling.sampled_positions(kwargs["positions"],
                                                                          kwargs["sampling_positions"]))
         if self.mode == "topk_topp":

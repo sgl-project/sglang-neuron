@@ -3,8 +3,14 @@
 expert's MLP (SiLU, or GPT-OSS's clamped SwiGLU with biases) on blocks of the tokens routed to it, the token-to-block
 mapping from build_blockwise_mapping, so an expert's weights are read once per block of its own tokens. The kernel has
 no dynamic loop: it runs every block the routing could fill (every token's top-k on this rank), the ones no token
-filled included, each at a full block's cost. On a CPU the torch path computes the same blocks."""
+filled included, each at a full block's cost. On a CPU the torch path computes the same blocks.
 
+moe_experts_hybrid runs the kernel library's shard-on-I hybrid kernel instead, with no static blocks: a hardware loop
+over only the blocks the routing filled (the mapping puts them first and counts them in its conditions), on
+HYBRID_BLOCK-token blocks, each expert's intermediate split over the two cores of the logical NeuronCore. It suits a
+rank of few whole experts (expert parallelism), where most of the static kernel's blocks are empty."""
+
+import contextlib
 from typing import Optional
 
 import nki
@@ -20,10 +26,11 @@ from nkilib.core.moe.moe_cte.moe_cte import (
     SkipMode,
 )
 from nkilib.core.moe.moe_cte.moe_cte import moe_cte as _nki_moe_cte
+from nkilib.core.moe.moe_cte.bwmm_shard_on_I import blockwise_mm_baseline_shard_intermediate_hybrid as _nki_hybrid
 from torch import Tensor
 
 from sglang_neuron.backend.stack import wrap_nki
-from sglang_neuron.ops.moe.moe_blockwise import build_blockwise_mapping
+from sglang_neuron.ops.moe.moe_blockwise import block_map_applies, build_blockwise_mapping, build_blockwise_mapping_fused
 from sglang_neuron.ops.moe.swiglu import swiglu_mlp
 from sglang_neuron.utils.hardware_config import get_logical_nc_config
 from sglang_neuron.utils.neuron_utils import can_run_kernel
@@ -81,6 +88,122 @@ def moe_experts_blockwise(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affi
         block_to_expert.reshape(-1, 1))
     # [T, 2, H]: the two cores' partial sums, which the kernel reduces into the first
     return out[:, 0]
+
+
+# the hybrid kernel's block: it takes multiples of 256 tokens
+HYBRID_BLOCK = 256
+
+
+# SGLANG_NEURON_MOE_HYBRID_HWDGE=1: the hybrid kernel's expert weight loads (gate/up and down, one runtime expert
+# index each) on the hardware DMA queues instead of software DGE. The one-device profile at 2048 tokens / 8 local experts
+# shows 98% of its DMA packets on software DGE (GpSimd-driven) and the tensor engine 17% busy. The token gathers
+# (per-row indices) stay on software DGE, which they need. Exact: the same bytes land in the same tiles.
+HYBRID_HWDGE_ENV = "SGLANG_NEURON_MOE_HYBRID_HWDGE"
+_WEIGHT_LOADS = ("load_gate_up_proj_weights_shard_intermediate", "load_down_proj_weight_shard_intermediate_H_tile")
+
+
+class _HwdgeNisa:
+    """``nisa`` with dma_copy defaulting to hardware DGE while ``active`` (an explicit dge_mode is kept)."""
+
+    def __init__(self, nisa):
+        self._nisa, self.active, self.calls = nisa, 0, 0
+
+    def __getattr__(self, name):
+        return getattr(self._nisa, name)
+
+    def dma_copy(self, *args, **kwargs):
+        if self.active and kwargs.get("dge_mode") is None:
+            kwargs["dge_mode"] = self._nisa.dge_mode.hwdge
+            self.calls += 1
+        return self._nisa.dma_copy(*args, **kwargs)
+
+
+@contextlib.contextmanager
+def hybrid_weight_hwdge():
+    """While the hybrid kernel traces: its two weight-load functions issue their dma_copy on hardware DGE."""
+    import importlib
+    import os
+    import sys
+
+    if os.environ.get(HYBRID_HWDGE_ENV, "0") != "1":
+        yield
+        return
+    import nki.isa as nisa
+
+    mod = importlib.import_module("nkilib.core.moe.moe_cte.bwmm_shard_on_I")
+    proxy = _HwdgeNisa(nisa)
+    originals = {name: getattr(mod, name) for name in _WEIGHT_LOADS}
+
+    def scoped(fn):
+        def call(*args, **kwargs):
+            proxy.active += 1
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                proxy.active -= 1
+        return call
+
+    mod.nisa = proxy
+    for name, fn in originals.items():
+        setattr(mod, name, scoped(fn))
+    try:
+        yield
+    finally:
+        mod.nisa = nisa
+        for name, fn in originals.items():
+            setattr(mod, name, fn)
+        print(f"MoE hybrid hwdge traced: {proxy.calls} weight dma_copy -> hwdge", file=sys.stderr, flush=True)
+
+
+@nki.jit(mode="trace")
+def _moe_hybrid_bf16(conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
+                     token_position_to_id, block_to_expert):
+    with hybrid_weight_hwdge():
+        return _moe_hybrid_call(conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight,
+                                down_proj_weight, token_position_to_id, block_to_expert)
+
+
+def _moe_hybrid_call(conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
+                     token_position_to_id, block_to_expert):
+    return _nki_hybrid(
+        conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
+        block_size=HYBRID_BLOCK, token_position_to_id=token_position_to_id, block_to_expert=block_to_expert,
+        # every block in the dynamic loop: a chunk's real tokens may fill fewer than the static count (N - E)
+        num_static_block=0,
+        # the kernel skips an empty slot's token load; it does not support skipping weight loads
+        skip_dma=SkipMode(skip_token=True, skip_weight=False),
+        is_tensor_update_accumulating=True,
+        expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
+    )
+
+
+def moe_experts_hybrid(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affinities: Tensor, top_k: int,
+                       padding_mask: Tensor) -> Tensor:
+    """moe_experts_blockwise's result from the hybrid kernel, which runs only the blocks the routing filled. Same
+    arguments; the experts' sums accumulate in another order, so the bf16 result differs by rounding (rel. RMS about
+    0.4% against moe_experts_blockwise on random routing)."""
+    if not can_run_kernel(hidden):
+        # the torch path's blocks are BLOCK_SIZE rows
+        return moe_experts_blockwise(hidden, gate_up=gate_up, down=down, affinities=affinities, top_k=top_k,
+                                     padding_mask=padding_mask)
+    tokens = hidden.shape[0]
+    from sglang_neuron.ops.moe import block_map
+
+    if block_map.enabled() and block_map_applies(tokens, gate_up.shape[0], top_k, HYBRID_BLOCK):
+        # SGLANG_NEURON_MOE_BLOCK_MAP=1: the same mapping from one kernel, conditions with its trailing 0
+        token_position_to_id, block_to_expert, conditions = build_blockwise_mapping_fused(
+            affinities, num_experts_per_token=top_k, block_size=HYBRID_BLOCK, padding_mask=padding_mask)
+    else:
+        token_position_to_id, block_to_expert, conditions = build_blockwise_mapping(
+            affinities, num_local_experts=gate_up.shape[0], num_experts_per_token=top_k, block_size=HYBRID_BLOCK,
+            moe_group=None, tp_degree=1, padding_mask=padding_mask)
+        # [N + 1]: the loop runs to the count of filled blocks; the last entry stays 0
+        conditions = torch.cat([conditions, conditions.new_zeros(1)])
+    _check_validated(tokens, gate_up.shape[-1])
+    out = wrap_nki(_moe_hybrid_bf16)[get_logical_nc_config()](
+        conditions, hidden, affinities.to(hidden.dtype).reshape(-1, 1), gate_up, down, token_position_to_id,
+        block_to_expert.reshape(-1, 1))
+    return out[:, 0] if out.dim() == 3 else out
 
 
 def _check_validated(tokens: int, intermediate: int) -> None:

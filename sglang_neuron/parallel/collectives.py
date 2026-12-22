@@ -24,6 +24,14 @@ def all_reduce(group: GroupCoordinator, tensor: torch.Tensor, op: str = "sum") -
     return all_reduce_pg(group.device_group, tensor, op, group.world_size)
 
 
+def all_reduce_split(group: GroupCoordinator, tensor: torch.Tensor, pieces: int) -> torch.Tensor:
+    """``all_reduce`` (sum) in ``pieces`` all-reduces over row blocks of ``tensor`` (the same sum): smaller messages can
+    take another runtime algorithm (on trn3 the 4-device RDH all-reduce serves 256 KiB to 7 MiB)."""
+    if pieces <= 1 or tensor.shape[0] % pieces:
+        return all_reduce(group, tensor)
+    return torch.cat([all_reduce(group, part) for part in tensor.chunk(pieces, dim=0)], dim=0)
+
+
 def all_reduce_pg(process_group, tensor: torch.Tensor, op: str = "sum", world_size: int | None = None) -> torch.Tensor:
     """``all_reduce`` on a bare process group (a layer that holds the group itself)."""
     if world_size is None:

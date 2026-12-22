@@ -12,6 +12,7 @@ from nkilib.core.subkernels.indexed_flatten import indexed_flatten
 from torch import Tensor
 
 from sglang_neuron.backend.stack import wrap_nki
+from sglang_neuron.ops.moe.block_map import block_map as _block_map
 from sglang_neuron.parallel import collectives as neuron_collectives
 from sglang_neuron.utils.hardware_config import get_logical_nc_config
 from sglang_neuron.utils.neuron_utils import can_run_kernel
@@ -35,6 +36,12 @@ def build_blockwise_mapping(expert_affinities: Tensor, *, num_local_experts: int
     selected = ((expert_affinities != 0) & padding_mask.to(torch.bool).unsqueeze(1)).to(torch.float32)
     chunk = min(tokens, _MAX_CHUNK)
     f_len = min(128, tokens // 16)
+    if tokens % 512 == 0 and not (block_size % f_len == 0 and tokens % f_len == 0 and (tokens // f_len) % 16 == 0):
+        # a bucket of a multiple of 512 tokens whose default row length misses the kernels' limits (1536: 96 slots):
+        # the longest power-of-two row that fits, so the mapping stays on the kernels (the same mapping, another
+        # row length) rather than the torch path's scatter. The supported buckets keep their row length.
+        f_len = next((f for f in (64, 32, 16) if block_size % f == 0 and tokens % f == 0 and (tokens // f) % 16 == 0),
+                     f_len)
     sharded = tp_degree > 1 and num_local_experts % tp_degree == 0
     experts_per_rank = num_local_experts // tp_degree if sharded else num_local_experts
     num_blocks = _num_blocks(tokens, num_experts_per_token, num_local_experts, block_size)
@@ -47,6 +54,26 @@ def build_blockwise_mapping(expert_affinities: Tensor, *, num_local_experts: int
             selected, num_local_experts, experts_per_rank, sharded, num_blocks, block_size, tokens, moe_group)
     conditions = torch.any(token_position_to_id.view(num_blocks, block_size) != -1, dim=1).to(torch.int32)
     return token_position_to_id.to(torch.int32), block_to_expert.to(torch.int32), conditions
+
+
+def build_blockwise_mapping_fused(expert_affinities: Tensor, *, num_experts_per_token: int, block_size: int,
+                                  padding_mask: Tensor):
+    """build_blockwise_mapping's ``(token_position_to_id, block_to_expert, conditions + [0])`` for one rank's whole
+    experts (no expert TP) from one NKI kernel (ops.moe.block_map, SGLANG_NEURON_MOE_BLOCK_MAP=1); the same integers.
+    conditions carries the hybrid kernel's trailing 0 (N + 1 entries)."""
+    tokens, experts = expert_affinities.shape
+    selected = ((expert_affinities != 0) & padding_mask.to(torch.bool).unsqueeze(1)).to(torch.float32)
+    num_blocks = _num_blocks(tokens, num_experts_per_token, experts, block_size)
+    flat, block_to_expert, conditions = wrap_nki(_block_map)[get_logical_nc_config()](
+        selected.t().contiguous(), block_size=block_size, num_blocks=num_blocks)
+    return flat, block_to_expert, conditions
+
+
+def block_map_applies(tokens: int, experts: int, top_k: int, block_size: int) -> bool:
+    """The fused kernel's limits: at most 8 local experts, whole blocks and partition tiles of tokens, the block count
+    within a partition tile."""
+    return (experts <= 8 and block_size & (block_size - 1) == 0 and tokens % block_size == 0 and tokens % 128 == 0
+            and _num_blocks(tokens, top_k, experts, block_size) + 1 <= 128)
 
 
 def _num_blocks(tokens: int, top_k: int, experts: int, block_size: int) -> int:

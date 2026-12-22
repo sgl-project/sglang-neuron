@@ -55,6 +55,11 @@ def gate_up_loader(rows: int, fused: bool) -> SafetensorsWeightLoader:
     return SafetensorsWeightLoader(transform=transform)
 
 
+def full_table_loader() -> SafetensorsWeightLoader:
+    """A table every rank holds whole (QWEN3_VL_EMBED_FULL's embedding)."""
+    return SafetensorsWeightLoader(transform=lambda slices, rank: slices[0][:])
+
+
 def vocab_rows_loader(rows: int, hidden_size: int) -> SafetensorsWeightLoader:
     """A vocabulary-sharded [V, H] table (the embedding, the LM head): this rank's rows, the last shard padded."""
     return SafetensorsWeightLoader(transform=lambda slices, rank: pad_to_shape(

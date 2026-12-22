@@ -19,6 +19,8 @@ neuron = "sglang_neuron:activate"
 
 [project.entry-points."sglang.srt.plugins"]
 neuron_hooks = "sglang_neuron.general_plugin:register"
+# QWEN3_VL_TOOL_NAME_EARLY and QWEN3_VL_TFT_TRACE (sglang_neuron/tool_stream.py); nothing without them
+neuron_tool_stream = "sglang_neuron.tool_stream:register"
 
 [project.entry-points."sglang.multimodal_gen.platforms"]
 neuron_diffusion = "sglang_neuron.diffusion:activate"

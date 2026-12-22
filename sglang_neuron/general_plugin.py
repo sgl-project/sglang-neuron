@@ -257,7 +257,24 @@ def check_launch() -> None:
                            "installs its hooks only under it: launch with SGLANG_PLATFORM=neuron")
 
 
+# Architectures served text only whose SGLang tree does not list them for --language-model-only: the Neuron graphs
+# build their language model alone (models/qwen3_vl_moe), so the flag refuses media input as it does for Muse-Glimmer.
+_LANGUAGE_MODEL_ONLY = ("Qwen3VLMoeForConditionalGeneration",)
+
+
+def _allow_language_model_only() -> None:
+    from sglang.srt.server_args import ServerArgs
+
+    listed = tuple(ServerArgs.LANGUAGE_MODEL_ONLY_ARCHITECTURES)
+    ServerArgs.LANGUAGE_MODEL_ONLY_ARCHITECTURES = listed + tuple(a for a in _LANGUAGE_MODEL_ONLY if a not in listed)
+
+
 def _register_launch_hooks() -> None:
+    _allow_language_model_only()
+    # the tokenizer-side image processor resizes Qwen3-VL-MoE images to the vision graph's one size
+    from sglang_neuron.sglang_patches import qwen3_vl_image_size
+
+    qwen3_vl_image_size.register()
     from sglang_neuron.managers.logprob_errors import convert_logprob_style
     from sglang_neuron.sglang_patches import (bootstrap_listen_backlog, crash_diagnostics_platform,
                                               decode_radix_prefill_chunks, detokenizer_sender, gpt_oss_backend_check,
@@ -271,6 +288,10 @@ def _register_launch_hooks() -> None:
     from sglang_neuron.speculative import neuron_mtp
 
     neuron_mtp.register()
+    # --speculative-algorithm NEURON_EAGLE3 (Qwen3-VL's EAGLE-3 head, QWEN3_VL_SPEC_EAGLE3)
+    from sglang_neuron.speculative import neuron_eagle3
+
+    neuron_eagle3.register()
     # a prefill's bootstrap server runs beside the tokenizer manager, in the launching process; it also relays each
     # prefill rank's chunk grid to the decodes
     bootstrap_listen_backlog.register(HookRegistry, HookType.REPLACE)
@@ -403,6 +424,10 @@ def _register() -> None:
     if sampling.sampler_mode() in sampling.DRAWING_MODES:
         HookRegistry.register("sglang.srt.sampling.sampling_batch_info.SamplingBatchInfo.from_schedule_batch",
                               _sampling_info_with_seeds, HookType.AROUND)
+    # SGLANG_NEURON_TOOL_ARGS_WS=1: forced tool calls' arguments may start with JSON whitespace
+    from sglang_neuron.sglang_patches import tool_args_whitespace
+
+    tool_args_whitespace.register(HookRegistry, HookType.AROUND)
 
     # the scheduler: one request per prefill forward
     HookRegistry.register("sglang.srt.managers.schedule_policy.PrefillAdder.add_chunked_req", _note_chunked_request,
@@ -837,6 +862,14 @@ def _sample_on_device(original_fn, self, logits_output, forward_batch, *args, **
     (neuron_pending_sample) the hook returns only its tokens and records the requested top-logprob counts on it."""
     import torch
 
+    deferred = getattr(logits_output, "neuron_deferred", None)
+    if deferred is not None:
+        # SGLANG_NEURON_DEVICE_GRAMMAR under overlap: the step launches now, after the previous result was processed
+        # (graph_runner._grammar_defers); its result becomes this one, which the scheduler holds
+        logits_output.neuron_deferred = None
+        launched = deferred()
+        for name, value in vars(launched).items():
+            setattr(logits_output, name, value)
     ns = getattr(logits_output, "neuron_sample", None)
     if ns is None:
         return original_fn(self, logits_output, forward_batch, *args, **kwargs)

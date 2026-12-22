@@ -116,6 +116,17 @@ def register_hooks(registry, hook_type) -> None:
     if policy.role == "prefill":
         # the sender's transfer worker, which waits for its WRITEs
         nixl_await_poll.register(registry, replace)
+        from sglang_neuron.sglang_patches import pd_prefill_first_token
+
+        if pd_prefill_first_token.enabled():
+            # a streamed request's first token leaves the prefill while its KV moves (the balancer's
+            # --prefill-first-token sends it to the client)
+            pd_prefill_first_token.register(registry, around)
+        from sglang_neuron.sglang_patches import pd_prefill_local
+
+        if pd_prefill_local.enabled():
+            # the balancer's short requests (--local-max-tokens) run whole on the prefill, with no KV hand-off
+            pd_prefill_local.register(registry, around)
     nixl_decode_listener.register(registry, replace)
     pd_decode_kv_quarantine.register(registry, replace)
     if policy.role == "decode":

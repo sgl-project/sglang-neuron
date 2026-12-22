@@ -75,6 +75,9 @@ def _effective_temperatures(fb) -> Optional[torch.Tensor]:
     return t
 
 
+# _warm_shapes' kind of a decode shape's all-greedy program (SGLANG_NEURON_SAMPLER_GREEDY_TAIL)
+GREEDY_TAIL_KIND = "decode-greedy-tail"
+
 P_MAX = 128  # attention kernel tile; a context must be a multiple of it
 
 
@@ -181,6 +184,16 @@ class BucketConfig:
         tile = _lnc_degree() * P_MAX
         max_model_len = _round_up(max_model_len, tile)
         contexts = sorted({_round_up(max_model_len // q, tile) for q in ((4, 2, 1) if decode_context_ladder else (1,))})
+        # opt-in: the decode contexts below the whole one replaced by a comma list (token counts, each rounded up to
+        # whole tiles); the whole context keeps its graph. Swaps a shorter rung in rather than adding one: Qwen3-VL-MoE at
+        # 32k with a 2048 or 4096 rung added died warming its 17th decode graph (sequencer BAD_OPCODE)
+        ladder = [int(c) for c in os.environ.get(DECODE_CONTEXT_LADDER_ENV, "").split(",") if c.strip()]
+        if ladder:
+            contexts = sorted({_round_up(c, tile) for c in ladder if 0 < c < max_model_len} | {max_model_len})
+        # opt-in: more decode contexts (comma list of token counts, each rounded up to whole tiles), so a row runs a graph
+        # nearer its length; the decode attention reads the whole context of its graph
+        extra = [int(c) for c in os.environ.get(DECODE_CONTEXTS_ENV, "").split(",") if c.strip()]
+        contexts = sorted(set(contexts) | {_round_up(c, tile) for c in extra if 0 < c < max_model_len})
         if kv_shards > 1:
             from sglang_neuron.distributed.decode_context_parallel import decode_context
 
@@ -255,12 +268,31 @@ def decode_batch_buckets(listed, max_running_requests: int) -> List[int]:
     return sorted({int(b) for b in listed or () if 0 < int(b) <= max_running_requests} | {max_running_requests})
 
 
-def check_prefill_tiles(token_buckets) -> None:
-    """The plugin's segmented prefill kernel takes the prefill token bucket as its KV segment tile, and it compiles
-    silently and generates garbage on a tile it does not support: refuse such a bucket before compiling."""
+PREFILL_KV_TILE_ENV = "SGLANG_NEURON_PREFILL_KV_TILE"
+DECODE_CONTEXTS_ENV = "SGLANG_NEURON_DECODE_CONTEXTS"
+DECODE_CONTEXT_LADDER_ENV = "SGLANG_NEURON_DECODE_CONTEXT_LADDER"
+
+
+def prefill_kv_tile(bucket: int) -> int:
+    """The segmented prefill kernel's prior-KV segment tile for a prefill token bucket: the bucket itself, or, for a
+    bucket that is not a supported tile, SGLANG_NEURON_PREFILL_KV_TILE (opt-in, a supported tile dividing the bucket,
+    e.g. 512 for a 1536 bucket). The kernel sizes the active segment by the query rows, not the tile, so rows and tile
+    may differ; a supported bucket keeps itself as its tile, so its graph is unchanged with the variable set."""
     from sglang_neuron.utils.bucket_utils import SUPPORTED_KV_SEGMENT_SIZES
 
-    bad = sorted({tb for tb in token_buckets if tb not in SUPPORTED_KV_SEGMENT_SIZES})
+    tile = int(os.environ.get(PREFILL_KV_TILE_ENV, "0") or 0)
+    if tile and bucket not in SUPPORTED_KV_SEGMENT_SIZES and bucket % tile == 0:
+        return tile
+    return bucket
+
+
+def check_prefill_tiles(token_buckets) -> None:
+    """The plugin's segmented prefill kernel takes the prefill token bucket (or prefill_kv_tile's tile) as its KV
+    segment tile, and it compiles silently and generates garbage on a tile it does not support: refuse such a bucket
+    before compiling."""
+    from sglang_neuron.utils.bucket_utils import SUPPORTED_KV_SEGMENT_SIZES
+
+    bad = sorted({tb for tb in token_buckets if prefill_kv_tile(tb) not in SUPPORTED_KV_SEGMENT_SIZES})
     if bad:
         raise ValueError(
             f"prefill token bucket(s) {bad} are not supported KV segment tiles {sorted(SUPPORTED_KV_SEGMENT_SIZES)}: "
@@ -379,6 +411,9 @@ class NeuronModelRuntime:
         self.model_tp_rank = get_attn_tp_group().rank_in_group
         self.model_tp_size = get_attn_tp_group().world_size
         self.rank_tensor = torch.tensor([self.model_tp_rank], dtype=torch.int32, device=neuron_device())
+        from sglang_neuron import sampling as _sampling
+
+        self._device_grammar = _sampling.device_grammar()
         sa = model_runner.server_args
         role = str(getattr(sa, "disaggregation_mode", "null"))
         # graph families: a disaggregated role builds its own phase only; an aggregated server builds one runtime per
@@ -389,7 +424,9 @@ class NeuronModelRuntime:
                              "server builds one runtime per phase")
         self.disaggregated_decode = role == "decode"
         model_phase = getattr(sgl_model, "phase", None)
-        if model_phase is not None and model_phase != "all" and self.graphs != model_phase:
+        # a PD prefill that serves short requests whole (sglang_patches/pd_prefill_local) builds both graphs
+        if (model_phase is not None and model_phase != "all" and self.graphs != model_phase
+                and self.graphs not in (getattr(sgl_model, "model_graphs", None) or {})):
             raise ValueError(f"Runtime graphs={self.graphs} do not match model role={model_phase}")
         from sglang_neuron import serving_policy, sglang_tree
 
@@ -635,6 +672,11 @@ class NeuronModelRuntime:
         customize = getattr(self.sgl_model, "neuron_compiler_args", None)
         if customize is not None:
             compiler_args = customize(self.graphs, compiler_args)
+        # opt-in: extra neuronx-cc arguments for this family (e.g. a tensorizer option), part of the NEFF cache key
+        extra = os.environ.get(f"SGLANG_NEURON_CC_EXTRA_{str(self.graphs).upper()}", "")
+        if extra:
+            import shlex
+            compiler_args = list(compiler_args) + shlex.split(extra)
         return {"compiler_args": compiler_args}
 
     def build_compiled(self):
@@ -647,6 +689,11 @@ class NeuronModelRuntime:
         # server, an aggregated one too: its calls differ between steps only in tensors (what the direct submit, which
         # takes tensor guards only, relies on)
         declared_direct = self.graphs == "decode" and getattr(self, "megakernel_direct_submit", False)
+        # SGLANG_NEURON_DECODE_DIRECT_SUBMIT=1: any decode graph family takes the direct submit too. Its calls differ
+        # between steps only in tensors (the step's ids, positions, slots, tables, sampling rows); its other arguments
+        # are each decode shape's constants
+        declared_direct = declared_direct or (self.graphs == "decode"
+                                              and os.environ.get("SGLANG_NEURON_DECODE_DIRECT_SUBMIT", "0") == "1")
         if self.disaggregated_decode or declared_direct:
             # Every step re-evaluates dynamo's guards over a kwargs tree with one metadata dict per layer. A decode
             # role's calls differ between steps only in tensors, so keeping the tensor guards loses no check that
@@ -678,11 +725,13 @@ class NeuronModelRuntime:
         # a megakernel's decode program that declares it hands its steps straight to the bound executor, past the
         # layers above it that only cost host time on a graph of warmed shapes (backend.direct_submit)
         self.direct_submit = None
-        if not cpu_mode and self.graphs == "decode" and getattr(self, "megakernel_direct_submit", False):
+        if not cpu_mode and declared_direct:
             from sglang_neuron.backend import direct_submit
 
             self.direct_submit = direct_submit.for_runtime(
-                self.execution_model, guard_filter_fn=guard_filter_fn, shapes=shapes, name="megakernel decode graph")
+                self.execution_model, guard_filter_fn=guard_filter_fn, shapes=shapes,
+                name="megakernel decode graph" if getattr(self, "megakernel_direct_submit", False) else "decode graph",
+                key=direct_submit.shape_and_table_key)
         # a direct step's execution is a model execution of the program-switch fence like a compiled call's (a direct
         # step calls no compiled graph, so it enters the fence's model call itself): on an aggregated server a prefill
         # after direct decode steps must still meet the ranks at the switch
@@ -703,6 +752,14 @@ class NeuronModelRuntime:
             shapes += [("prefill", tb, None) for tb in self.buckets.prefill_token_buckets]
         else:
             shapes += [("decode", bs, c) for bs in self.buckets.num_seqs_buckets for c in self.buckets.decode_contexts]
+            from sglang_neuron import sampling
+
+            if getattr(self, "sampler_mode", None) == "topk_topp" and sampling.greedy_tail():
+                # SGLANG_NEURON_SAMPLER_GREEDY_TAIL: each decode shape's program for all-greedy steps
+                # (batch buckets up to SGLANG_NEURON_SAMPLER_GREEDY_TAIL_MAX_ROWS: a 13-row one next to the rest
+                # failed its warm-up with NRT 1004, as other extra programs beside the 13-row graph do)
+                shapes += [(GREEDY_TAIL_KIND, bs, c) for bs in self.buckets.num_seqs_buckets
+                           if bs <= sampling.greedy_tail_max_rows() for c in self.buckets.decode_contexts]
         return shapes
 
     def warmup_all(self):
@@ -734,7 +791,11 @@ class NeuronModelRuntime:
             group = sgl_ps.get_tp_group().cpu_group
         for kind, bucket, context in shapes:
             logger.info("[neuron] warm %s bucket=%d%s", kind, bucket, f" context={context}" if context else "")
-            kwargs = self._synthetic_inputs(kind, bucket, context)
+            self._warming_greedy_tail = kind == GREEDY_TAIL_KIND
+            try:
+                kwargs = self._synthetic_inputs("decode" if kind == GREEDY_TAIL_KIND else kind, bucket, context)
+            finally:
+                self._warming_greedy_tail = False
             # torch-neuronx compiles the shape's graph at this call; its executors' NEFFs belong to the shape
             with stack.compile_scope(self.compiler_args), \
                     spmd_check.warming(f"{self.graphs}:{kind}:{bucket}:{context}", group, self.tp_size):
@@ -1045,7 +1106,7 @@ class NeuronModelRuntime:
             if self.kv_cp_size > 1:
                 # this rank's own tokens of every page, as its compacted kernel slots
                 slot_mapping = self._cp_rank_slots(slot_mapping)
-            kv_segment = T  # the fixed segment tile, equal to the bucket
+            kv_segment = prefill_kv_tile(T)  # the fixed segment tile: the bucket, or SGLANG_NEURON_PREFILL_KV_TILE
             sampling_positions = torch.tensor([n - 1], dtype=torch.long)
             padded_reqs = 1
             max_query_len = T
@@ -1100,7 +1161,13 @@ class NeuronModelRuntime:
             if md.is_prefill:
                 window_hosts.append(hybrid_swa.window_blocks(self.window_pool, block_table, self.block_size))
         dcp_keys = [] if bounds is None else [key for key in bounds if key[0] != "start_blocks"]
-        uploaded = upload_many(hosts + window_hosts + [bounds[key] for key in dcp_keys], dev)
+        # a subclass's own per-step host inputs of a decode (decode_extra_hosts), in the same upload
+        extra = self.decode_extra_hosts(md, bucket, n) if not md.is_prefill else {}
+        extra_d = None
+        uploaded = upload_many(hosts + window_hosts + [bounds[key] for key in dcp_keys] + list(extra.values()), dev)
+        if extra:
+            extra_d = dict(zip(extra, uploaded[len(uploaded) - len(extra):]))
+            uploaded = uploaded[:len(uploaded) - len(extra)]
         dcp_d = dict(zip(dcp_keys, uploaded[len(hosts) + len(window_hosts):]))
         window_d = uploaded[len(hosts):len(hosts) + len(window_hosts)]
         uploaded = uploaded[:len(hosts)]
@@ -1180,7 +1247,39 @@ class NeuronModelRuntime:
 
         if self.sampler_mode in DRAWING_MODES:
             out.update(self._sampling_inputs(md, n, padded_reqs, temperatures, seeds, dev, filters))
+            if self._greedy_tail_step(md, n, temperatures, padded_reqs):
+                # the greedy-tail program's marker is the temperatures' shape, [rows, 1] (models/host.py): the
+                # compiled graph's guards are tensor guards, so the two programs differ in an input's shape, not in
+                # which inputs a step passes
+                out["sampling_temperatures"] = self._staged("sampling_temperatures_greedy_tail",
+                                                            torch.zeros(padded_reqs, 1, dtype=torch.float32), dev)
+        if self._device_grammar:
+            out["sampling_vocab_mask"] = self._grammar_input(md, padded_reqs, dev)
+        if extra_d:  # last, where a subclass adding its own upload puts them: the same argument order
+            out.update(extra_d)
         return out
+
+    def decode_extra_hosts(self, md, bucket: int, n: int) -> dict:
+        """A subclass's per-step decode inputs as host tensors (graph argument name -> tensor), uploaded with the
+        step's own inputs in one upload_many; none here."""
+        return {}
+
+    def _greedy_tail_step(self, md, n: int, temperatures, rows: int) -> bool:
+        """SGLANG_NEURON_SAMPLER_GREEDY_TAIL (sampling.greedy_tail): a topk_topp decode step whose real rows are all
+        greedy (temperature 0 after _effective_temperatures) passes its temperatures as [rows, 1], so it runs the decode
+        program whose tail is the greedy sampler. The warm-up warms that program beside the drawing one (_warm_shapes);
+        dummy and idle steps (no temperatures) keep the drawing program."""
+        from sglang_neuron import sampling
+
+        if (md.is_prefill or self.sampler_mode != "topk_topp" or not sampling.greedy_tail()
+                or rows > sampling.greedy_tail_max_rows()):
+            return False
+        if getattr(self, "_warming_greedy_tail", False):
+            return True
+        if temperatures is None or n <= 0:
+            return False
+        tt = temperatures.to("cpu", torch.float32).reshape(-1)[:n]
+        return tt.numel() == n and not bool((tt > 0).any())
 
     def _sampling_inputs(self, md, n: int, rows: int, temperatures, seeds, dev, filters=None) -> dict:
         """Per-row inputs of the sampled device modes, padded to the graph's rows.
@@ -1221,6 +1320,83 @@ class NeuronModelRuntime:
             return {name: upload(value, dev) for name, value in host.items()}
         return {name: self._staged(name, value, dev) for name, value in host.items()}
 
+    def _grammar_input(self, md, rows: int, dev):
+        """SGLANG_NEURON_DEVICE_GRAMMAR: this rank's vocabulary shard of the step's grammar mask, uint8 [rows, shard]
+        (1: allowed). Rows without a grammar, padding and synthetic dispatches allow every token."""
+        from sglang_neuron import sampling
+        from sglang_neuron.backend.device_io import upload
+
+        width = -(-self.vocab_size // self.model_tp_size)
+        if getattr(md, "grammar_placeholder", False):
+            # an early-built step's stand-in, replaced at the launch: its own staged copy, so the step's mask keeps its
+            return self._staged(("sampling_vocab_mask", "allow"), torch.ones(rows, width, dtype=torch.uint8), dev)
+        bitmask = getattr(md, "grammar_bitmask", None)
+        host = (torch.ones(rows, width, dtype=torch.uint8) if bitmask is None
+                else sampling.grammar_shard_mask(bitmask, rows, self.model_tp_rank * width, width))
+        if bitmask is not None and self.model_tp_rank == 0:
+            self._grammar_logged = getattr(self, "_grammar_logged", 0) + 1
+            if self._grammar_logged <= 40 or self._grammar_logged % 500 == 0:
+                logger.info("[neuron] grammar mask step %d (%s): rows %d, allowed per row in rank 0's shard %s",
+                            self._grammar_logged, "prefill" if md.is_prefill else "decode", rows,
+                            host.sum(dim=1).tolist())
+        if md.is_prefill:
+            return upload(host, dev)
+        return self._staged("sampling_vocab_mask", host, dev)
+
+    def _grammar_defers(self, fb, pp_proxy=None) -> bool:
+        """SGLANG_NEURON_DEVICE_GRAMMAR under the overlap schedule: a batch with a grammar row launches at its sample.
+        SGLang's worker then delays that sample (TpModelWorker.forward_batch_generation's delay_sample_func, taken for
+        a batch whose sampling_info carries grammars) until the previous batch's result is processed, so the grammars
+        have accepted the previous step's tokens when the step's mask is filled. Batches without a grammar launch at
+        their forward, overlapped as before."""
+        if not (self._device_grammar and self.async_execution) or pp_proxy is not None:
+            return False
+        if getattr(self, "pp_active", False):
+            return False
+        return getattr(getattr(fb, "sampling_info", None), "grammars", None) is not None
+
+    @staticmethod
+    def _deferred(rows: int, launch) -> LogitsProcessorOutput:
+        """A step whose launch waits for its sample (``_grammar_defers``): general_plugin's sample hook calls
+        ``neuron_deferred`` and takes the launched step's result into this one."""
+        res = LogitsProcessorOutput(next_token_logits=torch.zeros((rows, 0), dtype=torch.float32), hidden_states=None)
+        res.neuron_deferred = launch
+        return res
+
+    def _note_grammar(self, fb, md) -> None:
+        """SGLANG_NEURON_DEVICE_GRAMMAR: the batch's grammar bitmask on md (None: no row has a grammar), filled as
+        SGLang's SamplingBatchInfo.update_regex_vocab_mask fills it, on the host."""
+        if not self._device_grammar:
+            return
+        md.grammar_bitmask = None
+        si = getattr(fb, "sampling_info", None)
+        grammars = getattr(si, "grammars", None)
+        if not grammars:
+            return
+        from sglang.srt.constrained.base_grammar_backend import GrammarRow
+
+        first = next((g for g in grammars if g), None)
+        if first is None:
+            return
+        rows = len(grammars)
+        mask = first.allocate_vocab_mask(vocab_size=si.vocab_size, batch_size=rows, device="cpu")
+        entries = [GrammarRow(row=i, grammar=g) for i, g in enumerate(grammars)
+                   if g and not g.finished and not g.is_terminated()]
+        if entries:
+            from sglang_neuron import grammar_rows
+
+            if grammar_rows.enabled():
+                # SGLANG_NEURON_DEVICE_GRAMMAR_ROW_SPLIT=1: the host's TP ranks fill the rows together
+                shared = getattr(self, "_grammar_rows", None)
+                if shared is None:
+                    shared = self._grammar_rows = grammar_rows.SharedGrammarRows(
+                        self.tp_group.cpu_group, self.tp_rank, self.tp_size,
+                        max(64, int(self.buckets.num_seqs_buckets[-1])), int(mask.shape[1]))
+                md.grammar_bitmask = shared.fill(first, entries, rows)
+                return
+            first.fill_vocab_mask_batched(entries, mask)
+            md.grammar_bitmask = mask
+
     def _staged(self, key, host: torch.Tensor, dev):
         """Reuse the device copy of a decode input whose host value is unchanged.
 
@@ -1248,7 +1424,8 @@ class NeuronModelRuntime:
         """The serving device-profile window (SGLANG_NEURON_PROFILE_SERVE_*) a decode dispatch counts against, or None.
         Every decode dispatch counts, an idle DP rank's dummy and a non-last PP stage's too: the window's entry and exit
         are barriers every rank of the (stage's) TP group must reach on the same step."""
-        if phase != "decode" or not self._profile_serve:
+        # SGLANG_NEURON_PROFILE_SERVE_PHASE=prefill counts prefill dispatches instead (every rank runs each prefill)
+        if phase != os.environ.get("SGLANG_NEURON_PROFILE_SERVE_PHASE", "decode") or not self._profile_serve:
             return None
         if not hasattr(self, "_serving_capture"):
             from sglang_neuron.model_executor.profiling import ServingCapture, serve_label
@@ -1388,7 +1565,13 @@ class NeuronModelRuntime:
         """One request's prefill forward. On a PP stage ``pp_proxy`` is the previous stage's step descriptor and batch
         fingerprint (None on the first stage), and a non-last stage returns its boundary's descriptor."""
         bucket = bucket or self.buckets.prefill_bucket(md.num_tokens)
+        if self._grammar_defers(fb, pp_proxy):
+            return self._deferred(1, lambda: self._run_prefill_now(fb, md, bucket, pp_proxy))
+        return self._run_prefill_now(fb, md, bucket, pp_proxy)
+
+    def _run_prefill_now(self, fb, md, bucket, pp_proxy=None):
         token_ids = fb.input_ids.to("cpu")[: md.num_tokens]
+        self._note_grammar(fb, md)
         if not getattr(self, "pp_active", False):
             if pp_proxy is not None:
                 raise RuntimeError("a pipeline boundary reached a runtime that is not a pipeline stage")
@@ -1605,7 +1788,30 @@ class NeuronModelRuntime:
                    context: Optional[int] = None, pp_proxy=None) -> LogitsProcessorOutput:
         """A decode forward. On a PP stage ``pp_proxy`` is the previous stage's step descriptor and batch fingerprint
         (None on the first stage), and a non-last stage returns its boundary's descriptor."""
+        if self._grammar_defers(fb, pp_proxy):
+            if os.environ.get("SGLANG_NEURON_DEVICE_GRAMMAR_EARLY_INPUTS", "1") == "0":
+                return self._deferred(md.batch_size, lambda: self._run_decode_now(fb, md, bucket, context, pp_proxy))
+            # on by default (SGLANG_NEURON_DEVICE_GRAMMAR_EARLY_INPUTS=0 turns it off): the step's inputs are built now,
+            # while the device runs the previous step; only the mask (which follows the previous token) is filled and
+            # uploaded at the launch
+            token_ids = fb.input_ids.to("cpu")[: md.num_tokens]
+            md.grammar_placeholder = True
+            kwargs = self.build_model_inputs(md, token_ids=token_ids, bucket=bucket, **self._sampling_kwargs(fb),
+                                             token_plan=getattr(fb, "neuron_token_plan", None), context=context)
+            md.grammar_placeholder = False
+            placeholder = kwargs["sampling_vocab_mask"]
+
+            def launch():
+                self._note_grammar(fb, md)
+                kwargs["sampling_vocab_mask"] = self._grammar_input(md, placeholder.shape[0], placeholder.device)
+                return self._run(kwargs, n_real=md.batch_size, phase="decode")
+
+            return self._deferred(md.batch_size, launch)
+        return self._run_decode_now(fb, md, bucket, context, pp_proxy)
+
+    def _run_decode_now(self, fb, md, bucket, context=None, pp_proxy=None):
         token_ids = fb.input_ids.to("cpu")[: md.num_tokens]
+        self._note_grammar(fb, md)
         if getattr(self, "pp_active", False):
             return self._run_decode_stage(fb, md, bucket, context, token_ids, pp_proxy)
         if pp_proxy is not None:

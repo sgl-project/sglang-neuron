@@ -63,6 +63,40 @@ _MIX_C2 = 0x42B2AE35
 _COLUMN_SALT = 0x1E3779B9
 
 
+def device_grammar() -> bool:
+    """SGLANG_NEURON_DEVICE_GRAMMAR=1: the device sampler serves constrained requests (json_schema, regex, ebnf,
+    structural_tag, so forced tool calls). SGLang's grammar backend fills each step's token bitmask on the host, the
+    runtime uploads each rank's vocabulary shard of it with the step's inputs, and the sampler masks the logits it
+    reduces. A step's mask follows the previous step's token: under the overlap schedule a batch with a grammar row
+    launches at its sample, which SGLang delays until the previous result is processed; other batches stay overlapped."""
+    return os.environ.get("SGLANG_NEURON_DEVICE_GRAMMAR", "0") == "1"
+
+
+def mask_vocab(logits: torch.Tensor, vocab_mask) -> torch.Tensor:
+    """Disallowed tokens (``vocab_mask`` 0, [R, shard] uint8, 1 for rows without a grammar) to -inf."""
+    if vocab_mask is None:
+        return logits
+    return logits.masked_fill(vocab_mask[: logits.shape[0], : logits.shape[-1]] == 0, float("-inf"))
+
+
+def grammar_shard_mask(bitmask: torch.Tensor, rows: int, start: int, width: int) -> torch.Tensor:
+    """xgrammar's int32 bitmask [r, ceil(V / 32)] (bit i of word j: token 32j + i) as the uint8 mask [rows, width]
+    of tokens [start, start + width); rows past r, and ids past the bitmask, are allowed (padding)."""
+    import numpy as np
+
+    out = torch.ones(rows, width, dtype=torch.uint8)
+    r = min(int(bitmask.shape[0]), rows)
+    words = bitmask[:r].to(torch.int32).contiguous().numpy()
+    first, last = start // 32, min(-(-(start + width) // 32), words.shape[1])
+    if r == 0 or first >= last:
+        return out
+    bits = np.unpackbits(words[:, first:last].view(np.uint8), axis=1, bitorder="little")
+    lo = start - first * 32
+    n = min(width, bits.shape[1] - lo)
+    out[:r, :n] = torch.from_numpy(np.ascontiguousarray(bits[:, lo:lo + n]))
+    return out
+
+
 def sampler_mode() -> str:
     """This server's sampler mode (SGLANG_NEURON_SAMPLER), validated."""
     mode = os.environ.get("SGLANG_NEURON_SAMPLER", "greedy").strip().lower() or "greedy"
@@ -221,15 +255,24 @@ def greedy_sharded_logits(logits, group, rank, vocabulary_size, top_logprobs=MAX
     """
     if vocabulary_size >= 2**24:
         raise ValueError("Packed float32 token IDs require a vocabulary smaller than 2**24")
-    if not 0 <= top_logprobs <= logits.shape[-1]:
-        raise ValueError("top_logprobs must fit in a local vocabulary shard")
-    width = logits.shape[-1]
-    ids = torch.arange(width, dtype=torch.int64, device=logits.device) + rank.to(torch.int64) * width
-    logits = logits.float().masked_fill(ids.unsqueeze(0) >= vocabulary_size, float("-inf"))
-    value, local_id = _first_max(logits)
-    token = local_id + rank.to(torch.int64) * width
-    lse = torch.logsumexp(logits, dim=-1, keepdim=True)
-    payload = [value, token.float(), lse]
+    if logits.shape[-1] == 3 and top_logprobs == 0 and os.environ.get("QWEN3_VL_LM_HEAD_GREEDY", "0") == "1":
+        if os.environ.get("QWEN3_VL_LM_HEAD_TAIL", "0") == "1":
+            return _lm_head_tail_pick(logits, group, vocabulary_size)
+        # the decode LM-head kernel's [B, 3]: (max, its index in the shard, logsumexp) of this rank's shard
+        width = -(-vocabulary_size // group.world_size)
+        token = logits[:, 1:2] + (rank.to(torch.int64) * width).float()
+        payload = [logits[:, 0:1], token, logits[:, 2:3]]
+        logits = logits[:, 0:1]
+    else:
+        if not 0 <= top_logprobs <= logits.shape[-1]:
+            raise ValueError("top_logprobs must fit in a local vocabulary shard")
+        width = logits.shape[-1]
+        ids = torch.arange(width, dtype=torch.int64, device=logits.device) + rank.to(torch.int64) * width
+        logits = logits.float().masked_fill(ids.unsqueeze(0) >= vocabulary_size, float("-inf"))
+        value, local_id = _first_max(logits)
+        token = local_id + rank.to(torch.int64) * width
+        lse = torch.logsumexp(logits, dim=-1, keepdim=True)
+        payload = [value, token.float(), lse]
     if top_logprobs:
         top_vals, top_ids = _exact_topk(logits, top_logprobs, dim=-1)
         payload.extend([top_vals, (top_ids + rank.to(torch.int64) * width).float()])
@@ -248,6 +291,19 @@ def greedy_sharded_logits(logits, group, rank, vocabulary_size, top_logprobs=MAX
         result["top_vals"] = top_vals - global_lse.unsqueeze(-1)
         result["top_ids"] = all_ids.gather(1, order).to(torch.int32)
     return result
+
+
+def _lm_head_tail_pick(payload, group, vocabulary_size):
+    """QWEN3_VL_LM_HEAD_TAIL: the decode LM-head kernel's [B, 3] already holds (max, global token id, logsumexp), so
+    it is gathered as it is, along dim 0 (no transposes), and greedy_pick takes the winner as _shard_winner does
+    (ties: the smallest id) and its logprob (max - logsumexp over the ranks) in one kernel."""
+    from sglang_neuron.backend.stack import wrap_nki
+    from sglang_neuron.models.qwen3_vl_moe import lm_head_greedy as lhg
+    from sglang_neuron.utils.hardware_config import get_logical_nc_config
+
+    gathered = neuron_collectives.all_gather(group, payload.reshape(1, -1), dim=0)  # [world, B * 3]
+    token_ids, logprobs = wrap_nki(lhg.greedy_pick)[get_logical_nc_config()](gathered, last_id=vocabulary_size - 1)
+    return {"token_ids": token_ids, "logprobs": logprobs}
 
 
 def sampled_positions(positions: torch.Tensor, sampling_positions: torch.Tensor) -> torch.Tensor:
@@ -320,6 +376,21 @@ def _tempered_scores(logits, rank, vocabulary_size, temperatures, row_keys):
     noise = gumbel_noise(row_keys, ids.to(torch.int32))
     score = torch.where(sampled, logits * inverse + noise, logits)
     return logits, sampled, inverse, score
+
+
+def greedy_tail() -> bool:
+    """SGLANG_NEURON_SAMPLER_GREEDY_TAIL=1 (default off, topk_topp): a decode step whose rows are all greedy runs a
+    second decode program per shape whose tail is greedy_sharded_logits, the tokens topk_topp's temperature-0 rows take
+    (the smallest id among the maxima; logprobs to fp32 rounding), without the Gumbel noise, the filter pool and its
+    larger gather. Costs one more decode program per shape (compile and load) and a program-switch fence whenever a
+    batch turns all-greedy or sampled."""
+    return os.environ.get("SGLANG_NEURON_SAMPLER_GREEDY_TAIL", "0") == "1"
+
+
+def greedy_tail_max_rows() -> int:
+    """SGLANG_NEURON_SAMPLER_GREEDY_TAIL_MAX_ROWS (default 7): the largest decode batch bucket that gets the greedy-tail
+    program; larger buckets keep the drawing program for all-greedy steps too."""
+    return int(os.environ.get("SGLANG_NEURON_SAMPLER_GREEDY_TAIL_MAX_ROWS", "7"))
 
 
 def _pool_topk(values, k):
@@ -608,7 +679,8 @@ def _validate_device_sampler_features(obj, get, hint=""):
         raise ValueError(f"Minimum-length token masking (min_new_tokens={get('min_new_tokens')}) is not applied by "
                          f"the Neuron device sampler{hint}")
     _refuse_beam_search(get)
-    constrained = [name for name in ("logit_bias", "json_schema", "regex", "ebnf", "structural_tag") if get(name)]
+    names = ("logit_bias",) if device_grammar() else ("logit_bias", "json_schema", "regex", "ebnf", "structural_tag")
+    constrained = [name for name in names if get(name)]
     if getattr(obj, "custom_logit_processor", None):
         constrained.append("custom_logit_processor")
     if constrained:
