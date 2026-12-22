@@ -79,6 +79,20 @@ def _spec_algo_class():
             # the worker takes SGLang's grammar barrier before it fills a grammar batch's masks
             return True
 
+        def build_disagg_draft_input(self, batch, last_tokens_tensor, future_map):
+            # a split-serving decode's prebuilt batch (requests whose KV the prefill sent): the drafts live on the
+            # device (the worker seeds them, eagle3.CTRL_SEED), so SGLang's input relays the prefill's token only,
+            # under the overlap schedule's future indices, as upstream EAGLE's does (merge_batch needs them)
+            from sglang.srt.managers.overlap_utils import RelayPayload
+
+            draft = placeholder_draft_input(len(batch.reqs))
+            draft.bonus_tokens = last_tokens_tensor
+            if batch.enable_overlap:
+                draft.future_indices = batch.req_pool_indices
+                future_map.publish(draft.future_indices, batch.seq_lens)
+                future_map.stash(draft.future_indices, RelayPayload(bonus_tokens=last_tokens_tensor))
+            return draft
+
         def create_future_map(self, device, req_to_token_pool, needs_cpu_seq_lens: bool = True,
                               needs_confidence_relay: bool = False):
             from sglang.srt.managers.overlap_utils import FutureMap
