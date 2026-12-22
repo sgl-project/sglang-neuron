@@ -3449,6 +3449,40 @@ End to end, one normal 4-chip server (customer config), control and candidate st
 - Logs in /tmp/trf/joblogs/q3vl-pfgat-logs/t (tr_* host traces, ttft_*, gate_*, g13_*, ab_*, srv_*.tail);
   scripts ab_tr.sh, seq_tr.sh, seq_tail.sh, trsplit.py in /tmp/trf/joblogs/q3vl-pfgat-scripts.
 
+
+#### 2026-12-22: host-traced A/B on node 72, three arms, 6+6+4 servers (**win, merged cbc44b2, default off**)
+
+- One pod, all 16 devices of node 72 in one claim (template q3vl-pfgat-lnc2-16, since deleted), four 4-device groups.
+  Plugin q3vl-pfgat-fresh 4ba2d74: q3vl-pfgat-ab plus q3vl-pfatt-skip a27e03b. Every arm on
+  SGLANG_NEURON_MOE_BLOCK_MAP=1 with its own compile cache.
+- Arms: control; the rework (HYBRID_B128=3, B128_UNROLL2=1, B128_NOBAR=1, HYBRID_IDX_HWDGE=2, HYBRID_GU_CONTIG=1);
+  the rework plus SGLANG_NEURON_PREFILL_ATTN_FRESH=1.
+- Timing: four servers start together, then each is timed alone while the others sit idle. Arms rotate over the
+  groups. Host trace, prefill launch start to result end, median of 8 a server; then a prefix-cache case: a 1336-token
+  prompt, then a full hit (1280 cached, 45 new) and a partial prior (896 cached, 340 new), 4 rounds.
+- Traced prefill, median of servers (min-max), ms:
+
+  | case | control (6) | rework (6) | rework + ATTN_FRESH (4) |
+  |---|---|---|---|
+  | chat 1238 | 65.4 (65.2-65.6) | 61.3 (61.1-61.8) | 58.7 (58.6-58.7) |
+  | moderation 538 | 49.3 (49.2-49.5) | 46.4 (46.3-46.6) | 43.8 (43.7-43.9) |
+  | image 1144 | 63.7 (63.5-63.9) | 60.3 (60.1-60.5) | 57.5 (57.1-57.5) |
+  | full hit, 45 new | 46.1 (45.9-46.4) | 44.5 (44.1-44.6) | 44.6 (44.5-44.9) |
+  | partial prior, 340 new | 45.6 (45.2-45.8) | 43.4 (43.3-43.5) | 43.2 (43.2-43.8) |
+
+  - Rework: chat -4.1, moderation -2.9, image -3.4 ms; no overlap with the controls, whose spread is 0.4 ms.
+  - ATTN_FRESH adds -2.6 / -2.6 / -2.8 ms. The partial prior is not slower (43.2 vs 43.4): the active segment's
+    second pass did not show at 340 new tokens.
+  - Client first token at 1 stream, medians: chat 73.1 / 68.5 / 66.2, moderation 55.0 / 52.2 / 49.7, image
+    79.1 / 75.3 / 72.5 ms.
+- Gates on every arm against control: image identical (67 tokens, 3 cold runs, cached prefix), text 4/4, 13 forced
+  tool calls 13/13 identical. Teacher-forced fp32 (SGLANG_NEURON_MAX_TOP_LOGPROBS=20 servers): 417/418, CE 0.1547 on
+  all three, per-token difference exactly 0 over 418 tokens. Prefix-cache answers identical on all 19 servers.
+- The node 95 interim above was a noisy node (load ~40, one fast control); node 72 alone gave a 0.4 ms control spread.
+- **Merged** q3vl-pfgat-ab into fork vision as cbc44b2, flags default off; listed commented in the qwen3-vl job yaml
+  (2500596). ATTN_FRESH is not merged here; its numbers are for its own decision.
+- Logs /tmp/trf/joblogs/q3vl-pfgat-logs/f2 (tr_*/host_rank0.tsv, ttft_*, pfx_*, gate_*, g13_*, text_*, tg_*,
+  teacher_*); scripts /tmp/trf/joblogs/q3vl-pfgat-scripts/f (run.sh, pfx.py, trsplit.py, pod.yaml, rct16.json).
 ### 2026-12-21: EAGLE-3 speculative decode in serving, with drafting on constrained rows (q3vl-spec-eagle3 2f85990): mixed replay chat +87%, tool calls +45%, all gates pass; merged default off
 
 - Setup: AngelSlim/Qwen3-VL-30B-A3B-Instruct_eagle3 head, `--speculative-algorithm NEURON_EAGLE3`, overlap
