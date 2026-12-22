@@ -20,7 +20,13 @@ supporting iterative processing of large sequences through multiple segments.
 """
 
 import math
+import os
 from typing import Optional
+
+# SGLANG_NEURON_PREFILL_ATTN_KPAD16=1 (trace time): a K load of a block count that is not a multiple of 16 (the 512 and
+# 1024 buckets) gathers the next multiple of 16 blocks with the one DMA transpose and keeps the first ones, instead of
+# a DMA, a PE transpose and a copy per block in series. The kept values are the same bytes.
+_PFATT_KPAD16 = int(os.environ.get("SGLANG_NEURON_PREFILL_ATTN_KPAD16", "0") or 0)
 
 import nki.isa as nisa
 import nki.language as nl
@@ -453,14 +459,16 @@ def load_kv_cache(
             # head_dim must be a multiple of 128 (observed 87.9% rel diff with
             # head_dim=64). Fall back to the per-block dma_copy + nc_transpose
             # path otherwise.
-            use_dma_transpose = (head_dim % d_tile_size_k == 0) and (chunk_num_blocks % 16 == 0)
+            use_dma_transpose = (head_dim % d_tile_size_k == 0) and (chunk_num_blocks % 16 == 0 or _PFATT_KPAD16)
+            # blocks gathered: chunk_num_blocks, or with KPAD16 the next multiple of 16 (only the first are kept)
+            n_ld = ((chunk_num_blocks + 15) // 16) * 16 if _PFATT_KPAD16 else chunk_num_blocks
 
             if use_dma_transpose:
-                # Load block indices directly as (chunk_num_blocks, 1)
-                block_table_idx = allocator.alloc_sbuf_tensor(shape=(chunk_num_blocks, 1), dtype=nl.uint32)
+                # Load block indices directly as (n_ld, 1)
+                block_table_idx = allocator.alloc_sbuf_tensor(shape=(n_ld, 1), dtype=nl.uint32)
                 nisa.dma_copy(
                     src=block_tables.ap(
-                        pattern=[[1, chunk_num_blocks], [1, 1]],
+                        pattern=[[1, n_ld], [1, 1]],
                         offset=b_i * max_blocks_per_seq,
                         scalar_offset=chunk_block_table_offset,
                         indirect_dim=1,
@@ -471,14 +479,14 @@ def load_kv_cache(
 
                 # dma_transpose per d-tile chunk (partition dim must be <= 128)
                 k_sbuf_tmp = allocator.alloc_sbuf_tensor(
-                    shape=(d_tile_size_k, 1, block_size, chunk_num_blocks), dtype=k_cache.dtype, align_to=32
+                    shape=(d_tile_size_k, 1, block_size, n_ld), dtype=k_cache.dtype, align_to=32
                 )
                 for d_idx in range(num_d_tiles_k):
                     d_offset = d_idx * d_tile_size_k
                     nisa.dma_transpose(
                         src=k_cache.ap(
                             pattern=[
-                                [num_kv_head * block_size * head_dim, chunk_num_blocks],
+                                [num_kv_head * block_size * head_dim, n_ld],
                                 [1, 1],
                                 [head_dim, block_size],
                                 [1, d_tile_size_k],
@@ -505,8 +513,8 @@ def load_kv_cache(
                         nisa.tensor_copy(
                             src=k_sbuf_tmp.ap(
                                 pattern=[
-                                    [block_size * chunk_num_blocks, d_tile_size_k],
-                                    [chunk_num_blocks, block_size],
+                                    [block_size * n_ld, d_tile_size_k],
+                                    [n_ld, block_size],
                                 ],
                                 offset=blk_idx,
                             ),

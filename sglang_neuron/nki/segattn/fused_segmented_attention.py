@@ -33,7 +33,12 @@ _PFATT_MODE = int(os.environ.get("SGLANG_NEURON_PREFILL_ATTN_MODE", "0") or 0)
 # modes 4 / 8 are 3 / 9 with the straight-line active segment reading the caller's Q and block table, not the kernel's
 # private copies (Q copied for the dynamic loops, the table padded for the partial prior's read past its end)
 _PFATT_DIRECT = _PFATT_MODE in (4, 8)
-if _PFATT_MODE == 4:
+# mode 5 is 3 with every head's output normalized once, after the prior loop, from the running output and sum the
+# last region left (the values each region's own normalize would have read), so the loop drains no normalize
+_PFATT_FINAL_NORM = _PFATT_MODE == 5
+if _PFATT_MODE == 5:
+    _PFATT_MODE = 3
+elif _PFATT_MODE == 4:
     _PFATT_MODE = 3
 elif _PFATT_MODE == 8:
     _PFATT_MODE = 9
@@ -1255,6 +1260,10 @@ def fused_segmented_attention_impl_multihead(
                 align_to=32,
             )
 
+    final_norm = _PFATT_FINAL_NORM and do_interleaved_normalize and not is_kvp
+    if final_norm:
+        do_interleaved_normalize = False
+
     sbuf_outer = allocator.get_current_address()
 
     # Every head on this core reads the same KV head whenever the GQA ratio is at least
@@ -1853,6 +1862,17 @@ def fused_segmented_attention_impl_multihead(
             nl.fori_loop(0, has_full_reg, _mh_final_prior_segment)
 
         nl.fori_loop(0, has_prior_reg, _mh_all_prior)
+
+    if final_norm:
+        for h in range(num_heads):
+            nisa.reciprocal(norm_sum_recip, bufs_list[h].exp_running_sum)
+            _normalize_and_write_head(
+                result=result, o_src_hbm=o_prev_hbm[h : h + 1], sum_recip_sb=norm_sum_recip, v_scale_sb=v_scale_sb,
+                o_batch=norm_o_batch, o_tp_sb=norm_o_tp, batch_id=h + bs_offset, tp_out=tp_out, head_dim=head_dim,
+                sb_p=sb_p, num_grps=num_grps, seqlen_q=seqlen_q, num_d_tiles=num_d_tiles,
+                d_tile_size_par_dim=d_tile_size_par_dim, num_free=min(num_grps, _MAX_FREE_TILES),
+                dge_mode=nisa.dge_mode.hwdge, dge_engine=nisa.engine.sync,
+            )
 
     # Write each head's final running stats to HBM for the caller to normalize (only KVP reads them; mode 0 writes
     # them always).
