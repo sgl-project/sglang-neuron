@@ -37,6 +37,7 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
+
 # QWEN3_VL_MOE_LOWC_SILU_EXP=1: silu from exp (read at trace time)
 SILU_EXP = os.environ.get("QWEN3_VL_MOE_LOWC_SILU_EXP", "0") == "1"
 # QWEN3_VL_MOE_LOWC_RSQRT_POOL=1: the norm's rsqrt as a GpSimd tensor_scalar, off the Scalar activation tables
@@ -86,6 +87,11 @@ WSPLIT = os.environ.get("QWEN3_VL_LOWC_WSPLIT", "")
 ROUTE_EARLY = os.environ.get("QWEN3_VL_LOWC_ROUTE_EARLY", "0") == "1"
 _WQ2 = os.environ.get("QWEN3_VL_LOWC_WSPLIT_Q2", "s")
 OVAT = int(os.environ.get("QWEN3_VL_LOWC_OVAT", "0"))
+# QWEN3_VL_LOWC_OVSTEP (default 2): main tiles between two overflow tiles in the order, minus one (1: back to back)
+OVSTEP = int(os.environ.get("QWEN3_VL_LOWC_OVSTEP", "2"))
+# QWEN3_VL_LOWC_FIRST (default 0: off): the first main tile split into tiles of this many slots (the PE starts once
+# that many slots landed, not a whole tile)
+FIRST = int(os.environ.get("QWEN3_VL_LOWC_FIRST", "0"))
 _OMS = os.environ.get("QWEN3_VL_LOWC_OMS", "gpsimd")
 # fp8 experts (the kernel called with fp8_gu_scale / fp8_dn_scale, sglang_model's QWEN3_VL_MOE_LOWC_FP8): w_all holds
 # float8_e4m3fn values, gate/up = fp8 * fp8_gu_scale and down = fp8 * fp8_dn_scale (one power of two per layer and
@@ -106,6 +112,17 @@ FP8_MAX = 448.0
 # gate/up matmuls and the weight stream stay as at T <= 16 (per chunk), the down matmuls double. T <= 16 is unchanged.
 WIDE = os.environ.get("QWEN3_VL_LOWC_WIDE", "0") == "1"
 WIDE_MAX = 2 * CW
+# QWEN3_VL_LOWC_DYN=1 (read at trace time; default off): the tiles past the first fill of the main buffers (first slot
+# >= NRAW: the main tiles whose unused slots' loads are skipped, and every overflow tile) compute only when this core
+# has a routed expert in their first slot (0/1-trip nl.fori_loop on a flag row made from the slot matrix: the released
+# neuronx-cc has no runtime IF, NCC_ICFG019), so an unused tile runs no gate/up, h or down at all. The overflow tiles go
+# after the main tiles (no longer between the first ones). Unused slots add exact zeros today, so the output is
+# byte-identical to the default whenever no overflow slot is routed; with an overflow slot routed only the order of
+# the fp32 down sums changes. At 13 rows uniformly random routing reaches an overflow slot in ~1% of the layers.
+# 1: default PE order, two loops a later tile; 2: one loop a later tile; 3: the main tiles as today, all overflow tiles in
+# one loop
+DYN_MODE = int(os.environ.get("QWEN3_VL_LOWC_DYN", "0"))
+DYN = DYN_MODE > 0
 
 
 def tile_slots(T):
@@ -273,7 +290,7 @@ def tile_plan(T, E, nc, TS):
     main = []
     for t in range(U):
         k0, ns = t * TS, min(TS, cap - t * TS)
-        step = LAST if t == U - 1 and LAST else ns
+        step = LAST if t == U - 1 and LAST else (FIRST if t == 0 and FIRST and U > 1 else ns)
         main += [(k, min(step, k0 + ns - k)) for k in range(k0, k0 + ns, step)]
     k = U * TS
     ovf = []
@@ -448,12 +465,13 @@ def _wide_affs(tp, msl, E, NS, chunks, aff_scale):
 
 @nki.jit
 def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn_scale=None, fp8_col_scale=None,
-                  fp8_down_bf16=False):
+                  fp8_down_bf16=False, h=None):
     """x [T, H] bf16 (pre-norm), gamma [1, H], router_w [H, E] bf16, w_all [E, 128, H / 128 * 2I + H / 2] bf16
     (pack_expert_weights of the served gate_up / down), or float8_e4m3fn (quantize_packed_fp8) with its two scales as
     fp8_gu_scale / fp8_dn_scale, or with its per-column scales as fp8_col_scale [E, 2, 2I] (quantize_packed_fp8_col).
     fp8_down_bf16 (with the constant scales): w_all is quantize_packed_gu_fp8's layout, e4m3fn gate/up and the down
-    rows' bf16 bytes (viewed as bf16 in SBUF; fp8_dn_scale 1.0). Returns the fp32 partial [T, H]."""
+    rows' bf16 bytes (viewed as bf16 in SBUF; fp8_dn_scale 1.0). Returns the fp32 partial [T, H]. With ``h`` [T, H]
+    (QWEN3_VL_LOWC_RESID): the block's input is x + h, and the kernel returns (partial, x + h)."""
     T, H = x.shape
     E = router_w.shape[1]
     H1 = H // P
@@ -510,9 +528,26 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
 
     # norm, feature-major x^T [128, H1, T] (h = h1 * 128 + p, the weights' row order), router logits
     x_sb = nl.ndarray((T, H), dtype=x.dtype, buffer=nl.sbuf)
-    nisa.dma_copy(dst=x_sb, src=x, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+    xo = None
+    if h is None:
+        nisa.dma_copy(dst=x_sb, src=x, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+    else:
+        # QWEN3_VL_LOWC_RESID: the layer's first residual add here (x + h, the all-reduced attention output), both
+        # operands loaded at once on the two hardware queues, summed on Vector (fp32 sum rounded to x's dtype, as the
+        # graph's add, as moe_lowc_t1 does), the sum stored (each core its H half) for the second add
+        kernel_assert(tuple(h.shape) == (T, H), f"h must be [T, H] (got {tuple(h.shape)})")
+        xr_sb = nl.ndarray((T, H), dtype=x.dtype, buffer=nl.sbuf)
+        h_sb = nl.ndarray((T, H), dtype=h.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=xr_sb, src=x, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+        nisa.dma_copy(dst=h_sb, src=h, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
+        nisa.tensor_tensor(dst=x_sb, data1=xr_sb, data2=h_sb, op=nl.add)
+        xo = nl.ndarray((T, H), dtype=x.dtype, buffer=nl.shared_hbm)
     g16 = nl.ndarray((H1, P), dtype=gamma.dtype, buffer=nl.sbuf)  # gamma as H1 rows of 128
     nisa.dma_copy(dst=g16, src=gamma.reshape((H1, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
+    if xo is not None:  # behind the gamma load on its queue (gamma is on the router's path)
+        Hc = H // nc
+        nisa.dma_copy(dst=xo[:, s * Hc : (s + 1) * Hc], src=x_sb[:, s * Hc : (s + 1) * Hc],
+                      dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
     tpg = nl.ndarray((P, H1), dtype=gamma.dtype, buffer=nl.psum)
     nisa.nc_transpose(dst=tpg, data=g16)
     gT = nl.ndarray((P, H1), dtype=gamma.dtype, buffer=nl.sbuf)  # gT[p, h1] = gamma[h1 * 128 + p]
@@ -576,8 +611,12 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     # overflow tile i follows main tile OVAT + i; two overflow buffers (alternating) when two overflow tiles are
     # adjacent in that order, else one
     order = [("m", t) for t in range(len(main))]
-    for i in range(len(ovf)):
-        order.insert(min(OVAT + 1 + 2 * i, len(order)), ("o", i))
+    DY = DYN and (len(ovf) > 0 or any(k0 >= NRAW for k0, _ in main))
+    if DY:
+        order += [("o", i) for i in range(len(ovf))]  # in slot order, after the main tiles
+    else:
+        for i in range(len(ovf)):
+            order.insert(min(OVAT + 1 + OVSTEP * i, len(order)), ("o", i))
     NOB = 2 if any(order[i][0] == order[i + 1][0] == "o" for i in range(len(order) - 1)) else 1
     obufs = []
     for _ in range(NOB if ovf else 0):  # (after the routing in program order: off its path)
@@ -752,17 +791,90 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         kind, t = order[i]
         return (bufs[t % NBUF], *main[t]) if kind == "m" else (obufs[t % NOB], *ovf[t])
 
-    gate_up(tile(0)[0], tile(0)[2], ps_g[0])
-    for i, (kind, t) in enumerate(order):
+    def pre(i):
+        kind, t = order[i]
         if kind == "m" and t + NBUF - 1 < len(main):
             issue(bufs[(t + NBUF - 1) % NBUF], *main[t + NBUF - 1], split=bool(WSPLIT))
-        if i + 1 < len(order):
-            nb, _, nns = tile(i + 1)
-            gate_up(nb, nns, ps_g[(i + 1) % 2])
+
+    def gu_at(i):
+        nb, _, nns = tile(i)
+        gate_up(nb, nns, ps_g[i % 2])
+
+    def dn_at(i):
+        kind, t = order[i]
         wb, k0, ns = tile(i)
         down(wb, k0, ns, ps_g[i % 2], ps_t[i % 2])
         if kind == "o" and t + NOB < len(ovf):
             issue(obufs[t % NOB], *ovf[t + NOB], qmap=_OQ)
+
+    gate_up(tile(0)[0], tile(0)[2], ps_g[0])
+    if not DY:
+        for i in range(len(order)):
+            pre(i)
+            if i + 1 < len(order):
+                gu_at(i + 1)
+            dn_at(i)
+    else:
+        # used[0, j] = 1 when this core's slot j holds a routed expert (column sums of the one-hot slot matrix)
+        ones_e = nl.ndarray((E, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.memset(ones_e, 1.0, engine=nisa.engine.gpsimd)
+        ps_u = nl.ndarray((1, NS), dtype=nl.float32, buffer=nl.psum)
+        nisa.nc_matmul(ps_u, ones_e, cs["msl"])
+        used = nl.ndarray((1, NS), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=used, src=ps_u, engine=nisa.engine.scalar)
+        ND = sum(1 for kind, t in order if (main[t][0] if kind == "m" else ovf[t][0]) < NRAW)  # always-run tiles
+
+        def trips(i):  # 1 if tile i's first slot is routed on this core, else 0 (a 0/1-trip loop: no runtime IF)
+            r = nisa.register_alloc()
+            nisa.register_load(r, used[0:1, tile(i)[1] : tile(i)[1] + 1])
+            return r
+
+        if DYN_MODE == 3:
+            # every main tile in the default PE order; all the overflow tiles in one 0/1-trip loop at the end
+            NM = len(main)
+            for i in range(NM):
+                pre(i)
+                if i + 1 < NM:
+                    gu_at(i + 1)
+                dn_at(i)
+            if NM < len(order):
+                def body3(_it):
+                    gu_at(NM)
+                    for i in range(NM, len(order)):
+                        if i + 1 < len(order):
+                            gu_at(i + 1)
+                        dn_at(i)
+                nl.fori_loop(0, trips(NM), body3)
+        elif DYN_MODE == 2:
+            # each later tile's gate/up and down back to back in one 0/1-trip loop
+            for i in range(ND - 1):
+                pre(i)
+                gu_at(i + 1)
+                dn_at(i)
+            pre(ND - 1)
+            dn_at(ND - 1)
+            for i in range(ND, len(order)):
+                def body(_it, i=i):
+                    pre(i)
+                    gu_at(i)
+                    dn_at(i)
+                nl.fori_loop(0, trips(i), body)
+        else:
+            # the default PE order (the next tile's gate/up before this tile's down); a later tile's gate/up and its
+            # down each in a 0/1-trip loop on the same register
+            regs = {}
+            for i in range(len(order)):
+                pre(i)
+                if i + 1 < len(order):
+                    if i + 1 >= ND:
+                        regs[i + 1] = trips(i + 1)
+                        nl.fori_loop(0, regs[i + 1], lambda _it, j=i + 1: gu_at(j))
+                    else:
+                        gu_at(i + 1)
+                if i >= ND:
+                    nl.fori_loop(0, regs[i], lambda _it, j=i: dn_at(j))
+                else:
+                    dn_at(i)
 
     out = nl.ndarray((T, H), dtype=x.dtype if OUT_BF16 else nl.float32, buffer=nl.shared_hbm)
     if WD:
@@ -780,7 +892,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
                 half = nl.ndarray((HP, NCH, OCH), dtype=nl.float32, buffer=nl.sbuf)
                 nisa.tensor_copy(dst=half, src=acc[HP * a : HP * a + HP], engine=nisa.engine.scalar)
                 store_w(half, a)
-            return out
+            return out if xo is None else (out, xo)
         # LNC2: core s keeps down half s (rows 64s .. 64s + 64) and adds the other core's partial of it
         mine = nl.ndarray((HP, NCH, OCH), dtype=nl.float32, buffer=nl.sbuf)
         oth = nl.ndarray((HP, NCH, OCH), dtype=nl.float32, buffer=nl.sbuf)
@@ -790,7 +902,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         nisa.sendrecv(src=oth, dst=recv, send_to_rank=1 - s, recv_from_rank=1 - s, pipe_id=0)
         nisa.tensor_tensor(dst=mine, data1=mine, data2=recv, op=nl.add)
         store_w(mine, s)
-        return out
+        return out if xo is None else (out, xo)
     # the two slot parities: rows 64 .. 128 moved onto 0 .. 64 and added -> [32b + aT + t, j] = token t, column
     # 1024a + 512b + j
     hi = nl.ndarray((HP, OCH), dtype=nl.float32, buffer=nl.sbuf)
@@ -813,10 +925,10 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     if nc == 1:
         store(0)
         store(1)
-        return out
+        return out if xo is None else (out, xo)
     # LNC2: core s keeps down half s and adds the other core's partial of it
     recv = nl.ndarray((HP, OCH), dtype=nl.float32, buffer=nl.sbuf)
     nisa.sendrecv(src=accs[0:HP], dst=recv, send_to_rank=1 - s, recv_from_rank=1 - s, pipe_id=0)
     nisa.tensor_tensor(dst=accs, data1=accs, data2=recv, op=nl.add)  # (both halves: ops start at 32-aligned rows)
     store(s)
-    return out
+    return out if xo is None else (out, xo)

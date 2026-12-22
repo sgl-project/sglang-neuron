@@ -110,6 +110,7 @@ class Backends:
     retry: bool = True           # False under --no-retry
     prefill_first_token: bool = False  # --prefill-first-token
     local_max_tokens: int = 0          # --local-max-tokens
+    local_max_outstanding: int = 0     # --local-max-outstanding
     local_runs: int = 0
     retries: int = 0
     _sizes: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
@@ -623,7 +624,8 @@ LOCAL_HOST = "pd-local"
 
 def _local_eligible(endpoint: str, body: dict) -> bool:
     """Whether a request runs whole on a prefill (--local-max-tokens N): at most N output tokens, one answer, and no
-    prefill outstanding on any server, so the prefill is idle and the request does not wait behind others."""
+    prefill outstanding on any server, so the prefill is idle and the request does not wait behind others; with
+    --local-max-outstanding K, at most K outstanding (prefills and local runs), so it waits behind at most K."""
     limit = backends.local_max_tokens
     if limit <= 0 or (body.get("n") or 1) != 1 or body.get("routed_dp_rank") is not None:
         return False
@@ -632,7 +634,7 @@ def _local_eligible(endpoint: str, body: dict) -> bool:
               else body.get("max_completion_tokens") or body.get("max_tokens"))
     if not isinstance(tokens, int) or tokens > limit:
         return False
-    return sum(backends.outstanding.values()) == 0
+    return sum(backends.outstanding.values()) <= backends.local_max_outstanding
 
 
 class _LocalRun:
@@ -1114,6 +1116,10 @@ def main(argv=None) -> None:
                         help="send a request with at most this many output tokens, while no prefill is outstanding, "
                              "to a prefill server alone, which serves it whole (prefill servers launched with "
                              "SGLANG_NEURON_PD_PREFILL_LOCAL=1); 0, the default, sends every request to both")
+    parser.add_argument("--local-max-outstanding", type=int, default=0,
+                        help="with --local-max-tokens: send a short request to the prefill alone while at most this "
+                             "many prefills and local runs are outstanding (it waits behind them there) instead of "
+                             "only while none is; 0, the default, keeps the idle-only rule")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     # the decode halves bootstrap from the --prefill URL's host (fork): a loopback one is the decode's own host
@@ -1123,7 +1129,8 @@ def main(argv=None) -> None:
                     "server on another host fails at its bootstrap timeout; give the prefill server's own address",
                     ", ".join(loopback))
     backends = Backends(args.prefill, args.bootstrap_port, args.decode, args.timeout_s, retry=not args.no_retry,
-                        prefill_first_token=args.prefill_first_token, local_max_tokens=args.local_max_tokens)
+                        prefill_first_token=args.prefill_first_token, local_max_tokens=args.local_max_tokens,
+                        local_max_outstanding=args.local_max_outstanding)
     trace = Trace(args.trace_file) if args.trace_file else None
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 

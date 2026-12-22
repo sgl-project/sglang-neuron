@@ -34,6 +34,9 @@ KNOBS: dict = {
     "SGLANG_NEURON_PD_PREFILL_FIRST_TOKEN": CONFIG,
     # a PD prefill serves the balancer's short requests whole, prefill and decode (sglang_patches/pd_prefill_local)
     "SGLANG_NEURON_PD_PREFILL_LOCAL": CONFIG,
+    # the scheduler hands its requests to the TP group over the shared-memory message queue in every role, not only on
+    # a decode (serving_policy, distributed.request_broadcast)
+    "SGLANG_NEURON_REQUEST_BROADCAST_SHM": CONFIG,
     # GPT-OSS's expert numeric format (models/gpt_oss/config.expert_format)
     "SGLANG_NEURON_GPT_OSS_EXPERTS": CONFIG,
     # GLM-5.2 (models/glm52): the decode's weight store, the prefill's MTP rows for a drafting decode, the decode
@@ -135,6 +138,8 @@ KNOBS: dict = {
     # measurement only: the hybrid kernel without its weight loads; a 128-token block on its first rows only
     "SGLANG_NEURON_MOE_HYBRID_NO_WEIGHTS": DEBUG,
     "SGLANG_NEURON_MOE_B128_ROWS": DEBUG,
+    # the prefill MoE token-to-block mapping in one NKI kernel (ops/moe/block_map)
+    "SGLANG_NEURON_MOE_BLOCK_MAP": DEBUG,
     # the prior-KV segment tile of a prefill bucket that is not a supported tile (graph_runner.prefill_kv_tile)
     "SGLANG_NEURON_PREFILL_KV_TILE": DEBUG,
     "SGLANG_NEURON_DECODE_CONTEXTS": DEBUG,
