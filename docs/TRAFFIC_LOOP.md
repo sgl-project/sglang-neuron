@@ -3857,3 +3857,80 @@ Logs: /tmp/trf/joblogs/q3vl-spec-e3a-cb, q3vl-spec-pd-spec and q3vl-spec-final-*
   is slower at every row count. Branch q3vl-fp8x-mx stays unmerged (flag off; the default path unchanged).
 - Logs and scripts: /tmp/trf/joblogs/q3vl-fp8x-logs (log_t13d, log_w2632, log_pmx13, pmx13_pe.txt,
   mx_numeric_L24.txt, fp8xbench.py, mx_pack_check.py, mx_numeric.py, pe_union.py).
+
+### 2026-12-22: moderation with every merged opt-in stacked, normal server (q3vl-modstk, plugin 79a06cc): 124 -> 114 ms, speculative 113 ms
+
+- Question: does the moderation call (534 prompt tokens after the template, 20 out, streamed) meet the ~115 ms
+  target with the merged opt-ins on? Three arms, one after another in one 4-chip pod on node 59 (the node to
+  ourselves), one pass each. Customer config in every arm (device grammar, topk_topp, -O2, 32k ladder, tool name
+  early, 512x288 grid, `--tool-call-parser qwen`). Every server traced (TFT trace and TP0 host trace).
+  - Control: the customer config.
+  - Stack: SGLANG_NEURON_REQUEST_BROADCAST_SHM=1, SGLANG_NEURON_MOE_BLOCK_MAP=1, SGLANG_NEURON_SAMPLER_GREEDY_TAIL=1.
+  - Speculative: the stack plus EAGLE-3 (2 drafts up to 8 rows, 1 above, grammar drafting, QWEN3_VL_LOWC_WIDE=1,
+    buckets 1 8 16).
+  - The 13-row expert stack (2ff94de) is left out: it does not touch a 1-row moderation step.
+- Temperature: the traffic profile does not say what the customer sends for moderation. Every moderation number
+  here and before was sent at temperature 0. The greedy tail runs only when every row of a step is greedy, and only up
+  to 7 rows. So it applies to a call alone or beside up to 6 greedy rows. It does not apply beside 12 chat streams or
+  to sampled calls.
+
+| | control | stack | speculative |
+|---|---|---|---|
+| moderation alone, temperature 0, 40 calls: p50 / p90 ms | 124.4 / 125.8 | **114.1 / 114.8** | **112.8** / 119.1 |
+| moderation alone, sampled (T 0.7, top_p 0.8, top_k 20), 20 calls: p50 / p90 | 125.1 / 126.9 | 121.8 / 122.2 | 118.6 / 125.1 |
+| moderation beside 12 chat: p50 / p90 ms | 213 / 381 | 211 / 330 | 203 / 357 |
+| mixed customer replay, 107 moderation calls: p50 / p90 ms | 268 / 343 | 251 / 316 | 179 / 236 |
+| replay chat tok/s p50; chat first token p50 ms | 91.9; 79 | 110.1; 74 | 169.0; 80 |
+| chat 1 stream tok/s; 13 streams tok/s | 266.2; 101.4 | 300.7; 102.1 | 407.0; 145.5 |
+
+- The mixed replay is greedy, 1.955 requests/s for 300 s, the same arrival seed as before, with 0 errors in every arm.
+- Breakdown of the call alone, temperature 0, medians from the traces (ms from the client's send):
+
+| part | control | stack | speculative |
+|---|---|---|---|
+| client to scheduler (HTTP 0.6, template and tokenize 1.7, hand-off) | 3.1 | 2.7 | 2.7 |
+| batch pick and prefill launch (host) | 4.5 | 4.3 | 4.6 |
+| prefill on the device, to the first result | 43.7 | 41.7 | 41.2 |
+| first token out to the client | 1.4 | 1.5 | 1.4 |
+| 19 more tokens | 71.5 (3.76 a step) | 63.8 (3.36 a step) | 62.8 (10-14 verify steps at ~5.65 ms, ~1.6 tokens a step) |
+| stream end | 0.2 | 0.2 | 0.1 |
+| total | 124.4 | 114.1 | 112.7 |
+
+- Where the stack's 10 ms come from:
+  - The 1-row step went from 3.76 to 3.36 ms, -7.6 ms over 19 steps. That is the greedy tail plus the shared-memory
+    receive (0.21 -> 0.08 ms an iteration), and the step is now at its device time.
+  - The block map takes -2.0 ms off the prefill, and the receive -0.4 ms.
+- Speculative decoding:
+  - The p50 is 1.3 ms lower than the stack, but the p90 is worse (119 against 115). A 20-token answer takes 10 to 14
+    verify steps, depending on how many drafts are accepted.
+  - It is the only arm that moves moderation under load: replay p50 268 -> 179 ms. Its decode steps took 113 ms over
+    10 steps, against 200 over 20 for control, and slot waits nearly vanished (mean in flight 6.3 -> 3.8).
+- Gates, each arm against the control:
+  - Stack:
+    - Image 3 cold runs identical (67 tokens). Greedy text 4/4. 21/21 short answers. 34/34 token-id answers
+      (30 moderation and 4 text).
+    - Forced tool calls 11/13. Tool 1 and strict 1 differ at character 117, the known near-tie of the 79a06cc
+      smoke ("key operational areas" against "supply logistics" / "multiple critical areas").
+    - Teacher-forced top-1 99.37%, the same as the control's own answers (790/795).
+  - Speculative:
+    - Image identical. 30/30 moderation answers token-identical.
+    - Greedy text 0/4 at 128 tokens. In the 64-token id gate, 2 of 4 differ, at tokens 19 and 24.
+    - Short answers 7/21, forced tool calls 0/13, as in the EAGLE-3 merge section.
+    - Teacher-forced top-1 on its token-id answers: 99.50% (791/795) against control 99.37%, so no worse.
+    - One non-strict forced call came out as a bare JSON string ('":{"'). Control has two empty '{}' calls.
+- Answer: **at temperature 0 the stack meets the target** (114.1 p50, 114.8 p90). Speculative decoding also meets
+  it at p50 but not at p90.
+- Not met:
+  - Sampled moderation: 121.8 ms on the stack, 118.6 with speculative decoding. The topk_topp tail is ~0.4 ms a step
+    over 19 steps.
+  - Moderation under load: 211 ms beside 12 chat and 251 ms p50 in the replay on the stack. 20 steps at 5-13 rows run
+    ~171 ms there. Only speculative decoding (179 ms) or split serving's local path (~135 ms) move it.
+- What is left above 115, with ceilings (inputs in the 126 ms section above):
+  - Prefill on the device: 41.7 ms against a ~4-5 ms ceiling. The fresh-prefill attention layout
+    (SGLANG_NEURON_PREFILL_ATTN_FRESH, -2.5 ms, unmerged) is the next lever.
+  - Decode: 3.36 ms a step against ~0.3. That is the per-layer fixed cost, closed earlier.
+  - Host: ~8 ms in all against ~2-3, spread over many pieces under 2 ms each. The largest is the prefill launch,
+    3.4 ms.
+- Logs: /tmp/trf/joblogs/q3vl-modstk-logs/n59 (pass_*.log; split_*.txt for the call alone; msplit_*.txt for the
+  replay; mix_*, mt_*, ms_*, ids_* and gate dumps; teacher.log; tr_* traces). Scripts: /tmp/trf/joblogs/q3vl-modstk-scripts
+  (arm.sh, pass.sh, seq.sh, ids_gate.py, mod_trace.py with --sampled).
