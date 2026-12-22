@@ -3816,3 +3816,44 @@ Logs: /tmp/trf/joblogs/q3vl-spec-e3a-cb, q3vl-spec-pd-spec and q3vl-spec-final-*
   regroupings are slower. The -4 us at 13 x 2 would matter only with a 13-request bucket. The speculative A/B was not
   run. Left: skipping the inactive blocks needs a K read whose length depends on the context, which isn't built.
 - Logs: /tmp/trf/joblogs/q3vl-kread-logs/bench.log. Scripts: /tmp/trf/joblogs/q3vl-kread-scripts.
+
+### 2026-12-22: fp8 expert weights through trn3's MX matmul (QWEN3_VL_MOE_LOWC_MX, fork branch q3vl-fp8x-mx 630f57e): refuted
+
+- Question: does a trn3 fp8 Tensor Engine mode cut the decode expert layer (moe_lowc_bf16) by at least 15% at 32
+  rows? The shipped kernel already runs fp8 weights at one power-of-two scale a layer. The 13-row profile found the
+  Tensor Engine binding after the weight stream.
+- From the NKI docs and source (nki/isa/_enums.py): plain fp8 has only double_row, 2x the bf16 rate, both operands
+  fp8, no column tiling (already refuted on gate/up). The 4x path is nc_matmul_mx (MXFP8: 32-value groups of 8
+  partitions x 4, E8M0 scales), 512 of contraction a pass. It allows only row tiling, so the column tile stays 128.
+- Ceiling: the fp8 path runs four 32-column PE tiles side by side, a different expert in each. With 26-32 token
+  columns, an MX stationary must hold the tokens 4 times to fill the array. So the moving-column work is the same,
+  and only the matmul and stationary-load counts can fall: estimate -8 us at 13 rows, -10 to -13 us at 26 rows,
+  against an 11.5 us kill line.
+- Built (opt-in, default off): QWEN3_VL_MOE_LOWC_MX=1 with LOWC_FP8=1 (layer scale, PART=all).
+  - A second packed copy (quantize_packed_mx): MXFP8 gate/up with its scale bytes in the same row, so it is still
+    one DMA an expert; the down rows stay the fp8 copy's.
+  - x is MX-quantized in the kernel and replicated in all four PE column groups; each group keeps its own expert's
+    columns, so the rest of the kernel is unchanged.
+  - Buckets of QWEN3_VL_MOE_LOWC_MX_MIN_T (2) rows and up use it; the 1-row kernel keeps the fp8 copy.
+  - CPU layout check: the dequantized weights and an emulated matmul match the kernel's addressing.
+- The compiler needs each nc_matmul_mx's moving operand as one contiguous run. Each expert lands in its own buffer
+  row, so the kernel runs one MX matmul per expert (32 a tile) instead of four experts at once.
+- Microbench, one rank, 8 chained layers, 4-to-8-layer slope, fp8 control in the same pod (node -95), us a layer:
+
+| rows | fp8 control | MX | MX error vs fp32 (fp8: 4.72e-2 / 4.72e-2 / 4.60e-2) |
+|---|---|---|---|
+| 13 | 60.66 | 77.15 | 6.15e-2 |
+| 26 (wide) | 70.73 | 85.78 | 6.19e-2 |
+| 32 (wide) | 69.44 | 86.12 | 5.90e-2 |
+
+- 13-row profile of MX: 208 MATMUL_MX + 183 LDWEIGHTS_MX a layer, about 0.12 us a pair; gate/up Tensor union 25.0
+  us against about 17.5 for the fp8 path; Tensor busy 44.7 against 29.6 us.
+- Moving four experts a matmul would need the weights in 384-byte pieces (a DMA layout of small descriptors) and a
+  rewritten down layout. That estimates about 17 us of gate/up, break-even with the fp8 path, before any cost from
+  the smaller DMA pieces. Not built.
+- Numerics are worse too: x is rounded to fp8 as well. A CPU check on real layer-24 weights gives 6.19e-2 against
+  4.57e-2 shipped. Block scales do not help the weights here (2.95e-2 against 2.66e-2 for the layer scale).
+- **Refuted**; the teacher, image, text, tool-call and acceptance gates and the end-to-end A/B were not run, since it
+  is slower at every row count. Branch q3vl-fp8x-mx stays unmerged (flag off; the default path unchanged).
+- Logs and scripts: /tmp/trf/joblogs/q3vl-fp8x-logs (log_t13d, log_w2632, log_pmx13, pmx13_pe.txt,
+  mx_numeric_L24.txt, fp8xbench.py, mx_pack_check.py, mx_numeric.py, pe_union.py).
