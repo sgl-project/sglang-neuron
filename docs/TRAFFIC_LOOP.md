@@ -4045,3 +4045,53 @@ Logs: /tmp/trf/joblogs/q3vl-spec-e3a-cb, q3vl-spec-pd-spec and q3vl-spec-final-*
 - Gates identical: image, greedy text, forced tool calls, and teacher-forced with a per-token difference of 0.
 - **Win.** Merged into fork vision as 2a97259 with the flag off. It is listed, commented, in the qwen3-vl vision job
   yaml (c78b4cd).
+
+### 2026-12-22: split serving with speculative decode against the plain split, same pods (q3vl-spec-pd 48017a3): replay chat +40%, image +42%, tool calls +12% greedy; moderation +6 ms; merged default off
+
+Setup: one prefill pod and one decode pod on node -95, 4 chips each, both servers unpinned, the same plugin
+(48017a3) for both arms. Both arms use the full-stack split settings: prefill-local, prefill-first-token, balancer
+`--local-max-outstanding 1`, SGLANG_NEURON_MOE_BLOCK_MAP=1, and the customer config.
+- Plain control: the decode has grammar row split, greedy tail, buckets up to 26 rows.
+- Speculative arm: NEURON_EAGLE3 on both servers with K 2, K_ROWS 8, K_WIDE 1, and buckets 1 8 16.
+- Order: control first, then the speculative arm.
+- Pinning lesson: two earlier control attempts were pinned. On 8 CPUs, chat at 1 stream did 99 tok/s. On 16 cores plus
+  their siblings it did 262, but the mixed replay fell to 56 tok/s with 9.6 requests in flight; the grammar fill and the
+  spinning ranks fight for CPU. Both were discarded. Split servers need to run unpinned.
+
+Closed loop, tok/s a stream p50 at 1 / 6 / 13 streams (plain -> speculative):
+- Chat: 298 / 167 / 124 -> 316 / 216 / 176.
+- Forced tool calls: 195 / 120 / 98 -> 212 / 126 / 100.
+- 80/20 mix, chat: 297 / 133 / 99 -> 371 / 181 / 134. Tool calls: 197 / 124 / 99 -> 225 / 138 / 114.
+- First token is unchanged (73-90 ms).
+
+The mixed customer replay ran 300 s at the same arrivals (1.955/s, 0 errors). Moderation calls are served on the
+prefill. Cells are tok/s a stream p50, plain -> speculative:
+
+| kind | greedy | sampled |
+|---|---|---|
+| chat | 135 -> 189 | 127 -> 181 |
+| chat + image | 138 -> 196 | 131 -> 195 |
+| forced tool call | 125 -> 139 | 118 -> 141 |
+
+Moderation end to end, p50 / p90:
+- Greedy: 121 / 137 -> 127 / 149 ms.
+- Sampled: 126 / 152 -> 127 / 139 ms.
+- Alone at 1 stream: 118 -> 122 ms.
+So moderation is about 6 ms slower at p50 with speculative decode on split. A customer who cares most about
+moderation may keep it off.
+
+Gates:
+- 13 constrained answers on both arms: all valid, with the same tool name and keys. The enum answer is identical; the
+  free-text values differ.
+- Speculative decode: 0 accept failures, 0 tracebacks. The control's tracebacks are the shared-memory cleanup warning of
+  the grammar row split.
+- The image gate and the teacher-forced check passed on the normal server with the same decode code (section above).
+
+How it works:
+- The prefill keeps the draft head's last-row features in a page pool. The pool goes over with the target KV, as
+  d-wide entries that match upstream's MHA send layout.
+- The decode seeds each new row from those features (CTRL_SEED).
+- The speculative algorithm supplies the draft input of a prebuilt batch under the overlap schedule.
+- The prefill needs `--watchdog-timeout 3600` when it compiles on its first request.
+
+Logs are in /tmp/trf/joblogs/q3vl-spec-pd-n95.
