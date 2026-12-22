@@ -4178,3 +4178,96 @@ Logs are in /tmp/trf/joblogs/q3vl-spec-pd-n95.
     6 and 13 streams.
 - Ledger row ad946a117997af9b. Scripts: /tmp/trf/joblogs/q3vl-pfatt-best-scripts. Logs:
   /tmp/trf/joblogs/q3vl-pfatt-best-logs.
+
+### 2026-12-22: the best stack's 13-stream decode re-profiled (chat and tool calls), and the speculative grammar fill split across host ranks (+22% tool calls at 13 streams, exact; QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT, default off)
+
+Setup: node ip-192-168-192-72, one pod (q3vl-v13prof), the best stack split as in the section above (fork
+q3vl-pfatt-best 7744fe3, PACK off, customer config), prefill on cores 0-15, decode on 16-31, servers unpinned. Rank 0
+of the decode had the host trace on, and a device profile of 2 decode steps taken at steady 13 streams. Each load ran
+196 requests at 13 in flight. Speeds with the trace on match the section above (chat 183.4 tok/s a stream, tool calls
+89.9).
+
+**Chat at 13 streams (26 verify rows), one decode step:**
+- Host period: median 9.57 ms. Rank 0 waits 6.3 ms of it for the device, so the device sets the pace. The device is
+  idle about 0.04 ms between steps.
+- Device step: 9.53 ms. Per layer (median over 48 layers): attention 70.4 us, experts 68.4, two all-reduces 14.7 +
+  14.9. That is 3.38 + 3.28 + 1.43 ms.
+- Tail: 1.32 ms. Final norm and LM head ~0.16, verify sampler ~0.75, draft head ~0.41. Layer spread and head: 0.12.
+- The rows add up to 9.57 ms (bottleneck tables in the logs directory, tables_chat.md and tables_tool.md).
+- Ceilings (estimates from the 26-row section above): attention ~25 us a layer (1.20 ms), experts ~31 (1.49),
+  all-reduces ~20 (0.96), tail ~0.3. That is a 3.95 ms floor.
+- Ranked by measured minus ceiling: attention 2.18 ms, experts 1.79, tail 1.0, all-reduces 0.47.
+- Accept length: 1.72 tokens a step (78,204 decoded tokens over 45,393 request-steps). 285 tok/s a stream needs a step
+  of 6.0 ms or less at this accept length.
+
+**Forced tool calls at 13 streams, one decode step:**
+- Host period: median 16.42 ms.
+- Device step: 9.45 ms. It is the same NEFF as chat, with the same layer medians (70.0 / 67.4 / 15.0 + 15.0 us) and the
+  same tail (1.32 ms).
+- About 7 ms of each step is exposed host time. The mask for step n+1 needs step n's tokens. So after rank 0's device
+  finishes, the host does this before the next submit:
+  - grammar advance ~0.1 ms;
+  - the mask fill over the drafts, 2.58 ms (SGLang's generate_token_bitmask: 13 requests x fill, accept draft, fill,
+    roll back), inside _note_spec_grammar 2.87;
+  - mask shard and upload ~0.5;
+  - submit 0.83.
+  - The remaining ~2.7 ms is rank skew and launch. In the profiled step, rank 0's device waited 2.1 ms at the start
+    barrier for the slowest rank. Every one of the 16 ranks fills all 26 rows itself.
+- Ceiling of the host part: ~0.5 ms (one request's fill on each rank, plus a meeting), an estimate. The gap is ~6.4 ms,
+  the largest of either kind.
+- Accept length: 1.46 tokens a step (69,939 over 47,927). 285 tok/s needs a step of 5.1 ms or less.
+- Not refuted before. The plain-decode row split (the ledger's grammar mask fill split across host TP ranks) was
+  measured at a 0.84 ms fill. The speculative fill is 3x that, and the speculative decode did not use the row split.
+
+| step | chat | tool calls |
+|---|---|---|
+| device (layers + tail) | 9.53 ms | 9.45 ms |
+| exposed host + rank skew | 0.04 | ~6.9 |
+| period (median) | 9.57 | 16.42 |
+| tokens a step | 1.72 | 1.46 |
+
+**Lever: QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT=1** (fork q3vl-spec-gsplit 371c6e9; test mode `check` in d030a6d).
+- What it does: the host's TP ranks fill a speculative grammar step's verify-row masks together. Request j is filled
+  by rank j % 16, with SGLang's own traverse_tree, into one shared-memory bitmask (SharedGrammarRows.fill_groups). The
+  ranks then meet and every rank reads the whole mask.
+- It is exact: the same rows are filled the same way, and the grammar rolls back after its drafts.
+- Host-only. Its compile cache is a copy of 7744fe3's, restamped with the new kernel-source digest. No graph changed:
+  no compile ran.
+- Kill line: +5% tool tok/s a stream at 13 streams over both controls.
+- Same pod. Control on cores 0-31, candidate on 32-63. Order: control, candidate, control, candidate. Tool calls
+  greedy, tok/s a stream p50:
+  - 13 streams: **93.9 / 96.3 -> 116.3 / 116.6 (+22%)**.
+  - 6 streams: 116.5 / 123.5 -> 136.5 / 138.9 (+15%).
+  - 1 stream: 196.4 / 210.7 -> 199.3 / 211.0 (flat).
+  - Chat at 13 streams: 183.0 / 184.3 against 179.1 / 179.1. Chat has no grammar, so this is the second pair's own
+    speed (the flag-off run on that pair is below).
+  - First token unchanged (77-84 ms).
+- Host trace at 13 streams (tool calls):
+  - step 16.45 -> 12.94 ms;
+  - mask fill 2.96 -> 0.96 ms (0.63 of it in the shared fill, of which 0.37 is the wait for the slowest rank);
+  - device done to submit 3.48 -> 1.53 ms;
+  - rank 0's wait for the device 9.42 -> 7.56 ms (less skew).
+- Gates:
+  - In check mode, SGLang's own fill ran beside the split one on every rank: **0 of 7,000 steps differed on each of the
+    16 decode ranks**. That run was 196 tool calls at 13 streams plus the 13 constrained answers.
+  - CPU test with 4 gloo ranks, xgrammar on the tool schema, 40 steps of valid, refused, absent and out-of-range drafts:
+    byte-equal, and the grammar state was equal across ranks after.
+  - Constrained answers (13, streamed, one at a time) are not byte-stable from run to run even on the control: control
+    2 matched control 1 on 2/13. Every candidate run completes 13/13 with the right tool. The enum answer flips between
+    two whitespace forms on both arms (candidate run 1 one form, run 2 the other).
+  - Cross-pair control, the candidate pair with the flag off (d030a6d, flag 0): tool calls at 13 streams 91.4 tok/s, so
+    the flag is +27% on its own pair. Its constrained answers match control 1 on 1/13, as the controls match each other.
+  - 0 tracebacks besides the shared-memory cleanup warning of the row split (resource_tracker KeyError at shutdown).
+    0 accept failures.
+- **Verdict: wins (exact, +22% tool calls at 13 streams, +15% at 6).** Tool calls at 13 streams go 93 -> 116 against
+  the 285 target. Not merged into vision in this run; the flag stays default off on q3vl-spec-gsplit.
+- Next for tool calls:
+  - The step is now 12.9 ms against a 9.45 ms device step. Still exposed: 1.5 ms after the device finishes, of which
+    0.37 is the wait for the slowest rank's fill, plus 0.84 of submit and the remaining skew.
+  - The chat step's largest gaps are attention (2.18 ms over its ceiling) and experts (1.79). The levers there are in
+    the refuted list.
+  - Accept length is the other lever: 1.72 chat and 1.46 tool calls of a possible 2 at one draft.
+- Ledger rows: ed276ac96e36484a (profile) and d11d691373516495 (the row split). Scripts: /tmp/trf/joblogs/q3vl-v13prof-scripts (prof.sh profile run, ht.py host-trace step
+  split, pq_layer.py / pq_tail.py device split, go2.sh / ab.sh the A/B, go3.sh check and flag-off runs, test_gsplit.py
+  CPU test). Logs and tables: /tmp/trf/joblogs/q3vl-v13prof-logs. Profiles: /cache/v13prof/prof_chat1.tar and
+  prof_tool1.tar on node 72.
