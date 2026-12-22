@@ -4271,3 +4271,48 @@ of the decode had the host trace on, and a device profile of 2 decode steps take
   split, pq_layer.py / pq_tail.py device split, go2.sh / ab.sh the A/B, go3.sh check and flag-off runs, test_gsplit.py
   CPU test). Logs and tables: /tmp/trf/joblogs/q3vl-v13prof-logs. Profiles: /cache/v13prof/prof_chat1.tar and
   prof_tool1.tar on node 72.
+
+### 2026-12-22: a longer EAGLE-3 draft at 13 streams (2 and 3 drafts against 1, fork vision a8c92f6): refuted
+
+Question: do 2 or 3 drafts a step raise the per-stream speed at 13 streams, where the best stack drafts 1 (26 verify
+rows)? Kill line: tokens a step x 1000 / step ms must beat draft 1 by more than the control's spread, for chat and for
+forced tool calls.
+
+- Setup: node ip-192-168-192-72, one pod (q3vl-draftlen), fork vision a8c92f6, the best split stack (all winning
+  opt-ins, PREFILL_PACK off) plus QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT=1, customer config. Servers unpinned.
+  - One prefill (cores 0-15) served every decode. Its settings are the control's (QWEN3_VL_SPEC_K=2).
+  - Draft 1, the control: QWEN3_VL_SPEC_K=2 up to 8 rows, 1 above (cores 16-31). Its cache was a copy of d030a6d's,
+    which has the same kernel-source digest.
+  - Draft 2: QWEN3_VL_SPEC_K=2 in every bucket, so 39 verify rows at 13 requests (cores 32-47). Clean cache. Only the
+    13-request bucket was compiled (the top bucket is 13, the server's max running, not 16).
+  - Draft 3: QWEN3_VL_SPEC_K=3, 52 rows (cores 48-63). Clean cache.
+  - No code change was needed: the plugin already takes 1 to 4 drafts.
+- Method: one arm timed at a time, order draft 1, draft 2, draft 1, draft 2. Each pass ran 196 forced tool calls, then
+  196 chat requests, at 13 in flight. Step time and request-steps come from the decode's rank-0 host trace (13-request
+  steps only). Tokens a step = completion tokens / request-steps.
+- Results (two passes each):
+
+| arm | chat tokens a step | chat step ms | chat rate | tool tokens a step | tool step ms | tool rate |
+|---|---|---|---|---|---|---|
+| draft 1 | 1.771 / 1.756 | 9.57 / 9.58 | 185.0 / 183.3 | 1.483 / 1.511 | 12.94 / 12.93 | 114.7 / 116.9 |
+| draft 2 | 2.155 / 2.152 | 11.85 / 11.85 | 181.8 / 181.6 | 1.677 / 1.724 | 14.84 / 14.81 | 113.0 / 116.4 |
+
+- The second draft adds 0.39 tokens a step on chat and 0.20 on tool calls. It costs 2.28 ms of chat step (draft head
+  plus 13 more verify rows) and 1.89 ms of tool step. The rate is -1.5% on chat and -0.9% on tool calls, inside or
+  under the control's spread (1-2%).
+- Client tok/s a stream p50: chat 185.3 / 183.4 against 186.2 / 187.1; tool calls 114.4 / 116.5 against
+  112.4 / 115.6. Chat p90 is worse with 2 drafts (174 / 174 against 163 / 162).
+- Draft 3 did not start. The decode's warm-up compile failed twice on a clean cache, the second time with
+  QWEN3_VL_MOE_ATTN_IOTA_EARLY=0 and SMALL_ACT=0. The error is neuronx-cc NCC_IGCA108 ("tensor with loop-carried
+  dependency has to be defined outside of loop") in nkilib attention_tkg.py's _tile_sum_reduction, under the plugin's
+  _attention_block_tkg_lnc0, at B*S_tkg = 52.
+- Draft 3 is closed by estimate. About 2 ms more step (14.1 ms chat, 16.7 tool) would need about 2.6 tokens a step on
+  chat and 1.9 on tool calls just to tie. Each later draft is accepted less often (the second added 0.39 / 0.20), so a
+  third draft reaches about 2.4 and 1.8 at best. That does not justify working around the compiler error.
+- Gates: 13/13 constrained answers complete with the right tool on both arms, 0 accept failures. The only tracebacks
+  are the row split's known resource_tracker shutdown warning.
+- **Verdict: refuted.** At 13 streams the verify step is device-bound. Each extra draft costs about as much step time
+  as it returns in tokens. Draft 1 stays.
+- Ledger rows 6fbf50906f9452c5 (2 drafts) and b4831c3889098593 (3 drafts). Scripts:
+  /tmp/trf/joblogs/q3vl-draftlen-scripts (srv.sh, bal.sh, run.sh, one.sh, acc.py). Logs:
+  /tmp/trf/joblogs/q3vl-draftlen-logs.
