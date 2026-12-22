@@ -24,8 +24,9 @@ length after the prompt and the token it samples, no drafts); each decode step r
 step's. A host control row (``spec_ctrl``) overrides the state where it says fresh (padding rows: length 1, token 0).
 
 Split serving (``--disaggregation-mode prefill`` / ``decode``, both with the head): the prefill also writes each chunk's
-last row's feature at that row's slot (``carry_slots`` [pages, 1, page, H], beside the draft K/V), and SGLang's PD
-transfer sends the draft K/V and that buffer with the target's KV pages (``DraftPagePool``, the draft entries). The
+last row's feature at that row's slot (``carry_slots`` [H / d, pages, 1, page, d]: the feature in d-wide slices, each laid
+out as a K/V layer), and SGLang's PD transfer sends the draft K/V and the slices with the target's KV pages
+(``DraftPagePool``: entries of a target layer's item length, as upstream's MHA send pairs them). The
 decode seeds a request it did not prefill (``CTRL_SEED``): its state from the control (length, the prefill's token, no
 drafts) and its carry from ``carry_slots`` at the prompt's last slot.
 """
@@ -218,7 +219,11 @@ class Eagle3Draft(nn.Module):
         self.carry = torch.zeros(CARRY_ROWS, self.H, dtype=DTYPE, device=k_like.device)
         self.state = torch.zeros(CARRY_ROWS, STATE_COLUMNS + num_drafts(), dtype=torch.int32, device=k_like.device)
         if pd_role() in ("prefill", "decode"):
-            self.carry_slots = torch.zeros((k_like.shape[0], 1, self.page, self.H), dtype=DTYPE, device=k_like.device)
+            if k_like.shape[1] != 1 or self.H % self.d:
+                raise ValueError(f"{DRAFT_ENV} under split serving: the draft entries take a target layer's item length "
+                                 f"(one KV head a rank, not {k_like.shape[1]}; a feature of whole {self.d}-wide slices)")
+            self.carry_slots = torch.zeros((self.H // self.d, k_like.shape[0], 1, self.page, self.d), dtype=DTYPE,
+                                           device=k_like.device)
 
     def in_place_targets(self, phase: str = "decode") -> dict:
         targets = {"draft_k_cache": self.k_cache, "draft_v_cache": self.v_cache, "draft_carry": self.carry,
@@ -229,7 +234,18 @@ class Eagle3Draft(nn.Module):
 
     def pd_pool(self):
         """The draft entries SGLang's PD transfer registers after the target's (None on an aggregated server)."""
-        return None if self.carry_slots is None else DraftPagePool([self.k_cache, self.v_cache, self.carry_slots])
+        if self.carry_slots is None:
+            return None
+        return DraftPagePool([self.k_cache, self.v_cache] + [self.carry_slots[c] for c in range(self.carry_slots.shape[0])])
+
+    def slot_features(self, slots):
+        """carry_slots' features at ``slots`` [n] -> [n, H]."""
+        C, d = self.carry_slots.shape[0], self.d
+        return self.carry_slots.view(C, -1, d).index_select(1, slots).permute(1, 0, 2).reshape(-1, self.H)
+
+    def write_slot_features(self, slots, feat):
+        C, d = self.carry_slots.shape[0], self.d
+        self.carry_slots.view(C, -1, d).index_copy_(1, slots, feat.reshape(-1, C, d).transpose(0, 1).to(DTYPE))
 
     # --- pieces -----------------------------------------------------------------------------------------------------
     def features(self, aux: torch.Tensor) -> torch.Tensor:
@@ -425,7 +441,7 @@ class Eagle3Execution(nn.Module):
         pending = dr.carry.index_select(0, rows)
         if dr.carry_slots is not None:
             # a seeded request's pending row: its prefill's last feature, sent with its KV pages
-            sent = dr.carry_slots.view(-1, H).index_select(0, ctrl[:, 1 + STATE_COLUMNS].clamp(min=0))
+            sent = dr.slot_features(ctrl[:, 1 + STATE_COLUMNS].clamp(min=0))
             pending = torch.where(seed, sent, pending)
         hid = torch.cat([pending.view(B, 1, H), feat], 1).reshape(-1, H)
         emb_ids = torch.cat([input_ids.to(torch.int64).view(B, 1), t], 1).reshape(-1)
@@ -486,7 +502,7 @@ def prefill_draft(graph, draft: Eagle3Draft, hid, input_ids, positions, cos, sin
     if draft.carry_slots is not None:
         # split serving: the feature at its own slot, which the PD transfer sends with the page
         at = first["slot_mapping"].to(torch.int64).index_select(0, sampling_positions.reshape(-1).to(torch.int64))
-        draft.carry_slots.view(-1, draft.H).index_copy_(0, at, last)
+        draft.write_slot_features(at, last)
 
 
 class Eagle3PrefillExecution(nn.Module):
@@ -527,6 +543,7 @@ class DraftPagePool:
     item, paired by the same page ids as the target's layers."""
 
     layer_router = _NoWrappedView()
+    neuron_draft_entries = True  # sglang_patches.pd_kv_layer_ids names their layers
 
     def __init__(self, buffers):
         self.buffers = list(buffers)
