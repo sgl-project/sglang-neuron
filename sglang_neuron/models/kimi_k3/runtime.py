@@ -34,6 +34,7 @@ from typing import Callable, Optional
 import torch
 
 from sglang_neuron.distributed.decode_context_parallel import NULL_SLOT, DcpLayout
+from sglang_neuron.mem_cache.state_checkpoint import track_slot_of
 from sglang_neuron.model_executor.graph_runner import NeuronModelRuntime
 from sglang_neuron.models.kimi_k3.prefill.fp8_rows import STRIPE
 
@@ -41,25 +42,6 @@ from sglang_neuron.models.kimi_k3.prefill.fp8_rows import STRIPE
 # (KimiK3PrefillRuntime.run_prefill); a warm-up's metadata has neither
 STATE_SLOT_ATTR = "kimi_k3_state_slot"
 TRACK_SLOT_ATTR = "kimi_k3_state_track_slot"
-
-
-def track_slot_of(fb, sink: int, size: int) -> int:
-    """The slot that takes the state the forward of ``fb`` (one request's prefill chunk) ends with besides the request's
-    own: SGLang's tracking slot when the batch asks for a checkpoint, else ``sink``. A checkpoint the batch asks for
-    inside the forward is refused: the graph keeps only the state the forward ends with."""
-    from sglang_neuron.mem_cache.state_checkpoint import capture_boundary
-
-    mask = getattr(fb, "mamba_track_mask", None)
-    if mask is None or not bool(mask.to("cpu").reshape(-1)[0]):
-        return int(sink)
-    prefix = int(fb.extend_prefix_lens.to("cpu").reshape(-1)[0])
-    extend = int(fb.seq_lens.to("cpu").reshape(-1)[0]) - prefix
-    track = int(fb.mamba_track_seqlens.to("cpu").reshape(-1)[0])
-    capture_boundary(prefix, extend, track, track_chunk=0)
-    slot = int(fb.mamba_track_indices.to("cpu").reshape(-1)[0])
-    if not 1 <= slot <= size:
-        raise RuntimeError(f"the request's tracking slot {slot} is outside the state pool's slots 1..{size}")
-    return slot
 
 
 def stripe_cycle(layout: DcpLayout) -> int:
