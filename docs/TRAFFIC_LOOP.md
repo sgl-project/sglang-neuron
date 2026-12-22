@@ -4124,3 +4124,57 @@ Logs are in /tmp/trf/joblogs/q3vl-spec-pd-n95.
   - **Refuted under 1%.** No timed pair was run. Nothing merged.
 - Logs: /tmp/trf/joblogs/q3vl-v32-logs (n9/, n22/). Profiles: /cache/profile/v32_wq0_*.tar on node 9 and
   v32_kg0_*.tar on node 22.
+
+### 2026-12-22: the whole best stack as split serving against vision's defaults, same pod (q3vl-pfatt-best 7744fe3)
+
+- Setup: node ip-192-168-192-72, one pod with all 16 devices (pod q3vl-pfatt-best).
+  - Candidate: fork q3vl-pfatt-best 7744fe3 (vision 59c83aa + q3vl-spec-pd), prefill on cores 0-15, decode on 16-31.
+  - Control: vision 59c83aa with the job yaml's defaults, prefill on cores 32-47, decode on 48-63.
+  - Both arms: the customer config (device grammar, topk_topp, tool args whitespace, qwen parser, 32k context).
+  - Servers unpinned. Clients pinned to spare CPUs on the arm's own NUMA node. One arm timed at a time while the other
+    sat idle (load average about 60 from idle polling). Order: control, candidate, control, candidate.
+- Candidate opt-ins:
+  - EAGLE-3 (2 drafts up to 8 rows, 1 above, grammar drafts, buckets 1 8 16).
+  - Wide layout plus the 13-row stack (OVSTEP, RESID, OUT_BF16) and the 24-32 row stack (IOTA_EARLY, SMALL_ACT,
+    RESID_MAX=64).
+  - Prefill: BLOCK_MAP, the expert block rework (five flags), ATTN_FRESH, EXTRA_BUCKETS=1536.
+  - REQUEST_BROADCAST_SHM on both servers. On the prefill: PD_PREFILL_LOCAL, PD_PREFILL_FIRST_TOKEN,
+    NIXL_AWAIT_POLL_US=100.
+  - Balancer: --prefill-first-token --local-max-tokens 32 --local-max-outstanding 1.
+  - PREFILL_PACK left off; see the open bug under Known pressure points.
+  - ROW_SPLIT and GREEDY_TAIL off; the speculative decode does not use them.
+  - The control balancer runs on defaults.
+- Pitfalls on the way:
+  - Two PD pairs in one pod need --bootstrap-port on each balancer (default 8998). Without it, the control's decodes
+    went to the candidate prefill and timed out after 300 s.
+  - Pinned runs (16 cores plus siblings) were discarded.
+- Closed loop, tok/s a stream p50, candidate pass 1 / pass 2 against control pass 1 / pass 2. Streams 1, 6, 13:
+  - chat: 406/423, 243/251, 184/182 against 265/265, 159/159, 124/124.
+  - image: 394/400, 243/246, 182/185 against 265/265, 158/158, 124/124.
+  - forced tool call: 204/202, 120/118, 93/93 against 169/169, 106/107, 86/86.
+- First token p50, ms:
+  - chat 66 / 68 / 70 against 88 / 96 / 91.
+  - image 81 / 85 / 94 against 102 / 112 / 116.
+  - tool 79 / 82 / 85 against 101 / 111 / 110.
+- Moderation end to end p50, ms: 108/114, 226/227, 414/417 against 139/140, 246/246, 437/435.
+- Mixed customer replay (1.955/s, 300 s, 561 requests, 0 errors). Values are greedy / sampled, pass 1 then pass 2:
+  - chat 190/193, 192/191 against 116/119, 112/115 tok/s.
+  - image 191/205, 189/198 against 118/120, 115/121.
+  - tool 137/140, 137/141 against 109/109, 109/110.
+  - moderation end to end p50 117/113, 108/113 against 269/264, 268/264 ms; p90 123-131 against 291-293.
+  - chat first token p50 73 against 96-98 ms.
+- Gates:
+  - Image: GATE PASS on both. The answers differ from each other (61 vs 65 tokens).
+  - Greedy text: 0/4 identical. The 13 constrained answers all complete with the right tool, 0/13 identical. This is
+    the expected speculative bf16 drift.
+  - Teacher-forced on a plain normal server (vision 59c83aa): candidate 4715/4883 = 96.56% of tokens are the
+    teacher's argmax, control 4623/4815 = 96.01%.
+  - One non-streamed strict forced call (strict 2) from the candidate ran to the 800-token cap. Its risk list keeps
+    growing and the JSON stays valid. The streamed run of the same call ended at 284 tokens.
+  - 0 tracebacks and 0 accept failures on every server.
+- Against the targets:
+  - Met: first token 50-100 ms everywhere; moderation ~115 ms alone (108-114) and in the replay (108-117 p50).
+  - 285 tok/s: met at 1 stream for chat and image (406-423, 394-400). Not met for tool calls at 1 stream (203), or at
+    6 and 13 streams.
+- Ledger row ad946a117997af9b. Scripts: /tmp/trf/joblogs/q3vl-pfatt-best-scripts. Logs:
+  /tmp/trf/joblogs/q3vl-pfatt-best-logs.
