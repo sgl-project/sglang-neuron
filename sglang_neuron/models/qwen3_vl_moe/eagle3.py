@@ -84,12 +84,16 @@ def grammar_row_split_check() -> bool:
 # Python: each request's draft chain read as ints (not torch tensors of chains), each rank's requests filled by
 # fill_chain (traverse_tree's walk of a chain, with ints for its scalar tests), and the mask shard uploaded into one of
 # a few fixed device buffers (device_io.UploadRing) instead of the staged compare, copy and a new device tensor a step.
-# Exact: the same grammar calls in the same order, the same bytes uploaded
+# Exact: the same grammar calls in the same order, the same bytes uploaded. ``switch:<path>`` (a test): on while the
+# file exists, so one server times both arms (the ranks need not switch at the same step: both arms fill alike)
 GRAMMAR_LEAN_ENV = "QWEN3_VL_SPEC_GRAMMAR_LEAN"
 
 
 def grammar_lean() -> bool:
-    return os.environ.get(GRAMMAR_LEAN_ENV, "0") == "1"
+    value = os.environ.get(GRAMMAR_LEAN_ENV, "0")
+    if value.startswith("switch:"):
+        return os.path.exists(value[len("switch:"):])
+    return value == "1"
 
 
 def fill_chain(grammar, part, chain, vocab_size) -> None:
