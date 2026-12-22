@@ -11,6 +11,7 @@ dge_mode to hwdge (an explicit dge_mode is kept). Everything else in the kernel 
 cache write, attention) is unchanged.
 """
 
+import collections
 import contextlib
 import os
 import sys
@@ -130,6 +131,19 @@ def norm_dma_enabled() -> bool:
     return os.environ.get("QWEN3_VL_MOE_NORM_DMA_LOAD", "0") == "1"
 
 
+def norm_dma_max_rows() -> int:
+    """QWEN3_VL_MOE_NORM_DMA_MAX_ROWS=<n> (with NORM_DMA_LOAD=1): the strided-DMA x load only for inputs of at most n
+    rows; larger inputs keep nkilib's contiguous load plus PE transposes. 0 (default): every row count, as before.
+    The strided load moves x in 16-byte runs (8 bf16 a partition and H shard), 256 runs a row: at 13 rows the
+    attention kernel's rmsnorm starts ~10 us after the residual add (13-row serving profile), and the run count grows
+    with the rows, while the contiguous path's transposes stay ~16 PE instructions up to 128 rows. Exact: the same
+    values in the same SBUF layout."""
+    try:
+        return max(0, int(os.environ.get("QWEN3_VL_MOE_NORM_DMA_MAX_ROWS", "0")))
+    except ValueError:
+        return 0
+
+
 @contextlib.contextmanager
 def norm_dma_load():
     import importlib
@@ -137,11 +151,32 @@ def norm_dma_load():
     mod = importlib.import_module("nkilib.core.subkernels.norm_tkg_utils")
     orig = mod._CONTIGUOUS_LOAD_H_THRESHOLD
     mod._CONTIGUOUS_LOAD_H_THRESHOLD = 0
+    cap = norm_dma_max_rows()
+    rms = importlib.import_module("nkilib.core.subkernels.rmsnorm_tkg") if cap else None
+    orig_load = rms.load_input_to_sbuf if cap else None
+    picks = []
+
+    def load(*args, **kwargs):
+        x = kwargs.get("input_hbm", args[0] if args else None)
+        rows = x.shape[0]
+        dma = rows <= cap
+        picks.append((rows, "dma" if dma else "contiguous"))
+        mod._CONTIGUOUS_LOAD_H_THRESHOLD = 0 if dma else orig
+        try:
+            return orig_load(*args, **kwargs)
+        finally:
+            mod._CONTIGUOUS_LOAD_H_THRESHOLD = 0
+
+    if cap:
+        rms.load_input_to_sbuf = load
     try:
         yield
     finally:
         mod._CONTIGUOUS_LOAD_H_THRESHOLD = orig
-        print(f"KMM norm dma load traced: norm_tkg_utils contiguous-load threshold {orig} -> 0", file=sys.stderr,
+        if cap:
+            rms.load_input_to_sbuf = orig_load
+        print(f"KMM norm dma load traced: norm_tkg_utils contiguous-load threshold {orig} -> 0"
+              + (f", strided DMA only up to {cap} rows: {sorted(set(picks))}" if cap else ""), file=sys.stderr,
               flush=True)
 
 
@@ -674,8 +709,118 @@ def blk_prep(pre):
         mod._load_and_reshape_active_blk_table = orig
 
 
+def small_loads_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_SMALL_ACT=1: the decode attention kernel's small input loads (RoPE cos/sin, the position
+    ids, the active-mask blocks) go out on the Scalar engine's hardware DMA queue instead of the Sync queue.
+    Why: in the 13-row serving profile the Sync queue waits ~14 us a layer for the K gather-transpose on GpSimd
+    (its wait ends ~2 us after attention_tkg.py:2380), and these loads sit behind that wait. RoPE then starts at
+    ~23 us of the layer although QKV is done at ~16, and QK (24 us) waits on Q, not on K (landed by ~19). The loads
+    read kernel inputs only, so they can go first on any queue. Exact: the same bytes, another queue."""
+    return os.environ.get("QWEN3_VL_MOE_ATTN_SMALL_ACT", "0") == "1"
+
+
+# functions whose dma_copy calls are the small input loads (nkilib attention_block_tkg / attention_tkg / gen_mask_tkg)
+_SMALL_LOAD_FUNCS = ("_to_sbuf", "_load_and_broadcast_pos_ids", "_load_active_mask_block_kv")
+
+
+class _NisaSmallLoads:
+    def __init__(self, nisa):
+        self._nisa, self.calls = nisa, collections.Counter()
+
+    def __getattr__(self, name):
+        return getattr(self._nisa, name)
+
+    def dma_copy(self, *args, **kwargs):
+        fn = sys._getframe(1).f_code.co_name
+        if fn in _SMALL_LOAD_FUNCS and kwargs.get("engine") is None and kwargs.get("dge_mode") is None:
+            kwargs["dge_mode"] = self._nisa.dge_mode.hwdge
+            kwargs["engine"] = self._nisa.engine.scalar
+            self.calls[fn] += 1
+        return self._nisa.dma_copy(*args, **kwargs)
+
+
+@contextlib.contextmanager
+def small_loads_on_scalar():
+    import importlib
+
+    import nki.isa as nisa
+
+    mods = []
+    for name in ("nkilib.experimental.transformer.attention_block_tkg", "nkilib.core.attention.attention_tkg",
+                 "nkilib.core.attention.gen_mask_tkg"):
+        try:
+            mods.append(importlib.import_module(name))
+        except ImportError:
+            pass
+    proxy = _NisaSmallLoads(nisa)
+    saved = [(m, m.nisa) for m in mods if hasattr(m, "nisa")]
+    for m, _ in saved:
+        m.nisa = proxy
+    try:
+        yield
+    finally:
+        for m, orig in saved:
+            m.nisa = orig
+        print(f"KMM attention small loads on the Scalar queue: {dict(proxy.calls)}", file=sys.stderr, flush=True)
+
+
+def iota_early_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_IOTA_EARLY=1: the decode attention mask's position iota (gen_mask_tkg's block-KV
+    iota[p, f] = base + p * block_len + f, one GpSimd iota a fold) is built from two iotas made first in the kernel
+    (f, and p) by Vector ops, instead of GpSimd iotas emitted where the mask is made.
+    Why: in the 26-row speculative verify profile (13 requests x 2 tokens), core 1's GpSimd runs its mask iota only
+    after the V cache-update DMA, which waits on the V gather landing (~40 us into the layer); core 1's mask, QK,
+    softmax and PV then run ~11 us after core 0's, and core 0 waits for them in the cross-core exchange. At 13 rows
+    the iota runs at ~28 us on both cores. Exact: integer values below 2^24 in fp32, as the iota writes them."""
+    return os.environ.get("QWEN3_VL_MOE_ATTN_IOTA_EARLY", "0") == "1"
+
+
+@contextlib.contextmanager
+def iota_early():
+    import importlib
+
+    import nki.isa as nisa
+    import nki.language as nl
+
+    mod = importlib.import_module("nkilib.core.attention.gen_mask_tkg")
+    orig = mod._generate_iota_tensor
+    P, FW = 128, 128
+    # made first in program order, from no inputs: fcol[p, f] = f, prow[p, 0] = p
+    fcol = nl.ndarray((P, FW), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.iota(dst=fcol, pattern=[[1, FW]], offset=0, channel_multiplier=0)
+    prow = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.iota(dst=prow, pattern=[[1, 1]], offset=0, channel_multiplier=1)
+    used = collections.Counter()
+
+    def patched(tmp_iota, n_sprior_tile, s_prior_per_shard, sprior_prg_id, s_prior_offset, block_len, strided_mm1,
+                n_sprior_tile_total=0):
+        if not (0 < block_len <= FW and n_sprior_tile % block_len == 0 and tmp_iota.dtype == nl.float32):
+            used["gpsimd"] += 1
+            return orig(tmp_iota, n_sprior_tile, s_prior_per_shard, sprior_prg_id, s_prior_offset, block_len,
+                        strided_mm1, n_sprior_tile_total)
+        used[f"vector bl={block_len}"] += 1
+        iota_base = sprior_prg_id * s_prior_per_shard + s_prior_offset
+        for fold_idx in range(n_sprior_tile // block_len):
+            fold_base = iota_base + fold_idx * P * block_len
+            col = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+            # col[p] = p * block_len + fold_base, then + f: the iota's value, exact in fp32
+            nisa.tensor_scalar(dst=col, data=prow, op0=nl.multiply, operand0=float(block_len), op1=nl.add,
+                               operand1=float(fold_base), engine=nisa.vector_engine)
+            nisa.tensor_scalar(dst=tmp_iota[:, nl.ds(fold_idx * block_len, block_len)], data=fcol[:, 0:block_len],
+                               op0=nl.add, operand0=col, engine=nisa.vector_engine)
+
+    mod._generate_iota_tensor = patched
+    try:
+        yield
+    finally:
+        mod._generate_iota_tensor = orig
+        print(f"KMM attention mask iota early: {dict(used)}", file=sys.stderr, flush=True)
+
+
 def maybe():
     stack = contextlib.ExitStack()
+    if iota_early_enabled():
+        stack.enter_context(iota_early())
     if pe_k_transpose_enabled():
         stack.enter_context(pe_k_transpose())
     if nosplit_enabled():
@@ -692,4 +837,6 @@ def maybe():
         stack.enter_context(hwdge_weight_loads())
     if rsqrt_pool_enabled():
         stack.enter_context(rsqrt_pool())
+    if small_loads_enabled():
+        stack.enter_context(small_loads_on_scalar())
     return stack

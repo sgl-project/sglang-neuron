@@ -81,6 +81,10 @@ LOWC_T1_ENV = "QWEN3_VL_MOE_LOWC_T1"
 # QWEN3_VL_LOWC_RESID=1 (opt-in, default off): decode buckets of 2..16 rows on moe_lowc_bf16 do the layer's first
 # residual add in the kernel (moe_lowc_bf16's h input), as QWEN3_VL_MOE_T1_RESID does for the one-row kernel
 LOWC_RESID_ENV = "QWEN3_VL_LOWC_RESID"
+# QWEN3_VL_LOWC_RESID_MAX=<n> (default 16; with QWEN3_VL_LOWC_RESID=1): the largest bucket that takes the residual add
+# into moe_lowc_bf16; 64 takes the wide layout's buckets (QWEN3_VL_LOWC_WIDE, 17..64 rows: a speculative verify's
+# 24 / 26 / 32 rows) too
+LOWC_RESID_MAX_ENV = "QWEN3_VL_LOWC_RESID_MAX"
 # opt-in on top of it: the decode's packed experts as float8_e4m3fn (half the bytes), one power-of-two scale per layer
 # for gate/up and one for down, the max over the TP group (trace-time constants, the same on every rank); the gate/up
 # scale goes into the silu, the rest rides on the routing weights. Changes the model's numbers. The packed fp8 copy
@@ -365,7 +369,8 @@ class FusedBlockMoE(FusedExpertsMoE):
     def _lowc_rows_resid(self, x) -> bool:
         """QWEN3_VL_LOWC_RESID=1 (opt-in): a moe_lowc_bf16 bucket of 2..16 rows takes the layer's first residual add
         (x + the all-reduced attention output) into the kernel, as QWEN3_VL_MOE_T1_RESID does at one row."""
-        return (os.environ.get(LOWC_RESID_ENV, "0") == "1" and 2 <= x.shape[0] <= 16 and self._lowc_bucket(x)
+        return (os.environ.get(LOWC_RESID_ENV, "0") == "1"
+                and 2 <= x.shape[0] <= int(os.environ.get(LOWC_RESID_MAX_ENV, "16")) and self._lowc_bucket(x)
                 and not (x.shape[0] == 1 and os.environ.get(LOWC_T1_ENV, "0") == "1"))
 
     def fuses_residual(self, x) -> bool:
