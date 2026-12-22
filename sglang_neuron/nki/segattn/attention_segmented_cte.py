@@ -460,22 +460,24 @@ def load_kv_cache(
             # path otherwise.
             # Plugin change: a block count that is not a multiple of 16 (the 512 and 1024 buckets) gathers the next
             # multiple of 16 blocks with the one DMA transpose and keeps the first ones (the same bytes), instead of
-            # nkilib's fallback of a DMA, a PE transpose and a copy per block in series. Blocks past the request read
-            # whatever the table holds there or are skipped out of bounds; none of them is kept.
+            # nkilib's fallback of a DMA, a PE transpose and a copy per block in series. The extra slots index page 0
+            # (the table is read only for the kept blocks, as nkilib reads it); none of them is kept.
             use_dma_transpose = head_dim % d_tile_size_k == 0
             n_ld = ((chunk_num_blocks + 15) // 16) * 16
 
             if use_dma_transpose:
                 # Load block indices directly as (n_ld, 1)
                 block_table_idx = allocator.alloc_sbuf_tensor(shape=(n_ld, 1), dtype=nl.uint32)
+                if n_ld > chunk_num_blocks:
+                    nisa.memset(block_table_idx[...], value=0)
                 nisa.dma_copy(
                     src=block_tables.ap(
-                        pattern=[[1, n_ld], [1, 1]],
+                        pattern=[[1, chunk_num_blocks], [1, 1]],
                         offset=b_i * max_blocks_per_seq,
                         scalar_offset=chunk_block_table_offset,
                         indirect_dim=1,
                     ),
-                    dst=block_table_idx,
+                    dst=block_table_idx[0:chunk_num_blocks, :],
                     oob_mode=nisa.oob_mode.skip,
                 )
 
