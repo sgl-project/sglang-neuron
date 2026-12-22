@@ -4034,3 +4034,14 @@ Logs: /tmp/trf/joblogs/q3vl-spec-e3a-cb, q3vl-spec-pd-spec and q3vl-spec-final-*
 - Logs: /tmp/trf/joblogs/q3vl-v32-logs. Scripts: /tmp/trf/joblogs/q3vl-v32-scripts (run_v32.sh microbenches,
   run_v32e2e.sh end to end, abv.sh one server, pq_layer.py / pq_tail.py profile split). Profiles in the pod:
   /cache/profile/v32_ctl0_*.tar (24 rows) and v32_cand0_*.tar (26 rows).
+
+### 2026-12-22: SGLANG_NEURON_PREFILL_ATTN_FRESH merged (2a97259, default off)
+
+- Tested end to end as the third arm of the expert block rework's pod (node 72, logs /tmp/trf/joblogs/q3vl-pfgat-logs/f2).
+- On top of the rework (cbc44b2), host-traced prefill:
+  - chat 58.7 ms, moderation 43.8, image 57.5 (-2.6 to -2.8 ms each);
+  - a prefix-cache hit with a partial prior is not slower: 43.2 against 43.4 ms. The doubled active segment
+    flagged above does not show.
+- Gates identical: image, greedy text, forced tool calls, and teacher-forced with a per-token difference of 0.
+- **Win.** Merged into fork vision as 2a97259 with the flag off. It is listed, commented, in the qwen3-vl vision job
+  yaml (c78b4cd).
