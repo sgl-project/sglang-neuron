@@ -269,6 +269,11 @@ The first numbers are the host-sampler baseline on the current head at 1, 6 and 
 1. Moderation: 20 output tokens at ~3.4 ms each is ~65 ms, leaving ~50 ms for first token at 500 tokens in.
 2. The 512x295 image gives about 144 image tokens instead of about 390: a new compiled bucket for the vision tower and prefill.
 3. The reference deployment runs FP8 weights; this plugin runs bf16. FP8 is a possible decode lever and needs its own gate.
+4. Open bug (2026-12-22, ledger 699edc73610064c8): SGLANG_NEURON_PREFILL_PACK does not work with EAGLE-3 speculative
+   decode. The server dies while warming up the 3072 packed bucket with KeyError 'spec_carry_row'
+   (eagle3.Eagle3PrefillExecution.forward). The packed input build (`_packed_vision_inputs`) uploads no
+   spec_next_ids or spec_carry_row, and the speculative prefill step carries only one request's row. Until it is
+   fixed, a speculative server runs with PACK off.
 
 ## From the text-only handoff (qwen3-vl docs/SGLANG_TEXT_HANDOFF.md)
 
