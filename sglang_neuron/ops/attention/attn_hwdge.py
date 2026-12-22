@@ -11,6 +11,7 @@ dge_mode to hwdge (an explicit dge_mode is kept). Everything else in the kernel 
 cache write, attention) is unchanged.
 """
 
+import collections
 import contextlib
 import os
 import sys
@@ -708,6 +709,61 @@ def blk_prep(pre):
         mod._load_and_reshape_active_blk_table = orig
 
 
+def small_loads_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_SMALL_ACT=1: the decode attention kernel's small input loads (RoPE cos/sin, the position
+    ids, the active-mask blocks) go out on the Scalar engine's hardware DMA queue instead of the Sync queue.
+    Why: in the 13-row serving profile the Sync queue waits ~14 us a layer for the K gather-transpose on GpSimd
+    (its wait ends ~2 us after attention_tkg.py:2380), and these loads sit behind that wait. RoPE then starts at
+    ~23 us of the layer although QKV is done at ~16, and QK (24 us) waits on Q, not on K (landed by ~19). The loads
+    read kernel inputs only, so they can go first on any queue. Exact: the same bytes, another queue."""
+    return os.environ.get("QWEN3_VL_MOE_ATTN_SMALL_ACT", "0") == "1"
+
+
+# functions whose dma_copy calls are the small input loads (nkilib attention_block_tkg / attention_tkg / gen_mask_tkg)
+_SMALL_LOAD_FUNCS = ("_to_sbuf", "_load_and_broadcast_pos_ids", "_load_active_mask_block_kv")
+
+
+class _NisaSmallLoads:
+    def __init__(self, nisa):
+        self._nisa, self.calls = nisa, collections.Counter()
+
+    def __getattr__(self, name):
+        return getattr(self._nisa, name)
+
+    def dma_copy(self, *args, **kwargs):
+        fn = sys._getframe(1).f_code.co_name
+        if fn in _SMALL_LOAD_FUNCS and kwargs.get("engine") is None and kwargs.get("dge_mode") is None:
+            kwargs["dge_mode"] = self._nisa.dge_mode.hwdge
+            kwargs["engine"] = self._nisa.engine.scalar
+            self.calls[fn] += 1
+        return self._nisa.dma_copy(*args, **kwargs)
+
+
+@contextlib.contextmanager
+def small_loads_on_scalar():
+    import importlib
+
+    import nki.isa as nisa
+
+    mods = []
+    for name in ("nkilib.experimental.transformer.attention_block_tkg", "nkilib.core.attention.attention_tkg",
+                 "nkilib.core.attention.gen_mask_tkg"):
+        try:
+            mods.append(importlib.import_module(name))
+        except ImportError:
+            pass
+    proxy = _NisaSmallLoads(nisa)
+    saved = [(m, m.nisa) for m in mods if hasattr(m, "nisa")]
+    for m, _ in saved:
+        m.nisa = proxy
+    try:
+        yield
+    finally:
+        for m, orig in saved:
+            m.nisa = orig
+        print(f"KMM attention small loads on the Scalar queue: {dict(proxy.calls)}", file=sys.stderr, flush=True)
+
+
 def maybe():
     stack = contextlib.ExitStack()
     if pe_k_transpose_enabled():
@@ -726,4 +782,6 @@ def maybe():
         stack.enter_context(hwdge_weight_loads())
     if rsqrt_pool_enabled():
         stack.enter_context(rsqrt_pool())
+    if small_loads_enabled():
+        stack.enter_context(small_loads_on_scalar())
     return stack
