@@ -17,16 +17,15 @@ Segmented attention operations with block-based KV cache support.
 
 This module provides utilities for attention computation with segmented KV cache,
 supporting iterative processing of large sequences through multiple segments.
+
+Plugin copy (sglang_neuron/nki/segattn) of nkilib's core/attention/attention_segmented_cte.py as shipped in the Neuron
+SDK 2.33 image, imports pointed at nkilib and its fused segmented attention at the plugin's copy. One change, marked
+"Plugin change", in load_kv_cache's K load.
 """
 
 import math
-import os
 from typing import Optional
 
-# SGLANG_NEURON_PREFILL_ATTN_KPAD16=1 (trace time): a K load of a block count that is not a multiple of 16 (the 512 and
-# 1024 buckets) gathers the next multiple of 16 blocks with the one DMA transpose and keeps the first ones, instead of
-# a DMA, a PE transpose and a copy per block in series. The kept values are the same bytes.
-_PFATT_KPAD16 = int(os.environ.get("SGLANG_NEURON_PREFILL_ATTN_KPAD16", "0") or 0)
 
 import nki.isa as nisa
 import nki.language as nl
@@ -459,9 +458,12 @@ def load_kv_cache(
             # head_dim must be a multiple of 128 (observed 87.9% rel diff with
             # head_dim=64). Fall back to the per-block dma_copy + nc_transpose
             # path otherwise.
-            use_dma_transpose = (head_dim % d_tile_size_k == 0) and (chunk_num_blocks % 16 == 0 or _PFATT_KPAD16)
-            # blocks gathered: chunk_num_blocks, or with KPAD16 the next multiple of 16 (only the first are kept)
-            n_ld = ((chunk_num_blocks + 15) // 16) * 16 if _PFATT_KPAD16 else chunk_num_blocks
+            # Plugin change: a block count that is not a multiple of 16 (the 512 and 1024 buckets) gathers the next
+            # multiple of 16 blocks with the one DMA transpose and keeps the first ones (the same bytes), instead of
+            # nkilib's fallback of a DMA, a PE transpose and a copy per block in series. Blocks past the request read
+            # whatever the table holds there or are skipped out of bounds; none of them is kept.
+            use_dma_transpose = head_dim % d_tile_size_k == 0
+            n_ld = ((chunk_num_blocks + 15) // 16) * 16
 
             if use_dma_transpose:
                 # Load block indices directly as (n_ld, 1)
@@ -1591,7 +1593,6 @@ def attention_segmented_cte(
     # scalar_offset into block_tables makes any conditional predicate
     # incomplete. Done before the SWA dispatch so both paths benefit.
     padded_width = (max_blocks_per_seq // num_blocks_per_seg + 1) * num_blocks_per_seg
-    block_tables_orig = block_tables
 
     if padded_width > max_blocks_per_seq:
         block_tables_internal = nl.ndarray(shape=(bs, padded_width), dtype=block_tables.dtype, buffer=nl.private_hbm)
@@ -1817,8 +1818,6 @@ def attention_segmented_cte(
 
         # One call processes all heads; the head loop is inside each dynamic region.
         fused_segmented_attention_impl_multihead(
-            q_direct=q,
-            block_tables_orig=block_tables_orig,
             q_hbm=q_internal,
             num_heads=num_bs_per_shard,
             k_cache=k_cache,

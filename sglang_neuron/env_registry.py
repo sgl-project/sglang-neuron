@@ -128,6 +128,9 @@ KNOBS: dict = {
     "SGLANG_NEURON_MOE_HYBRID_HWDGE": DEBUG,
     # the prefill MoE token-to-block mapping in one NKI kernel (ops/moe/block_map)
     "SGLANG_NEURON_MOE_BLOCK_MAP": DEBUG,
+    # the plugin's copy of the segmented prefill attention kernel, a fresh prefill outside its dynamic loops
+    # (ops/attention/attention_segmented_cte, nki/segattn)
+    "SGLANG_NEURON_PREFILL_ATTN_FRESH": DEBUG,
     # the prior-KV segment tile of a prefill bucket that is not a supported tile (graph_runner.prefill_kv_tile)
     "SGLANG_NEURON_PREFILL_KV_TILE": DEBUG,
     "SGLANG_NEURON_DECODE_CONTEXTS": DEBUG,

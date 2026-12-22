@@ -16,9 +16,10 @@ from sglang_neuron.ops.attention.attention_decode import unswizzle_packed_k
 from sglang_neuron.utils.hardware_config import get_logical_nc_config
 from sglang_neuron.utils.neuron_utils import can_run_kernel
 
-# SGLANG_NEURON_PREFILL_ATTN_MODE (opt-in, default 0): the plugin's copy of the kernel (sglang_neuron/nki/segattn),
-# whose region layout the mode picks; 0 keeps nkilib's own.
-if int(os.environ.get("SGLANG_NEURON_PREFILL_ATTN_MODE", "0") or 0):
+# SGLANG_NEURON_PREFILL_ATTN_FRESH=1 (opt-in, default off, read at import): the plugin's copy of the kernel
+# (sglang_neuron/nki/segattn), whose fresh prefill (no prior) runs the active segment outside the dynamic loops and the
+# 512 / 1024-bucket K load as one DMA transpose. Same output bytes for every prior length.
+if os.environ.get("SGLANG_NEURON_PREFILL_ATTN_FRESH", "0") == "1":
     from sglang_neuron.nki.segattn.attention_segmented_cte import attention_segmented_cte as _kernel
 else:
     _kernel = attention_segmented_cte
