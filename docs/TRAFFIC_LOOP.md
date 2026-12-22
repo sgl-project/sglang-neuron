@@ -4316,3 +4316,90 @@ forced tool calls.
 - Ledger rows 6fbf50906f9452c5 (2 drafts) and b4831c3889098593 (3 drafts). Scripts:
   /tmp/trf/joblogs/q3vl-draftlen-scripts (srv.sh, bal.sh, run.sh, one.sh, acc.py). Logs:
   /tmp/trf/joblogs/q3vl-draftlen-logs.
+
+### 2026-12-22: forced tool calls at 13 streams split per host rank, and the grammar host path in plain Python (QWEN3_VL_SPEC_GRAMMAR_LEAN, +4.3% tool calls at 13 streams, exact, merged default off)
+
+Setup: node ip-192-168-192-72, one pod (q3vl-toolhost), fork vision 9eb6d13, the best split stack (all winning
+opt-ins, PREFILL_PACK off) plus QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT=1, customer config. One prefill (cores 0-15) served
+every decode. Servers unpinned. Every one of the 16 decode ranks wrote a host trace. A step's rows were aligned across
+ranks by the row split's meeting, which ends within microseconds on every rank (scripts xr.py and seg.py).
+
+**The tool-call step at 13 streams, control (12.94 ms, client 113.7 tok/s a stream with every rank traced):**
+- Device done to the end of the meeting: 1.18 ms.
+  - The ranks see the device finish within 0.16 ms of each other.
+  - Grammar advance (SGLang's barrier, over all 13 requests on every rank): 0.10.
+  - Draft and chain setup in torch: 0.29. Its readback is only 0.05 of that; the rest is small torch ops.
+  - Fill of the slowest rank's request: 0.42 (the median rank's is 0.27). Then the meeting.
+- Meeting end to the last rank's submit: 1.55 ms.
+  - Mask shard and upload: 0.41. Of that, the staged compare and copy is 0.14 and the unpack 0.04.
+  - Submit: 0.80 (chat's is the same; queueing hides it there).
+  - Spread of submit ends over the ranks: 0.51.
+- Last submit to the next device done: 10.31 ms. That is the 9.45 ms device step plus 0.86 of launch and completion
+  latency, which only a queued step hides. The host cannot move it.
+- The pieces add up to 13.03 ms against a 12.96 ms period.
+- Ceilings (estimates): before the meeting ~0.45 (the spread, the advance and one request's fill); after it ~0.95
+  (submit, ~0.1 of upload, ~0.1 of spread); then the device step and its latency.
+- Ranked by measured minus ceiling: after the meeting ~0.6 ms, before it ~0.7, device side ~0.86 (not a host lever).
+
+**Checked against the list first:**
+- Reading the drafts with the step's tokens: refuted by the trace. That readback is 0.05 ms. The code was built and
+  dropped.
+- Filling the next step's mask ahead, while the device runs: closed. Row 0 of step n+1 needs the grammar after step
+  n's accepted tokens (the target's token, any of the vocabulary) and row 1 needs step n's new draft. Both come out at
+  the end of step n.
+- Moving the grammar advance off the path: 0.10 ms, under any kill line.
+- The rank skew: the ranks finish within 0.16 ms of each other. What looked like skew is each rank's host path after
+  device done and the 0.5 ms spread of their submits.
+
+**Lever: QWEN3_VL_SPEC_GRAMMAR_LEAN=1** (with ROW_SPLIT; vision, default off):
+- Each request's draft chain is read as ints, not torch tensors.
+- Each rank's requests are filled by eagle3.fill_chain. It does SGLang's traverse_tree walk of a chain, with ints for
+  its scalar tests: the same fill_vocab_mask, accept_token and rollback calls in the same order.
+- The mask shard goes into one of 3 fixed device buffers of its shape (device_io.UploadRing). This replaces the staged
+  compare, the copy and a new device tensor each step.
+- It is host-only. The compile cache is the control's, restamped for the new kernel-source digest. No graph changed.
+- Test modes: `QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT=check` compares SGLang's fill with the lean one every step.
+  `QWEN3_VL_SPEC_GRAMMAR_LEAN=switch:<path>` is on while the file exists, so one server can time both arms. The ranks
+  need not switch on the same step, because both arms fill alike.
+- Kill line: +3% tool tok/s a stream at 13 streams over both controls on the same server.
+
+**A/B on one server** (cores 32-47, every rank traced on both arms). The flag was switched between passes. Order:
+off, on, off, on. Tool calls greedy, client tok/s a stream p50:
+- 13 streams: **121.8 / 122.1 -> 127.0 / 127.5 (+4.3%)**. Step 12.26 / 12.24 -> 11.80 / 11.80 ms (-3.7%), at the same
+  1.51 tokens a step.
+- 6 streams: 146.6 / 148.0 -> 152.7 / 152.2 (+3.5%).
+- 1 stream: 228.3 / 229.0 -> 236.9 / 236.3 (+3.4%).
+- Chat (no grammar, so no changed code runs):
+  - 13 streams 185.0 / 187.2 against 189.9 / 186.1, step 9.56 / 9.57 against 9.58 / 9.57;
+  - 6 streams 242.2 / 229.7 against 225.0 / 224.4, and 1 stream 438.6 / 409.4 against 378.8 / 382.8. That is chat's
+    own run-to-run spread at 1 and 6 streams (5-7%).
+- Step split, off -> on:
+  - device done to meeting end 0.78 -> 0.51 (setup 0.30 -> 0.12, slowest fill 0.27 -> 0.20);
+  - meeting end to last submit 1.29 -> 1.13 (upload 0.38 -> 0.26);
+  - device side 10.21 ms, unchanged.
+
+**Gates:**
+- Check mode on its own server, 196 tool calls plus 196 chat plus the 13 constrained answers: **0 of 7,000 steps
+  differ on each of the 16 decode ranks**.
+- CPU test (test_lean.py), xgrammar on the tool schema, chains of 1 and 2 drafts (valid, refused, past the
+  vocabulary, none), 60 steps: masks byte-equal, and the grammar state equal after. The fill of 13 requests drops from
+  1.12 to 0.32 ms.
+- 13 of 13 constrained answers complete with the right tool on every arm. They are not byte-stable from run to run on
+  either arm (0/13 between passes), as known.
+- 0 accept failures. The only tracebacks are the row split's resource_tracker KeyError.
+
+**Slot caution.** A first A/B put the control on cores 16-31 and the candidate on 32-47. It showed 12.97 / 12.97 against
+12.34 / 12.35 ms. But the flag off on cores 32-47 ran 12.21-12.26 ms, with its host pieces 10-20% faster (submit 0.71
+against 0.80). Part of that may be the load: that run had three servers up instead of four. A cross-slot A/B of a
+host-bound change needs a flag-off run on the candidate's own slot, under the same load.
+
+- **Verdict: wins (exact, +4.3% tool calls at 13 streams, +3.5% at 6, +3.4% at 1).** Merged into vision default off.
+  Tool calls at 13 streams are at about 127 tok/s a stream against the 285 target.
+- Next for tool calls: after the meeting, the submit (0.72 ms) and its spread over the ranks (0.23). On the device
+  side, 0.76 ms of launch and completion latency. A grammar step cannot queue behind the one before it, so neither is
+  hidden.
+- Ledger rows: 358c929498d282eb (the split), 2fe8dfb1770794de (the lever), 1f6cb05e23a24cb1 (the one readback),
+  0df2af2a53f66c97 (fill-ahead closed), 80f9c382a6daf20b (a crashed start: cores held by a killed launcher's scheduler
+  processes). Scripts: /tmp/trf/joblogs/q3vl-toolhost-scripts (srv.sh, go.sh, off.sh, sw.sh, ab.sh, xr.py, seg.py,
+  test_lean.py, mb.py). Logs and splits: /tmp/trf/joblogs/q3vl-toolhost-logs (splits.txt). Traces:
+  /cache/toolhost/ht_* on node 72.
