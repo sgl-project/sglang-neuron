@@ -130,6 +130,19 @@ def norm_dma_enabled() -> bool:
     return os.environ.get("QWEN3_VL_MOE_NORM_DMA_LOAD", "0") == "1"
 
 
+def norm_dma_max_rows() -> int:
+    """QWEN3_VL_MOE_NORM_DMA_MAX_ROWS=<n> (with NORM_DMA_LOAD=1): the strided-DMA x load only for inputs of at most n
+    rows; larger inputs keep nkilib's contiguous load plus PE transposes. 0 (default): every row count, as before.
+    The strided load moves x in 16-byte runs (8 bf16 a partition and H shard), 256 runs a row: at 13 rows the
+    attention kernel's rmsnorm starts ~10 us after the residual add (13-row serving profile), and the run count grows
+    with the rows, while the contiguous path's transposes stay ~16 PE instructions up to 128 rows. Exact: the same
+    values in the same SBUF layout."""
+    try:
+        return max(0, int(os.environ.get("QWEN3_VL_MOE_NORM_DMA_MAX_ROWS", "0")))
+    except ValueError:
+        return 0
+
+
 @contextlib.contextmanager
 def norm_dma_load():
     import importlib
@@ -137,11 +150,32 @@ def norm_dma_load():
     mod = importlib.import_module("nkilib.core.subkernels.norm_tkg_utils")
     orig = mod._CONTIGUOUS_LOAD_H_THRESHOLD
     mod._CONTIGUOUS_LOAD_H_THRESHOLD = 0
+    cap = norm_dma_max_rows()
+    rms = importlib.import_module("nkilib.core.subkernels.rmsnorm_tkg") if cap else None
+    orig_load = rms.load_input_to_sbuf if cap else None
+    picks = []
+
+    def load(*args, **kwargs):
+        x = kwargs.get("input_hbm", args[0] if args else None)
+        rows = x.shape[0]
+        dma = rows <= cap
+        picks.append((rows, "dma" if dma else "contiguous"))
+        mod._CONTIGUOUS_LOAD_H_THRESHOLD = 0 if dma else orig
+        try:
+            return orig_load(*args, **kwargs)
+        finally:
+            mod._CONTIGUOUS_LOAD_H_THRESHOLD = 0
+
+    if cap:
+        rms.load_input_to_sbuf = load
     try:
         yield
     finally:
         mod._CONTIGUOUS_LOAD_H_THRESHOLD = orig
-        print(f"KMM norm dma load traced: norm_tkg_utils contiguous-load threshold {orig} -> 0", file=sys.stderr,
+        if cap:
+            rms.load_input_to_sbuf = orig_load
+        print(f"KMM norm dma load traced: norm_tkg_utils contiguous-load threshold {orig} -> 0"
+              + (f", strided DMA only up to {cap} rows: {sorted(set(picks))}" if cap else ""), file=sys.stderr,
               flush=True)
 
 
