@@ -3,6 +3,7 @@
 of ``kv_segment_size`` tokens, and to themselves causally. The runtime's warm-up refuses a bucket the kernel cannot
 tile (check_prefill_tiles), so every device call reaches nkilib's attention_segmented_cte."""
 
+import os
 from typing import Optional
 
 import nki
@@ -15,7 +16,14 @@ from sglang_neuron.ops.attention.attention_decode import unswizzle_packed_k
 from sglang_neuron.utils.hardware_config import get_logical_nc_config
 from sglang_neuron.utils.neuron_utils import can_run_kernel
 
-_attention_segmented_cte = nki.jit()(attention_segmented_cte)
+# SGLANG_NEURON_PREFILL_ATTN_FRESH=1 (opt-in, default off, read at import): the plugin's copy of the kernel
+# (sglang_neuron/nki/segattn), whose fresh prefill (no prior) runs the active segment outside the dynamic loops and the
+# 512 / 1024-bucket K load as one DMA transpose. Same output bytes for every prior length.
+if os.environ.get("SGLANG_NEURON_PREFILL_ATTN_FRESH", "0") == "1":
+    from sglang_neuron.nki.segattn.attention_segmented_cte import attention_segmented_cte as _kernel
+else:
+    _kernel = attention_segmented_cte
+_attention_segmented_cte = nki.jit()(_kernel)
 
 
 def segmented_attention(q: Tensor, *, k_cache: Tensor, v_cache: Tensor, block_tables: Tensor, prior_tokens: Tensor,
