@@ -28,6 +28,7 @@ import torch
 
 from sglang_neuron import env_registry
 from sglang_neuron.backend import device_io
+from sglang_neuron.mem_cache.state_checkpoint import track_slot_of
 from sglang_neuron.model_executor.graph_runner import NeuronModelRuntime
 from sglang_neuron.model_executor.runtime_init import neuron_device
 from sglang_neuron.model_executor.token_io import FixedDecodeTokenIO
@@ -327,34 +328,6 @@ def with_nki_compile_mode(mode: str, fn):
             os.environ.pop("NKI_COMPILE_MODE", None)
         else:
             os.environ["NKI_COMPILE_MODE"] = held
-
-
-def track_slot_of(fb, sink: int, size: int) -> int:
-    """The slot that also takes the state the forward of ``fb`` (one request's chunk) ends with: SGLang's tracking slot
-    when the batch asks for a checkpoint (upstream's mamba extra buffer: ``mamba_track_indices`` where
-    ``mamba_track_mask`` is set), else ``sink``. A checkpoint the batch asks for inside the forward is refused: the
-    GDN prefill keeps only the state the forward ends with (``track_chunk 0``).
-
-    A decode batch takes ``sink``: upstream sets ``mamba_track_mask`` when a decode step reaches the tracking grid
-    but no seqlens, so the ones the batch carries are its prefill's (the first decode step after a prompt still
-    carries the tracking hint of that prompt's prefill). The decode megakernel writes no checkpoint, and the tree never
-    keys one past a prompt's last whole chunk (chunk_keyed_tree.insert_cap), so upstream's finish donation takes the
-    prefill's or none."""
-    from sglang_neuron.mem_cache.state_checkpoint import capture_boundary
-
-    mode = getattr(fb, "forward_mode", None)
-    if mode is not None and mode.is_decode():
-        return int(sink)
-    mask = getattr(fb, "mamba_track_mask", None)
-    if mask is None or not bool(mask.to("cpu").reshape(-1)[0]):
-        return int(sink)
-    start = int(fb.extend_prefix_lens.to("cpu").reshape(-1)[0])
-    extend = int(fb.seq_lens.to("cpu").reshape(-1)[0]) - start
-    capture_boundary(start, extend, int(fb.mamba_track_seqlens.to("cpu").reshape(-1)[0]), track_chunk=0)
-    slot = int(fb.mamba_track_indices.to("cpu").reshape(-1)[0])
-    if not 1 <= slot <= size:
-        raise RuntimeError(f"the request's tracking slot {slot} is outside the state pool's slots 1 .. {size}")
-    return slot
 
 
 class Qwen35PrefillRuntime(NeuronModelRuntime):

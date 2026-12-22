@@ -44,6 +44,27 @@ def capture_boundary(prefix_len: int, extend_len: int, track_seqlen: int, track_
     return prefix_len + depth
 
 
+def track_slot_of(fb, sink: int, size: int) -> int:
+    """Select the checkpoint destination for a single request's final-state-only prefill graph.
+
+    Decode can carry a stale prefill hint even when its tracking mask is set. It never writes a chunk checkpoint.
+    """
+    mode = getattr(fb, "forward_mode", None)
+    if mode is not None and mode.is_decode():
+        return int(sink)
+    mask = getattr(fb, "mamba_track_mask", None)
+    if mask is None or not bool(mask.to("cpu").reshape(-1)[0]):
+        return int(sink)
+    prefix = int(fb.extend_prefix_lens.to("cpu").reshape(-1)[0])
+    extend = int(fb.seq_lens.to("cpu").reshape(-1)[0]) - prefix
+    track = int(fb.mamba_track_seqlens.to("cpu").reshape(-1)[0])
+    capture_boundary(prefix, extend, track, track_chunk=0)
+    slot = int(fb.mamba_track_indices.to("cpu").reshape(-1)[0])
+    if not 1 <= slot <= size:
+        raise RuntimeError(f"the request's tracking slot {slot} is outside the state pool's slots 1..{size}")
+    return slot
+
+
 def radix_problem(spec, *, checkpoint_interval: int, page_size: int, extra_buffer: bool) -> Optional[str]:
     """Why upstream's radix cache cannot keep exact checkpoints of this model's state, or None.
 
