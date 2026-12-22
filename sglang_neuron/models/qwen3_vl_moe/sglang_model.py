@@ -527,7 +527,7 @@ class Qwen3VLMoeTextGraph(Qwen3MoeGraph):
     spec_draft = None
 
     def in_place_targets(self) -> dict:
-        return {} if self.spec_draft is None else self.spec_draft.in_place_targets()
+        return {} if self.spec_draft is None else self.spec_draft.in_place_targets(self.phase)
 
     @torch.no_grad()
     def forward(self, input_ids, positions, attn_metadata, sampling_positions, rank, rope_positions=None,
@@ -892,10 +892,12 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         md.grammar_bitmask = mask
 
     def run_spec_step(self, req_rows, lengths, rope_deltas, req_to_token, alloc_lens, sampling_info=None,
-                      no_drafts=None, grammar_barrier=None):
+                      no_drafts=None, grammar_barrier=None, seeds=None):
         """Launch one QWEN3_VL_SPEC_EAGLE3 verify step of n requests: their request rows, the lengths the host has
         committed (a step still in flight adds up to k + 1 more, which the device knows: eagle3's step state) and RoPE
         shifts (M-RoPE: the shifted position less the text position), from SGLang's req_to_token and allocated lengths.
+        ``seeds``: on a split-serving decode, each request's (last token, its prompt's last slot) where this server did
+        not prefill it and runs its first step (eagle3.CTRL_SEED), else None.
         Returns the step's result (pending under async execution: its tokens [n, width], -1 after the accepted)."""
         from sglang_neuron.attention.backend import NeuronForwardMetadata
         from sglang_neuron.models.qwen3_vl_moe import eagle3
@@ -929,6 +931,11 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             if known is not None:
                 unknown &= ~torch.as_tensor(known, dtype=torch.bool)
             ctrl[unknown, 0] = eagle3.CTRL_NO_DRAFTS
+        for i, seed in enumerate(seeds or ()):
+            if seed is not None:
+                # its state from the control (no drafts) and its carry from the feature its prefill sent
+                ctrl[i, 0], ctrl[i, 1], ctrl[i, 2] = eagle3.CTRL_SEED, int(lens[i]), int(seed[0])
+                ctrl[i, 1 + eagle3.STATE_COLUMNS] = int(seed[1])
         md.spec_inputs = (ctrl, torch.as_tensor(req_rows, dtype=torch.int32))
         # a context whose table keeps the trailing -1 block
         context = (self.buckets.decode_context(max(int(md.seq_lens.max()), blocks * page))
