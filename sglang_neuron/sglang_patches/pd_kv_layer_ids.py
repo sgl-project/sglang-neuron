@@ -7,8 +7,9 @@ differ, as a pipelined prefill stage's and a whole decode's do. Upstream's ``bui
 the Neuron pools, so a pool whose class sets ``publishes_kv_layer_ids`` publishes its own (``get_kv_layer_ids``: the
 MHA pool's K entries' layers, then the V entries'; a standalone MLA pool's one entry per layer). Between two whole
 stacks the ids give the positional pairing, so a launch without PP is unchanged. A hybrid linear-attention pool (MLA
-and recurrent-state layers) gets its ids from upstream, which reads them from the pool. A draft pool is refused: a
-Neuron server serves no draft model.
+and recurrent-state layers) gets its ids from upstream, which reads them from the pool. A draft pool is refused unless
+it is a model's own draft buffers (``neuron_draft_entries``: QWEN3_VL_SPEC_EAGLE3's head under split serving), whose
+entries take upstream's band above the target's layers.
 
 The head-slice transfer (a decode at another attention TP) pairs a stage's entries in
 ``CommonKVManager.get_mha_kv_ptrs_with_pp``, which offsets the V entries wrongly for an uneven layer split; the wrapper
@@ -40,9 +41,17 @@ def build_kv_layer_ids(original_fn, *, token_to_kv_pool, draft_token_to_kv_pool,
                       num_draft_entries=num_draft_entries, num_hidden_layers=num_hidden_layers, storage=storage)
     if ids or not getattr(type(token_to_kv_pool), "publishes_kv_layer_ids", False):
         return ids
-    if draft_token_to_kv_pool is not None or num_draft_entries:
-        raise RuntimeError("a Neuron PD server serves no draft model, so its KV registration names no draft entries")
-    return token_to_kv_pool.get_kv_layer_ids()
+    ids = list(token_to_kv_pool.get_kv_layer_ids())
+    if draft_token_to_kv_pool is None and not num_draft_entries:
+        return ids
+    if draft_token_to_kv_pool is None or not getattr(draft_token_to_kv_pool, "neuron_draft_entries", False):
+        raise RuntimeError("a Neuron PD server registers draft entries only from a model's own draft buffers "
+                           "(eagle3.DraftPagePool)")
+    # the model's own draft buffers (QWEN3_VL_SPEC_EAGLE3's head), in upstream's band above the target's layers
+    from sglang.srt.disaggregation import utils as pd_utils
+
+    draft = pd_utils._draft_entry_layer_ids(pool=draft_token_to_kv_pool, num_entries=num_draft_entries)
+    return ids + pd_utils.remap_draft_layer_ids(draft, num_hidden_layers)
 
 
 def mha_kv_ptrs_with_pp(original_fn, self, src_kv_ptrs, dst_kv_ptrs):
