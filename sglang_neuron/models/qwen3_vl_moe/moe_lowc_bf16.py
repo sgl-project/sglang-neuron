@@ -42,7 +42,7 @@ import nki.language as nl
 SILU_EXP = os.environ.get("QWEN3_VL_MOE_LOWC_SILU_EXP", "0") == "1"
 # QWEN3_VL_MOE_LOWC_RSQRT_POOL=1: the norm's rsqrt as a GpSimd tensor_scalar, off the Scalar activation tables
 RSQRT_POOL = os.environ.get("QWEN3_VL_MOE_LOWC_RSQRT_POOL", "0") == "1"
-# QWEN3_VL_MOE_LOWC_OUT_BF16=1: the kernel returns x's dtype (rounded on Vector), not fp32
+# QWEN3_VL_MOE_LOWC_OUT_BF16=1: the kernel returns x's dtype (rounded on Vector), not fp32 (the wide layout too)
 OUT_BF16 = os.environ.get("QWEN3_VL_MOE_LOWC_OUT_BF16", "0") == "1"
 
 from nkilib.core.utils.kernel_assert import kernel_assert
@@ -878,9 +878,13 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
 
     out = nl.ndarray((T, H), dtype=x.dtype if OUT_BF16 else nl.float32, buffer=nl.shared_hbm)
     if WD:
-        kernel_assert(not OUT_BF16, "QWEN3_VL_LOWC_WIDE: fp32 output only")
-
         def store_w(src, a):  # src rows 32b + t (down half a) -> out[t0 + t, 1024a + 512b + j]
+            if OUT_BF16:
+                # QWEN3_VL_MOE_LOWC_OUT_BF16 on the wide layout: the fp32 sum rounded to x's dtype on Vector (as the
+                # T <= 16 store does), so the graph's fp32 -> bf16 convert before the all-reduce goes
+                b16 = nl.ndarray((HP, NCH, OCH), dtype=x.dtype, buffer=nl.sbuf)
+                nisa.tensor_copy(dst=b16, src=src, engine=nisa.engine.vector)
+                src = b16
             for ch, (t0, tc) in enumerate(chunks):
                 for b in range(2):
                     nisa.dma_copy(dst=out[t0 : t0 + tc, (2 * a + b) * OCH : (2 * a + b + 1) * OCH],
