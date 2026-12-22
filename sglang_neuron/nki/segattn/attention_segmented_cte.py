@@ -1583,6 +1583,7 @@ def attention_segmented_cte(
     # scalar_offset into block_tables makes any conditional predicate
     # incomplete. Done before the SWA dispatch so both paths benefit.
     padded_width = (max_blocks_per_seq // num_blocks_per_seg + 1) * num_blocks_per_seg
+    block_tables_orig = block_tables
 
     if padded_width > max_blocks_per_seq:
         block_tables_internal = nl.ndarray(shape=(bs, padded_width), dtype=block_tables.dtype, buffer=nl.private_hbm)
@@ -1808,6 +1809,8 @@ def attention_segmented_cte(
 
         # One call processes all heads; the head loop is inside each dynamic region.
         fused_segmented_attention_impl_multihead(
+            q_direct=q,
+            block_tables_orig=block_tables_orig,
             q_hbm=q_internal,
             num_heads=num_bs_per_shard,
             k_cache=k_cache,

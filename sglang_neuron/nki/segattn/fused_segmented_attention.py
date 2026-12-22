@@ -30,6 +30,13 @@ import os
 # prior) runs as straight-line code, not inside a dynamic loop; 2 = 1 with every prior region inside one loop that
 # runs once when a prior exists; 3 = 2 with the regions' trip counts loaded inside that loop; 9 = only the active segment (prior_tokens must be 0; a bench floor).
 _PFATT_MODE = int(os.environ.get("SGLANG_NEURON_PREFILL_ATTN_MODE", "0") or 0)
+# modes 4 / 8 are 3 / 9 with the straight-line active segment reading the caller's Q and block table, not the kernel's
+# private copies (Q copied for the dynamic loops, the table padded for the partial prior's read past its end)
+_PFATT_DIRECT = _PFATT_MODE in (4, 8)
+if _PFATT_MODE == 4:
+    _PFATT_MODE = 3
+elif _PFATT_MODE == 8:
+    _PFATT_MODE = 9
 
 import nki.isa as nisa
 import nki.language as nl
@@ -1037,6 +1044,8 @@ def _mh_active_static(
 
 
 def fused_segmented_attention_impl_multihead(
+    q_direct,
+    block_tables_orig,
     q_hbm,
     num_heads,
     k_cache,
@@ -1461,9 +1470,11 @@ def fused_segmented_attention_impl_multihead(
             kv_section_idx=0,
         )
         _mh_active_static(
-            num_heads, bufs_list, sink_list, allocator, sbuf_outer, load_kv_cache_fn, k_cache, v_cache, block_tables,
+            num_heads, bufs_list, sink_list, allocator, sbuf_outer, load_kv_cache_fn, k_cache, v_cache,
+            block_tables_orig if _PFATT_DIRECT else block_tables,
             k_cache_sbuf, v_cache_sbuf, b_i_list, h_i_list, active_block_offset, num_active_blocks, k_pre_transposed,
-            fp8_packed, kv_load_is_head_invariant, ac_a, atp_a, sp_active, n_grps, q_hbm, o_prev_hbm,
+            fp8_packed, kv_load_is_head_invariant, ac_a, atp_a, sp_active, n_grps,
+            q_direct[bs_offset : bs_offset + num_heads] if _PFATT_DIRECT else q_hbm, o_prev_hbm,
             do_interleaved_normalize, norm_sum_recip, norm_o_batch, norm_o_tp, result, v_scale_sb, bs_offset, tp_out,
             head_dim, sb_p, num_grps, seqlen_q, num_d_tiles, d_tile_size_par_dim,
         )
