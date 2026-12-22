@@ -764,8 +764,63 @@ def small_loads_on_scalar():
         print(f"KMM attention small loads on the Scalar queue: {dict(proxy.calls)}", file=sys.stderr, flush=True)
 
 
+def iota_early_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_IOTA_EARLY=1: the decode attention mask's position iota (gen_mask_tkg's block-KV
+    iota[p, f] = base + p * block_len + f, one GpSimd iota a fold) is built from two iotas made first in the kernel
+    (f, and p) by Vector ops, instead of GpSimd iotas emitted where the mask is made.
+    Why: in the 26-row speculative verify profile (13 requests x 2 tokens), core 1's GpSimd runs its mask iota only
+    after the V cache-update DMA, which waits on the V gather landing (~40 us into the layer); core 1's mask, QK,
+    softmax and PV then run ~11 us after core 0's, and core 0 waits for them in the cross-core exchange. At 13 rows
+    the iota runs at ~28 us on both cores. Exact: integer values below 2^24 in fp32, as the iota writes them."""
+    return os.environ.get("QWEN3_VL_MOE_ATTN_IOTA_EARLY", "0") == "1"
+
+
+@contextlib.contextmanager
+def iota_early():
+    import importlib
+
+    import nki.isa as nisa
+    import nki.language as nl
+
+    mod = importlib.import_module("nkilib.core.attention.gen_mask_tkg")
+    orig = mod._generate_iota_tensor
+    P, FW = 128, 128
+    # made first in program order, from no inputs: fcol[p, f] = f, prow[p, 0] = p
+    fcol = nl.ndarray((P, FW), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.iota(dst=fcol, pattern=[[1, FW]], offset=0, channel_multiplier=0)
+    prow = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.iota(dst=prow, pattern=[[1, 1]], offset=0, channel_multiplier=1)
+    used = collections.Counter()
+
+    def patched(tmp_iota, n_sprior_tile, s_prior_per_shard, sprior_prg_id, s_prior_offset, block_len, strided_mm1,
+                n_sprior_tile_total=0):
+        if not (0 < block_len <= FW and n_sprior_tile % block_len == 0 and tmp_iota.dtype == nl.float32):
+            used["gpsimd"] += 1
+            return orig(tmp_iota, n_sprior_tile, s_prior_per_shard, sprior_prg_id, s_prior_offset, block_len,
+                        strided_mm1, n_sprior_tile_total)
+        used[f"vector bl={block_len}"] += 1
+        iota_base = sprior_prg_id * s_prior_per_shard + s_prior_offset
+        for fold_idx in range(n_sprior_tile // block_len):
+            fold_base = iota_base + fold_idx * P * block_len
+            col = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+            # col[p] = p * block_len + fold_base, then + f: the iota's value, exact in fp32
+            nisa.tensor_scalar(dst=col, data=prow, op0=nl.multiply, operand0=float(block_len), op1=nl.add,
+                               operand1=float(fold_base), engine=nisa.vector_engine)
+            nisa.tensor_scalar(dst=tmp_iota[:, nl.ds(fold_idx * block_len, block_len)], data=fcol[:, 0:block_len],
+                               op0=nl.add, operand0=col, engine=nisa.vector_engine)
+
+    mod._generate_iota_tensor = patched
+    try:
+        yield
+    finally:
+        mod._generate_iota_tensor = orig
+        print(f"KMM attention mask iota early: {dict(used)}", file=sys.stderr, flush=True)
+
+
 def maybe():
     stack = contextlib.ExitStack()
+    if iota_early_enabled():
+        stack.enter_context(iota_early())
     if pe_k_transpose_enabled():
         stack.enter_context(pe_k_transpose())
     if nosplit_enabled():
