@@ -3425,6 +3425,30 @@ End to end, one normal 4-chip server (customer config), control and candidate st
 - Logs in /tmp/trf/joblogs/q3vl-pfgat-logs (fb_* microbench, it_m2 / it_m3 / it_m3gc profile splits, rank_* and
   rk_cmp*.txt real routing, ab_ / gate_ / ttft_ / g13_ end to end) and /tmp/trf/joblogs/q3vl-pfgat-scripts.
 
+
+#### 2026-12-22: host-traced prefill times on BLOCK_MAP (interim; cut short, 3 control and 2 test servers)
+
+- Method as the token-to-expert mapping's traced pair: `SGLANG_NEURON_HOST_TRACE` on every server, the prefill's
+  launch start to its result end per prompt, median of 8 a server (ttft_ab.py, 2 rounds of 4 a kind). One pod on node
+  95, one server at a time, control and test alternating, both on SGLANG_NEURON_MOE_BLOCK_MAP=1.
+  Plugin q3vl-pfgat-ab 307e820 (fork vision merged in; the block mapping kernel feeds the pipelined 256-token loop).
+- Test flags: SGLANG_NEURON_MOE_HYBRID_B128=3, B128_UNROLL2=1, B128_NOBAR=1, HYBRID_IDX_HWDGE=2, HYBRID_GU_CONTIG=1.
+- Traced prefill ms (chat 1236 / moderation 536 / image 1142 tokens), in run order:
+  - first control 65.3 / 50.2 / 65.1; first test 62.4 / 47.8 / 61.7;
+  - second control 63.0 / 46.8 / 61.4; second test 63.0 / 47.4 / 62.5;
+  - third control 65.0 / 50.2 / 65.0.
+  - Median of servers: chat 65.0 -> 62.7 (-2.3), moderation 50.2 -> 47.6 (-2.6), image 65.0 -> 62.1 (-2.9).
+  - But the controls spread 2.3-3.7 ms, and the second control is as fast as both tests. The gap is not beyond the
+    control spread with these servers.
+- First token medians (client, same servers): controls chat 72.4 / 69.6 / 71.6, tests 68.9 / 70.8.
+- Gates, first test against the first control: image identical (67 tokens), text 4/4, constrained 11/13. Greedy;
+  the two different answers are an argument wording and a control answer of `{}`. No control-against-control
+  constrained run was made this time (an earlier pair matched 12/13).
+- Cut short: node 95's devices were needed for training after the third control. The other 3 control and 4 test
+  servers did not run. No verdict yet; nothing merged.
+- Logs in /tmp/trf/joblogs/q3vl-pfgat-logs/t (tr_* host traces, ttft_*, gate_*, g13_*, ab_*, srv_*.tail);
+  scripts ab_tr.sh, seq_tr.sh, seq_tail.sh, trsplit.py in /tmp/trf/joblogs/q3vl-pfgat-scripts.
+
 ### 2026-12-21: EAGLE-3 speculative decode in serving, with drafting on constrained rows (q3vl-spec-eagle3 2f85990): mixed replay chat +87%, tool calls +45%, all gates pass; merged default off
 
 - Setup: AngelSlim/Qwen3-VL-30B-A3B-Instruct_eagle3 head, `--speculative-algorithm NEURON_EAGLE3`, overlap
