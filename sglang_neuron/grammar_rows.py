@@ -86,6 +86,28 @@ class SharedGrammarRows:
         if mine:
             # the fill writes each entry's row of the mask it is given
             first.fill_vocab_mask_batched([GrammarRow(row=e.row, grammar=e.grammar) for e in mine], buf)
+        self._meet(s)
+        return buf
+
+    def fill_groups(self, rows: int, group: int, write) -> torch.Tensor:
+        """The step's bitmask [rows, words] for rows in groups of ``group`` (one speculative request's verify rows):
+        group j (rows j * group .. j * group + group - 1) is this rank's when j % size == rank. Every row of this
+        rank's groups is first set to allow every token, then ``write(j, rows_of_j)`` fills group j's rows (a view);
+        then the barrier, as ``fill``. The result is valid until the step after next."""
+        if rows > self.max_rows:
+            raise ValueError(f"a grammar step of {rows} rows exceeds the shared bitmask's {self.max_rows}")
+        self.step += 1
+        s = self.step
+        buf = self.buffers[s % 2, :rows]
+        for j in range(self.rank, -(-rows // group), self.size):
+            part = buf[j * group:(j + 1) * group]
+            part.fill_(-1)
+            write(j, part)
+        self._meet(s)
+        return buf
+
+    def _meet(self, s: int) -> None:
+        """Publish step ``s`` and spin until every rank has published it."""
         self.slots[self.rank] = s
         slots = self.slots
         deadline = None
@@ -100,4 +122,3 @@ class SharedGrammarRows:
                                        f"for ranks {np.nonzero(slots < s)[0].tolist()}")
                 time.sleep(0)
         self.spins += n
-        return buf

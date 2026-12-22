@@ -888,7 +888,41 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             nxt[:, j] = torch.where(ok, torch.full_like(ok, j + 1, dtype=torch.long), nxt[:, j])
         tokens = torch.cat([torch.zeros(n, 1, dtype=torch.long), drafts.clamp(min=0)], 1)
         reqs = [types.SimpleNamespace(grammar=g if g is not None and not g.finished else None) for g in grammars]
-        mask, _ = generate_token_bitmask(reqs, nxt, torch.full((n, Q), -1, dtype=torch.long), tokens, si.vocab_size)
+        sibling = torch.full((n, Q), -1, dtype=torch.long)
+        if eagle3.grammar_row_split() and any(r.grammar is not None for r in reqs):
+            # QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT=1: request j's Q rows filled by TP rank j % size into shared memory, as
+            # generate_token_bitmask fills them (traverse_tree over its chain on rows that start all allowed)
+            from sglang.srt.speculative.spec_utils import traverse_tree
+            from sglang_neuron import grammar_rows
+
+            shared = getattr(self, "_spec_grammar_rows", None)
+            if shared is None:
+                words = -(-int(si.vocab_size) // 32)
+                most = int(self.buckets.num_seqs_buckets[-1]) * (eagle3.drafts_for(1) + 1)
+                shared = self._spec_grammar_rows = grammar_rows.SharedGrammarRows(
+                    self.tp_group.cpu_group, self.tp_rank, self.tp_size, max(64, most), words)
+
+            def write(j, part):
+                if j < n and reqs[j].grammar is not None:
+                    traverse_tree(nxt[j], sibling[j], tokens[j], reqs[j].grammar, part, vocab_size=si.vocab_size)
+
+            md.grammar_bitmask = shared.fill_groups(n * Q, Q, write)
+            if eagle3.grammar_row_split_check():
+                # (test) SGLang's own fill of the same rows beside the split one: the bitmasks must be equal
+                ref, _ = generate_token_bitmask(reqs, nxt, sibling, tokens, si.vocab_size)
+                seen = self.__dict__.setdefault("_spec_split_check", [0, 0])
+                seen[0] += 1
+                if not torch.equal(ref, md.grammar_bitmask):
+                    seen[1] += 1
+                    if seen[1] <= 10:
+                        rows = (ref != md.grammar_bitmask).any(1).nonzero().flatten().tolist()
+                        logging.getLogger(__name__).warning("[eagle3] grammar row split check: step %d differs in "
+                                                            "rows %s of %d", seen[0], rows, n * Q)
+                if seen[0] % 500 == 0:
+                    logging.getLogger(__name__).info("[eagle3] grammar row split check: %d of %d steps differ",
+                                                     seen[1], seen[0])
+            return
+        mask, _ = generate_token_bitmask(reqs, nxt, sibling, tokens, si.vocab_size)
         md.grammar_bitmask = mask
 
     def run_spec_step(self, req_rows, lengths, rope_deltas, req_to_token, alloc_lens, sampling_info=None,
