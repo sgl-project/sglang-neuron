@@ -3613,3 +3613,74 @@ End to end, one normal 4-chip server (customer config), control and candidate st
 - Logs: /tmp/trf/joblogs/q3vl-pdkv-run_{pm,ps,pc}{C1,T1,C2,T2}(.txt), q3vl-pdkv-ab.log, q3vl-pdkv-normal (normal
   A/B and gates), q3vl-pdkv-logs (pod tarballs). Scripts: q3vl-pdkv-scripts (start.sh, sab.sh, pass.sh, npass.sh,
   gatepass.sh).
+
+### 2026-12-22: current best on one normal 4-chip server (fork vision 681be4a), and split serving with speculative decode (q3vl-spec-pd 48017a3, not merged)
+
+The best setup on one normal 4-chip server: speculative decode with grammar drafting, the mapping kernel, and the
+customer config. The same pod also ran the plain customer config as control (node -59, TP16 LNC2). Best means
+QWEN3_VL_SPEC_EAGLE3 with `--speculative-algorithm NEURON_EAGLE3`, QWEN3_VL_SPEC_K=2, K_ROWS=8, K_WIDE=1,
+GRAMMAR_DRAFTS=1, QWEN3_VL_LOWC_WIDE=1, SGLANG_NEURON_MOE_BLOCK_MAP=1 and buckets 1 8 16. Both servers run the
+customer config (device grammar, topk_topp, tool args whitespace) with `--tool-call-parser qwen`.
+The 13-row stack does not apply. QWEN3_VL_LOWC_OVSTEP, QWEN3_VL_LOWC_RESID and QWEN3_VL_MOE_LOWC_OUT_BF16 cover 2..16
+rows, and the bf16 output asserts fp32-only on the wide (24- and 32-row) verify buckets. It was left off.
+
+Closed loop, tok/s a stream at 1 / 6 / 13 streams (p50), best against plain:
+
+| kind | best | plain |
+|---|---|---|
+| chat | 389 / 196 / 141 | 267 / 152 / 112 |
+| chat + image | 385 / 193 / 134 | 266 / 145 / 113 |
+| forced tool call | 219 / 110 / 78 | 174 / 99 / 72 |
+| moderation | 301 / 80 / 55 | 267 / 91 / 52 |
+
+First token p50 at 1 / 6 / 13 streams. Best: chat 73 / 81 / 77 ms, tool 84 / 93 / 97. Plain: chat 73 / 187 / 401,
+tool 82 / 89 / 92. Moderation end to end at 1 stream: 117 ms best, 127 plain.
+
+The mixed customer replay ran 300 s at the same arrival sequence (1.955/s, 561 requests, 0 errors). Cells are tok/s
+a stream at p50, then first token p50 and end to end p50:
+
+| kind | best greedy | plain greedy | best sampled | plain sampled |
+|---|---|---|---|---|
+| chat | 168, 82, 2486 | 97, 78, 4239 | 166, 82, 2501 | 100, 79, 4129 |
+| chat + image | 159, 93, 2599 | 99, 90, 4111 | 169, 95, 2462 | 102, 90, 3956 |
+| forced tool call | 123, 93, 2986 | 95, 90, 3707 | 126, 91, 2686 | 95, 90, 3373 |
+| moderation | 121, 65, 225 | 96, 62, 262 | 130, 63, 216 | 95, 62, 264 |
+
+On average 4.1 requests were in flight with best against 6.0 with plain, because requests finish sooner.
+
+Gates (best against plain, same pod):
+- The image gate passes on both.
+- The 13 constrained answers complete on both. One structured answer words its risks differently, which is expected.
+- Greedy text is not token-identical (0/4 chat, 0/4 tool; the first difference is at token 103 and token 78). This is
+  expected with speculative decode in bf16.
+- Teacher-forced against the plain teacher: 96.83% of tokens are the teacher's argmax (4953/5115), against 96.03%
+  (4624/4815) for the control.
+- 0 accept failures, 0 tracebacks.
+
+Split serving with speculative decode, on node -9: a prefill server and a speculative decode server, 4 chips each.
+It used the full-stack split settings (prefill-local, prefill-first-token, `--local-max-outstanding 1`,
+SGLANG_NEURON_MOE_BLOCK_MAP=1). What the build needed:
+- The prefill server keeps the draft head's last-row features in a page pool.
+- That pool goes over with the target KV, as d-wide entries that match upstream's MHA send layout.
+- The decode seeds each new row from it (a new control code, CTRL_SEED).
+- The speculative algorithm supplies the draft input for a prebuilt batch, under the overlap schedule's future
+  indices.
+- The prefill needs `--watchdog-timeout 3600`, because it compiles on its first request.
+
+Results (tok/s a stream p50, at 1 / 6 / 13 streams):
+- Chat 321 / 219 / 177; tool 200 / 119 / 92.
+- 80/20 chat-tool mix: chat 357 / 177 / 129, tool 201 / 135 / 110.
+- Mixed replay greedy: chat 177, image 188, tool 135, moderation 299 (moderation is served on the prefill). First token
+  p50 85 / 98 / 95 / 59 ms. 0 errors, 3.7 in flight.
+- Mixed replay sampled: chat 178, image 199, tool 137, moderation 276; moderation end to end 129 ms.
+- 13 constrained answers complete. 0 accept failures, 0 tracebacks.
+
+The same-pod plain split control did not run: the node was reclaimed while it was compiling. The nearest reference is
+the earlier full-stack plain split replay above (sampled, 10 min, an older plugin without the mapping kernel): chat
+120, image 121, tool 106 tok/s a stream, moderation 259 ms end to end. On that cross-run comparison, speculative split
+is about +48% chat, +64% image and +29% tool. It needs the same-pod control before it is merged.
+
+Against the targets: 285 tok/s is met at 1 stream for chat and image (389 on the normal server, 321 split). It is not
+met for tool calls at 1 stream (219), or at 6 and 13 streams for any kind.
+
+Logs: /tmp/trf/joblogs/q3vl-spec-e3a-cb, q3vl-spec-pd-spec and q3vl-spec-final-*.
