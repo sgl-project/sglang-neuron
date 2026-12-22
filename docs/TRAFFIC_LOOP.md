@@ -3934,3 +3934,69 @@ Logs: /tmp/trf/joblogs/q3vl-spec-e3a-cb, q3vl-spec-pd-spec and q3vl-spec-final-*
 - Logs: /tmp/trf/joblogs/q3vl-modstk-logs/n59 (pass_*.log; split_*.txt for the call alone; msplit_*.txt for the
   replay; mix_*, mt_*, ms_*, ids_* and gate dumps; teacher.log; tr_* traces). Scripts: /tmp/trf/joblogs/q3vl-modstk-scripts
   (arm.sh, pass.sh, seq.sh, ids_gate.py, mod_trace.py with --sampled).
+
+### 2026-12-22: the speculative verify at 13 streams: split, ceiling, and an exact stack (+7.7% chat at 13 streams, merged default off as vision 901e69b)
+
+- Setup: the merged speculative arm (vision 681be4a settings: 2 drafts up to 8 rows, 1 above, buckets 1 8 16, wide
+  experts, grammar drafts), customer config, trn3 node ip-192-168-192-9 with the node to itself, one pod
+  (q3vl-v32-dev). Compile launches were pinned to 8 CPUs; timed launches were unpinned. The node load is logged beside
+  each run in /cache/v32/e2e_summary.txt.
+- Shape: at 13 streams the verify is 13 requests x 2 rows = **26 rows** (control input [13, 4]). The 16 bucket is not
+  padded to 32. At 8 streams it is 8 x 3 = 24 rows.
+- Device split per layer, rank 0, medians over 48 layers (serving profile window under the speculative worker):
+  - 26 rows, control (earlier att13 run, node 59): attention 73.4 us, experts 76.8, all-reduces 13.4 + 14.4;
+    step 10.0 ms; tail 1.33 ms (LM head ~0.13, verify sampler ~0.8, draft ~0.39). The 13-row plain step for
+    comparison: attention 59.0, experts 66.4, all-reduces 12.7 + 13.7, tail 0.64 ms, step 8.04 ms.
+  - 24 rows, control, this pod: attention 56.9, experts 76.2, all-reduces 14.2 + 13.7, tail 1.46 ms. Attention
+    follows the request count (8 KV reads), while experts barely move with rows.
+  - 26 rows, stacked candidate, this pod: attention 67.6, experts 70.7, all-reduces 14.3 + 13.6, tail 1.31 ms. The
+    layer is 166 us against 178, about 0.57 ms a step.
+- Wide experts at 26 rows, per core:
+  - First gate/up at 16.6 us, last down at 61-63 us, Tensor busy 54 us.
+  - 640 gate/up matmuls and 256 down matmuls of 512 columns, ~0.39 us each. The down is about 2x the 16-row layout
+    by its output (26 x 2048 a slot). That is inherent.
+  - 64 slots are computed against ~39 that hold real weights (12.8 MB).
+- Ceilings at 26 rows:
+  - Experts ~31 us (PE ~26 + prologue ~5; HBM 21.7).
+  - Attention ~25 us (K/V 6.8 MB a core is 11 us at 614 GB/s, plus weights and PE).
+  - All-reduces ~20 us; tail ~0.3 ms.
+  - Step floor about 3.95 ms, which is ~350 tok/s a stream at 1.4 tokens a step.
+- **13-stream statement.** 285 tok/s a stream at 13 streams needs a verify step of at most 4.9 ms at 1.4 accepted
+  tokens a step, or 6.0 ms at 1.7. Today's step is 10.0 ms (8.8 ms with the stack below). So 285 is physically
+  reachable on one 4-chip replica only near the floor, with every part within ~25% of its ceiling at once. No single
+  lever measured here or in the refuted list comes close.
+- Attention finding (26-row profile):
+  - Core 1 holds the active-mask half. Its mask iota is scheduled on GpSimd after the V cache-update DMA
+    (attention_block_tkg.py:2555).
+  - That DMA waits on Sync's v_active copy (attention_tkg.py:4450), which waits for the V gather to land (~40 us).
+  - So core 1's mask, QK, softmax and PV run ~11 us late, and core 0 waits in the cross-core exchange.
+- Levers, each exact in its microbench (sha of 1/4/8 chained layers equal to control):
+  - QWEN3_VL_MOE_ATTN_IOTA_EARLY=1 (fork q3vl-v32-att a20bca6). It builds the mask's iota from two iotas made first
+    in the kernel, with Vector ops. The CPU simulator is byte-equal at 13x2, 8x3 and 13x1. Verify bench, 4->8 layer
+    slope, two passes: 13x2 62.3 / 62.9 against 62.8 / 62.5 us; 8x3 43.0 / 43.1 against 42.7 / 42.2. Alone it saves
+    nothing in the bench, whose layer (63 us) does not show the serving wait.
+  - QWEN3_VL_MOE_ATTN_SMALL_ACT=1 (q3vl-att13-a 80a04d8), with the early iota: 13x2 60.8 / 60.4 against 62.9 / 63.0;
+    8x3 44.0 / 44.4 against 42.7 / 43.2.
+  - QWEN3_VL_MOE_LOWC_OUT_BF16=1 on the wide layout (43e6763; it was refused there before): 26 rows 70.7 / 70.2 ->
+    67.0 us a layer, 24 rows 71.0 -> 67.1. Overflow spacing (QWEN3_VL_LOWC_OVSTEP) on top adds nothing: 67.7.
+  - QWEN3_VL_LOWC_RESID_MAX=64 with QWEN3_VL_LOWC_RESID=1 (43e6763): the wide buckets take the layer's first
+    residual add into the expert kernel. Not benched alone.
+- End to end, stacked (all five flags) against control, one pair (it landed more than 2 points over the +5% line):
+  - Chat traffic at 13 streams: 147.3 -> 158.6 tok/s a stream p50 (**+7.7%**), p10 129.9 -> 141.8, aggregate
+    1627 -> 1771.
+  - 6 streams 217.7 -> 222.3 (+2%); 1 stream 387.2 -> 414.4 (+7%).
+  - Decode drive at 13 streams: 139.1 / 138.4 -> 147.5 / 146.0; host step 7.19 / 7.22 -> 6.78 / 6.85 ms.
+  - First token unchanged (p50 0.078 / 0.077 s).
+- Gates:
+  - Image identical to control in both candidate runs.
+  - Greedy repeat identical over 3 cold runs; text 4/4 produced.
+  - Constrained answers 12/13 identical to the first control. The odd call (tool 2) differs the same way in the second
+    control.
+  - Teacher-forced top-1 over each run's 13 constrained answers (teacher = the candidate server): control 0.9666 /
+    0.9670, candidate 0.9685 / 0.9670.
+- **Verdict: wins.** Merged into fork vision as 901e69b, every flag default off. It is commented in the qwen3-vl job
+  yaml as d5a0858. Still open: the QKV weight loads on the Scalar queue on top of this stack
+  (QWEN3_VL_MOE_ATTN_QKV_WQ, q3vl-att26-qkvq e958348).
+- Logs: /tmp/trf/joblogs/q3vl-v32-logs. Scripts: /tmp/trf/joblogs/q3vl-v32-scripts (run_v32.sh microbenches,
+  run_v32e2e.sh end to end, abv.sh one server, pq_layer.py / pq_tail.py profile split). Profiles in the pod:
+  /cache/profile/v32_ctl0_*.tar (24 rows) and v32_cand0_*.tar (26 rows).
