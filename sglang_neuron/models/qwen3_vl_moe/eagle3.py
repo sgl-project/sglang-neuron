@@ -103,6 +103,52 @@ LATE_MASK_WARM = 64  # a mask shape's first grammar steps on the usual path
 LATE_MASK_POISON = 151935  # the last id of Qwen3-VL's padded vocabulary: no tokenizer token, so no grammar allows it
 
 
+# QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_SAFE_MS="<bucket>:<ms>,...": the latest a mask write may end after its step could
+# have started on the device, per decode bucket (the sampler's earliest read, measured by the delay scans, less a margin)
+LATE_MASK_SAFE_ENV = "QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_SAFE_MS"
+LATE_MASK_SAFE_DEFAULT = "1:1.0,8:2.0,16:2.5"
+
+
+def late_mask_safe_ms(bucket: int) -> float:
+    table = _late_mask_safe_table(os.environ.get(LATE_MASK_SAFE_ENV, LATE_MASK_SAFE_DEFAULT))
+    fits = [b for b in table if b >= bucket]
+    return table[min(fits)] if fits else min(table.values())
+
+
+_SAFE_CACHE: dict = {}
+
+
+def _late_mask_safe_table(raw: str) -> dict:
+    got = _SAFE_CACHE.get(raw)
+    if got is None:
+        got = _SAFE_CACHE[raw] = {int(b): float(ms) for b, ms in (p.split(":") for p in raw.split(",") if p)}
+    return got
+
+
+_GC = {"passes": None, "start": None}
+
+
+def gc_passes() -> list:
+    """(start, end, generation) of the process's recent GC passes (perf_counter seconds), recorded from the first call
+    on (gc.callbacks)."""
+    import collections
+    import gc
+    import time
+
+    if _GC["passes"] is None:
+        _GC["passes"] = collections.deque(maxlen=64)
+
+        def note(phase, info):
+            if phase == "start":
+                _GC["start"] = time.perf_counter()
+            elif _GC["start"] is not None:
+                _GC["passes"].append((_GC["start"], time.perf_counter(), info.get("generation", -1)))
+                _GC["start"] = None
+
+        gc.callbacks.append(note)
+    return list(_GC["passes"])
+
+
 def grammar_late_mask() -> bool:
     return os.environ.get(GRAMMAR_LATE_MASK_ENV, "0") in ("1", "check")
 

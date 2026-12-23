@@ -293,6 +293,45 @@ class LateWriteRing:
                                f"failed: NRT status {status}")
 
 
+def read_tensor(tensor):
+    """A device tensor's bytes on the host, read straight from its runtime tensor (``nrt_tensor_read``; contiguous).
+    The caller knows no graph that writes it is running."""
+    import ctypes
+
+    import torch
+    import torch_neuronx
+
+    if not tensor.is_contiguous():
+        raise ValueError(f"read_tensor of a non-contiguous {tuple(tensor.shape)} tensor")
+    out = torch.empty(tensor.shape, dtype=tensor.dtype)
+    lib, get = _libnrt()
+    handle = get(torch_neuronx._C._get_nrt_tensor_capsule(tensor), b"nrt_tensor_t")
+    status = lib.nrt_tensor_read(handle, ctypes.c_void_p(out.data_ptr()), tensor.storage_offset() * tensor.element_size(),
+                                 out.numel() * out.element_size())
+    if status != 0:
+        raise RuntimeError(f"nrt_tensor_read of a {tuple(tensor.shape)} tensor failed: NRT status {status}")
+    return out
+
+
+def write_row(tensor, row: int, host) -> None:
+    """Write ``host`` into row ``row`` of a contiguous device tensor, straight into its runtime tensor
+    (``nrt_tensor_write``). The caller knows no graph that reads or writes it is running."""
+    import ctypes
+
+    import torch_neuronx
+
+    host = host.to(tensor.dtype).contiguous()
+    width = tensor[0].numel() * tensor.element_size()
+    if not tensor.is_contiguous() or host.numel() * host.element_size() != width:
+        raise ValueError(f"write_row of {tuple(host.shape)} into a {tuple(tensor.shape)} tensor")
+    lib, get = _libnrt()
+    handle = get(torch_neuronx._C._get_nrt_tensor_capsule(tensor), b"nrt_tensor_t")
+    status = lib.nrt_tensor_write(handle, ctypes.c_void_p(host.data_ptr()),
+                                  tensor.storage_offset() * tensor.element_size() + row * width, width)
+    if status != 0:
+        raise RuntimeError(f"nrt_tensor_write of row {row} of a {tuple(tensor.shape)} tensor failed: NRT status {status}")
+
+
 MAX_INFLIGHT = "SGLANG_NEURON_MAX_INFLIGHT_LAUNCHES"
 
 
