@@ -1071,7 +1071,15 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         bitmask = getattr(md, "grammar_bitmask", None)
         host = (torch.ones(rows, width, dtype=torch.uint8) if bitmask is None
                 else sampling.grammar_shard_mask(bitmask, rows, self.model_tp_rank * width, width))
-        delay = float(os.environ.get("QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_DELAY_MS", "0") or 0)
+        delay = os.environ.get("QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_DELAY_MS", "0") or "0"
+        if delay.startswith("file:"):
+            # (test) the delay read from the file at every step (0 while it is missing)
+            try:
+                with open(delay[len("file:"):]) as f:
+                    delay = f.read().strip() or "0"
+            except OSError:
+                delay = "0"
+        delay = float(delay)
         if delay > 0:
             import time
 
@@ -1105,7 +1113,7 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         bad = sum(1 for t in last_tokens if int(t) == eagle3.LATE_MASK_POISON)
         if bad:
             seen[1] += 1
-            if seen[1] <= 20 or seen[1] % 100 == 0:
+            if seen[1] <= 20 or seen[1] % 100 == 0 or eagle3.grammar_late_mask_check():
                 logging.getLogger(__name__).warning("[eagle3] late mask: step %d sampled the poison token in %d "
                                                     "rows (%d late steps)", seen[0], bad, seen[1])
         if seen[0] % 2000 == 0 and self.tp_rank == 0:

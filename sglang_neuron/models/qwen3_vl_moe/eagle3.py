@@ -96,7 +96,8 @@ GRAMMAR_LEAN_ENV = "QWEN3_VL_SPEC_GRAMMAR_LEAN"
 # 1.3 ms before the step's end. A write that lands after the read leaves the poison, so the row's target is the poison
 # token; the next step's state readback finds it as a request's last token and counts the step late (a warning).
 # ``check`` (a test): also reads each written buffer back, which must equal the host's mask, and checks that no live
-# grammar row allows the poison token. QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_DELAY_MS (a test): sleep before each write.
+# grammar row allows the poison token. QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_DELAY_MS (a test): sleep before each write
+# (``file:<path>``: the milliseconds read from the file at every step).
 GRAMMAR_LATE_MASK_ENV = "QWEN3_VL_SPEC_GRAMMAR_LATE_MASK"
 LATE_MASK_POISON = 151935  # the last id of Qwen3-VL's padded vocabulary: no tokenizer token, so no grammar allows it
 
