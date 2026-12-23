@@ -1059,6 +1059,14 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             if 0 <= at < width:
                 poison[:, at] = 1
             got = rings[rows] = (device_io.LateWriteRing((rows, width), torch.uint8, dev), poison)
+            counts = self.__dict__.setdefault("_spec_late_warm", {})
+            counts[rows] = 0
+        # a shape's first LATE_MASK_WARM grammar steps take the usual path: its first steps' host path (first fills,
+        # the direct submit's bind and shadow steps) outran the sampler's read in the first serving test
+        counts = self._spec_late_warm
+        if counts[rows] < eagle3.LATE_MASK_WARM:
+            counts[rows] += 1
+            return None
         return got
 
     def _late_mask_write(self, ring, md, bucket: int, n: int, k: int) -> None:

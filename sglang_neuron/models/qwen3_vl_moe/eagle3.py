@@ -99,6 +99,7 @@ GRAMMAR_LEAN_ENV = "QWEN3_VL_SPEC_GRAMMAR_LEAN"
 # grammar row allows the poison token. QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_DELAY_MS (a test): sleep before each write
 # (``file:<path>``: the milliseconds read from the file at every step).
 GRAMMAR_LATE_MASK_ENV = "QWEN3_VL_SPEC_GRAMMAR_LATE_MASK"
+LATE_MASK_WARM = 64  # a mask shape's first grammar steps on the usual path
 LATE_MASK_POISON = 151935  # the last id of Qwen3-VL's padded vocabulary: no tokenizer token, so no grammar allows it
 
 
