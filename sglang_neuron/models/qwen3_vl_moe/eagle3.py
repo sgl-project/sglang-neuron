@@ -106,7 +106,7 @@ LATE_MASK_POISON = 151935  # the last id of Qwen3-VL's padded vocabulary: no tok
 # QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_SAFE_MS="<bucket>:<ms>,...": the latest a mask write may end after its step could
 # have started on the device, per decode bucket (the sampler's earliest read, measured by the delay scans, less a margin)
 LATE_MASK_SAFE_ENV = "QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_SAFE_MS"
-LATE_MASK_SAFE_DEFAULT = "1:1.0,8:2.0,16:2.5"
+LATE_MASK_SAFE_DEFAULT = "1:2.5,8:4.5,16:5.5"
 
 
 def late_mask_safe_ms(bucket: int) -> float:
