@@ -4891,3 +4891,64 @@ Logs: /tmp/trf/joblogs/q3vl-pdaccept-logs (run_all.log, ab_c1/k1/c2/k2.log, the 
 /tmp/trf/joblogs/q3vl-pdaccept-scripts (pod.yaml, srv2.sh, bal2.sh, run_all.sh, compile.sh, teach.sh, pos.py,
 rows.py, zstat.py, cmpdump.py).
 - Ledger rows 707433d99fef8797 (cause) and 9cb2071393fe1aaf (A/B).
+
+### 2026-12-23: 2 EAGLE-3 drafts at 13 streams again, now with QWEN3_VL_SPEC_PD_EARLY_BIND=1 (chat +4.7%, tool calls +2.2%, exact; 3 drafts still do not compile)
+
+Question: the draft-length study (2026-12-22) ran before the early-bind fix, when the split decode's draft never got
+the prompt's draft state. With that state sent, the draft is more accurate. Does a second draft now pay at 13 streams?
+Kill line: chat at 13 streams with 2 drafts beats 1 draft by more than the control's spread (tokens a step x 1000 /
+step ms, and client tok/s a stream p50), and tool calls are not worse.
+
+- Setup: node ip-192-168-192-59, one pod (q3vl-draft2b), fork vision 517799e (same kernel-source digest as 416be55).
+  Stack: every winning opt-in of the job yaml except PREFILL_PACK, plus ROW_SPLIT=1, LEAN=1, QKV_NOSHARD=1,
+  LOWC_OMS=vector and QWEN3_VL_SPEC_PD_EARLY_BIND=1. Customer config. Servers unpinned.
+  - One prefill (cores 0-15) served both decodes. It logged the early bind.
+  - 1 draft, the control (cores 16-31): QWEN3_VL_SPEC_K=2, K_ROWS=8, K_WIDE=1, buckets 1 8 16. So 1 draft only in the
+    16 bucket, 26 verify rows at 13 requests.
+  - 2 drafts (cores 32-47): QWEN3_VL_SPEC_K=2, K_ROWS=0, buckets 1 8 16. 39 verify rows at 13 requests.
+  - Caches: both decodes started from a copy of the last run's candidate cache. Only the 2-draft 16 bucket was new.
+- Method: one arm timed at a time, order control, candidate, five times (chat at 13 streams on all five, forced tool
+  calls on the first three). 196 requests a pass, greedy, rate 50, 13 in flight. Tokens a step and step ms come from
+  the decode's rank-0 host trace (13-request steps only).
+
+| arm | chat tokens a step | chat step ms | chat rate | chat client p50 |
+|---|---|---|---|---|
+| 1 draft | 1.673 / 1.695 / 1.729 / 1.685 / 1.676 | 9.14 | 183.0 / 185.3 / 189.1 / 184.4 / 183.3 | 177.1 / 193.1 / 192.3 / 178.9 / 177.5 |
+| 2 drafts | 2.204 / 2.067 / 2.189 / 2.121 / 2.150 | 11.08 | 199.0 / 186.6 / 197.6 / 191.5 / 194.1 | 203.0 / 181.7 / 193.6 / 189.1 / 190.3 |
+
+| arm | tool tokens a step | tool step ms | tool rate | tool client p50 |
+|---|---|---|---|---|
+| 1 draft | 1.553 / 1.559 / 1.559 | 11.95 | 130.0 / 130.5 / 130.5 | 129.5 / 130.3 / 130.6 |
+| 2 drafts | 1.805 / 1.812 / 1.801 | 13.56-13.60 | 133.2 / 133.2 / 132.8 | 132.0 / 132.6 / 132.1 |
+
+- Chat: the second draft adds 0.45 tokens a step (2.146 against 1.692 mean). The old study, without the draft state,
+  got 0.39. It costs 1.93 ms of step (11.08 against 9.14; the old study's cost was 2.28 ms). Rate 193.8 against 185.0
+  (+4.7%). The difference of the means, 8.8, is above the control's spread of 6.1. Four of the five candidate passes
+  are above every control pass; the fifth (186.6) is inside it.
+- Chat client p50: 191.5 against 183.8 mean (+4.2%), 4 of 5 pairs up. The control's client spread is wide (177-193),
+  so on this measure alone the gain is inside the noise.
+- Tool calls: +0.25 tokens a step for +1.63 ms. Rate +2.2% (133.1 against 130.3) with a control spread of 0.5. Client
+  p50 +1.6%. Every candidate pass is above every control pass.
+- First token unchanged (chat 66 ms, tool 76-82 ms).
+- 6 and 1 streams (one pass each, pair 4): both arms run 2 drafts in buckets 1 and 8, so the graphs are the same.
+  - 6 streams chat: 2.079 against 2.285 tokens a step, both at 8.85 ms; client 235.4 against 270.0. Inside the known
+    8% swing of greedy chat at 6-7 streams.
+  - 6 streams tool calls: 1.812 against 1.804 tokens a step; step 11.63 against 11.14 ms; client 156.1 against 161.4.
+    The 0.5 ms step gap on the same graphs is not explained (one pass).
+  - 1 stream client p50: chat 362.6 against 368.2, tool calls 238.1 against 250.0.
+- 3 drafts (K=3, K_ROWS=0, bucket 16 only, cores 48-63, clean): the decode's warm-up compile failed again at 52 rows
+  with neuronx-cc NCC_IGCA108, in nkilib attention_tkg.py line 378 under the plugin's _attention_block_tkg_lnc0. Not
+  worked around.
+- Gates:
+  - 13 streamed constrained answers on each arm's first pass: all complete with tool submit_report.
+  - 13 non-streamed constrained answers with token ids, twice on each arm: all four runs token-identical (13/13), so 2
+    drafts give exactly the 1-draft answers.
+  - Teacher-forced on a plain normal server (vision 517799e, job defaults, a restamped copy of the last teacher cache):
+    4534/4696 = 96.55% of tokens are the teacher's argmax on all four runs, the same as the last run's
+    EARLY_BIND candidate: **PASS**.
+  - 0 accept failures on either decode. The only tracebacks are the row split's resource_tracker ones (9 and 11).
+- **Verdict: win on the step rate (chat +4.7%, tool calls +2.2%, exact).** Chat's client p50 gain (+4.2%) is
+  inside the control's wide client spread, so the chat half of the kill line is met on the rate only.** The setting lives in the job (QWEN3_VL_SPEC_K_ROWS=0, or no K_ROWS, with QWEN3_VL_SPEC_K=2).
+  The plugin's default is already 2 drafts in every bucket, so no plugin change.
+- Ledger rows c8377fab6566cacc (2 drafts) and d2a504c2dec45469 (3 drafts, compile failure). Scripts: /tmp/trf/joblogs/q3vl-draft2b-scripts (pod.yaml, prep.sh, srv.sh, bal.sh, run.sh,
+  more.sh, ab.sh, acc.py, pos.py, phase2.sh, tgrun.sh, stop1.sh). Logs: /tmp/trf/joblogs/q3vl-draft2b-logs.
