@@ -89,6 +89,26 @@ def grammar_row_split_check() -> bool:
 GRAMMAR_LEAN_ENV = "QWEN3_VL_SPEC_GRAMMAR_LEAN"
 
 
+# QWEN3_VL_SPEC_GRAMMAR_LATE_MASK=1 (default 0; with LEAN and ROW_SPLIT, on the device): a grammar step launches at
+# its forward, queued behind the step in flight as a plain decode's, on a mask buffer holding a poison mask (only the
+# unused token LATE_MASK_POISON allowed in every row); after SGLang's grammar barrier the host fills the mask as before
+# and writes it straight into that buffer (device_io.LateWriteRing) while the step runs: the sampler reads it about
+# 1.3 ms before the step's end. A write that lands after the read leaves the poison, so the row's target is the poison
+# token; the next step's state readback finds it as a request's last token and counts the step late (a warning).
+# ``check`` (a test): also reads each written buffer back, which must equal the host's mask, and checks that no live
+# grammar row allows the poison token. QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_DELAY_MS (a test): sleep before each write.
+GRAMMAR_LATE_MASK_ENV = "QWEN3_VL_SPEC_GRAMMAR_LATE_MASK"
+LATE_MASK_POISON = 151935  # the last id of Qwen3-VL's padded vocabulary: no tokenizer token, so no grammar allows it
+
+
+def grammar_late_mask() -> bool:
+    return os.environ.get(GRAMMAR_LATE_MASK_ENV, "0") in ("1", "check")
+
+
+def grammar_late_mask_check() -> bool:
+    return os.environ.get(GRAMMAR_LATE_MASK_ENV, "0") == "check"
+
+
 # QWEN3_VL_SPEC_PD_EARLY_BIND=1 (default off): split serving binds the head's draft buffers when SGLang's PD transfer
 # registers them (the worker's primary_draft_kv_pool), if the model has not bound them yet, and a later bind keeps them.
 # A PD prefill registers its KV with NIXL before its runtimes are built (and the model binds its caches there), so

@@ -962,6 +962,8 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         if any(known):
             dbg = device_io.readback(pending.outputs["spec_debug"], pending.launch_event)
             cols = min(k, prev_k)
+            if eagle3.grammar_late_mask():
+                self._late_mask_note(dbg[:len(prev_rows), 1, 1].tolist())
             if glog:
                 # (test) QWEN3_VL_SPEC_GRAMMAR_LOG: each request's state (L, last token) after the last step
                 states = dbg[:len(prev_rows), 1, :eagle3.STATE_COLUMNS].tolist()
@@ -1037,6 +1039,78 @@ class Qwen3VLRuntime(NeuronModelRuntime):
                 f.writelines(buf[1])
             buf[1] = []
 
+    def _late_mask_ring(self, bucket: int, dev):
+        """QWEN3_VL_SPEC_GRAMMAR_LATE_MASK: the late-write ring of this bucket's mask shape and its poison (only
+        eagle3.LATE_MASK_POISON allowed), or None where the mask is not a device buffer (CPU mode, LEAN or ROW_SPLIT
+        off): that step takes the usual path."""
+        from sglang_neuron.backend import device_io
+        from sglang_neuron.models.qwen3_vl_moe import eagle3
+
+        if not (eagle3.grammar_lean() and eagle3.grammar_row_split() and device_io.on_device()
+                and dev is not None and getattr(dev, "type", str(dev)) != "cpu"):
+            return None
+        rows = bucket * (eagle3.drafts_for(bucket) + 1) if eagle3.grammar_drafts() else bucket
+        rings = self.__dict__.setdefault("_spec_late_rings", {})
+        got = rings.get(rows)
+        if got is None:
+            width = -(-self.vocab_size // self.model_tp_size)
+            poison = torch.zeros(rows, width, dtype=torch.uint8)
+            at = eagle3.LATE_MASK_POISON - self.model_tp_rank * width
+            if 0 <= at < width:
+                poison[:, at] = 1
+            got = rings[rows] = (device_io.LateWriteRing((rows, width), torch.uint8, dev), poison)
+        return got
+
+    def _late_mask_write(self, ring, md, bucket: int, n: int, k: int) -> None:
+        """QWEN3_VL_SPEC_GRAMMAR_LATE_MASK: the step's mask shard, as _grammar_input would upload it, written into the
+        launched step's buffer."""
+        from sglang_neuron import sampling
+        from sglang_neuron.models.qwen3_vl_moe import eagle3
+
+        rows, width = ring.shape
+        bitmask = getattr(md, "grammar_bitmask", None)
+        host = (torch.ones(rows, width, dtype=torch.uint8) if bitmask is None
+                else sampling.grammar_shard_mask(bitmask, rows, self.model_tp_rank * width, width))
+        delay = float(os.environ.get("QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_DELAY_MS", "0") or 0)
+        if delay > 0:
+            import time
+
+            time.sleep(delay / 1e3)
+        ring.write(host)
+        if eagle3.grammar_late_mask_check():
+            # (test) the buffer holds the host's mask; no live grammar request's first row allows the poison
+            seen = self.__dict__.setdefault("_spec_late_check", [0, 0, 0])
+            seen[0] += 1
+            if not torch.equal(ring.read(), host):
+                seen[1] += 1
+                if seen[1] <= 10:
+                    logging.getLogger(__name__).warning("[eagle3] late mask check: step %d's buffer differs from "
+                                                        "the host's mask", seen[0])
+            at = eagle3.LATE_MASK_POISON - self.model_tp_rank * width
+            if bitmask is not None and 0 <= at < width:
+                Q = rows // bucket
+                seen[2] += int(sum(int(host[j * Q, at]) for j in range(n)
+                                   if j < bitmask.shape[0] // Q and not bool(bitmask[j * Q].eq(-1).all())))
+            if seen[0] % 500 == 0:
+                logging.getLogger(__name__).info("[eagle3] late mask check: %d of %d buffers differ, %d grammar rows "
+                                                 "allow the poison token", seen[1], seen[0], seen[2])
+
+    def _late_mask_note(self, last_tokens) -> None:
+        """QWEN3_VL_SPEC_GRAMMAR_LATE_MASK: the last step's state readback; a request whose last token is the poison
+        token sampled a row the mask write reached too late."""
+        from sglang_neuron.models.qwen3_vl_moe import eagle3
+
+        seen = self.__dict__.setdefault("_spec_late_seen", [0, 0])
+        seen[0] += 1
+        bad = sum(1 for t in last_tokens if int(t) == eagle3.LATE_MASK_POISON)
+        if bad:
+            seen[1] += 1
+            if seen[1] <= 20 or seen[1] % 100 == 0:
+                logging.getLogger(__name__).warning("[eagle3] late mask: step %d sampled the poison token in %d "
+                                                    "rows (%d late steps)", seen[0], bad, seen[1])
+        if seen[0] % 2000 == 0 and self.tp_rank == 0:
+            logging.getLogger(__name__).info("[eagle3] late mask: %d late of %d steps", seen[1], seen[0])
+
     def run_spec_step(self, req_rows, lengths, rope_deltas, req_to_token, alloc_lens, sampling_info=None,
                       no_drafts=None, grammar_barrier=None, seeds=None):
         """Launch one QWEN3_VL_SPEC_EAGLE3 verify step of n requests: their request rows, the lengths the host has
@@ -1091,6 +1165,7 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         # the batch's sampling parameters in this sampler mode (SGLang's SamplingBatchInfo, as a plain decode's)
         fb = types.SimpleNamespace(sampling_info=sampling_info)
         drawn = self._sampling_kwargs(fb) if sampling_info is not None else {}
+        res = None
         if grammar_barrier is None:
             self._note_grammar(fb, md)
             kwargs = self.build_model_inputs(md, token_ids=torch.zeros(n, dtype=torch.int32), bucket=bucket,
@@ -1104,13 +1179,27 @@ class Qwen3VLRuntime(NeuronModelRuntime):
                                              context=context, **drawn)
             md.grammar_placeholder = False
             placeholder = kwargs["sampling_vocab_mask"]
-            grammar_barrier()
-            if known is not None:
+            late = (self._late_mask_ring(bucket, placeholder.device)
+                    if known is not None and eagle3.grammar_late_mask() else None)
+            if late is not None:
+                # QWEN3_VL_SPEC_GRAMMAR_LATE_MASK=1: launch on the poisoned buffer, then the barrier and the fill, and
+                # the mask written into the buffer while the step runs
+                ring, poison = late
+                kwargs["sampling_vocab_mask"] = ring.reserve(poison)
+                res = self._run(kwargs, n_real=n, phase="decode")
+                ring.used()
+                grammar_barrier()
                 self._note_spec_grammar(fb, md, req_rows, known, ctrl, k)
+                self._late_mask_write(ring, md, bucket, n, k)
             else:
-                self._note_grammar(fb, md)
-            kwargs["sampling_vocab_mask"] = self._grammar_input(md, bucket, placeholder.device)
-        res = self._run(kwargs, n_real=n, phase="decode")
+                grammar_barrier()
+                if known is not None:
+                    self._note_spec_grammar(fb, md, req_rows, known, ctrl, k)
+                else:
+                    self._note_grammar(fb, md)
+                kwargs["sampling_vocab_mask"] = self._grammar_input(md, bucket, placeholder.device)
+        if res is None:
+            res = self._run(kwargs, n_real=n, phase="decode")
         ring = self.__dict__.pop("_spec_mask_ring", None)
         if ring is not None:
             ring.used()  # QWEN3_VL_SPEC_GRAMMAR_LEAN: the launch that reads its buffer
