@@ -4729,3 +4729,88 @@ it saves. Still open: why the tool-call step drops 4.8% (it needs a tool-call pr
 Ledger row: e1d48dda9276a0cb. Scripts: /tmp/trf/joblogs/q3vl-moe5buf-scripts (pod.yaml, prep.sh, srv.sh, go.sh,
 cachediff.sh, ab.sh, ana.sh). Logs: /tmp/trf/joblogs/q3vl-moe5buf-logs/logs.tgz. Profiles: /cache/moe5buf/prof_{ctl,cand}.tar
 on node 72.
+
+### 2026-12-23: another layout on the same 4 chips (two TP8 replicas, or LNC1 TP32): both closed by estimate on measured TP16 and TP8 numbers
+
+Question: does a different split of the customer's 4-chip unit give more chat speed a stream at 13 streams in total,
+with the best stack and speculative decode? Kill line, set before any run: chat a stream at 13 total streams above 192
+by more than the control's noise (~4%, so about 200), and tool calls not worse.
+
+Setup: node ip-192-168-192-72, one pod (q3vl-layout), fork vision d8fcad1. The TP16 control is split serving as in the
+section above: prefill on cores 0-15, decode on 16-31, the best stack without PREFILL_PACK, with ROW_SPLIT, LEAN,
+QKV_NOSHARD and LOWC_OMS=vector. Servers unpinned. Two timed passes, then one untimed 7-stream pass with a rank-0
+device profile.
+
+**TP16 step against load** (decode host trace, step median; client tok/s a stream p50, two passes):
+
+| streams | chat | chat step | tokens a step | tool calls | tool step |
+|---|---|---|---|---|---|
+| 13 | 191.5 / 191.6 | 9.145 / 9.141 ms | 1.71 / 1.73 | 126.0 / 126.7 | 11.95 / 11.94 ms |
+| 7 | 252.4 / 249.7 | 8.844 / 8.843 | 2.13 / 2.18 | 146.6 / 148.0 | 11.65 / 11.67 |
+| 6 | 237.9 / 234.3 | 8.838 / 8.842 | 2.09 / 2.08 | 147.5 / 148.7 | 11.62 / 11.62 |
+
+- The 6 and 7-stream rows ran on 113 and 103 requests. On the same 196 requests as the 13-stream row, 7 streams gives
+  219.6 tok/s a stream, step 8.845 ms, 1.888 tokens a step.
+- 6 and 7 streams both run the 8-request bucket with 2 drafts (24 rows). The step is almost flat in load: 6 or 7 streams
+  save only 0.3 ms against 13.
+- 7-stream profile (24 rows), per layer: experts 70.7 us, attention 48.9, all-reduces 15.4 + 14.1; tail after the last
+  layer 1.61 ms.
+
+**Two TP8 replicas (2 chips each, 6 and 7 streams).**
+- The packed expert layout refuses TP8. The server stops in pack_expert_weights: at TP8, I = 96 a rank, and 2I = 192
+  is more than 128 partitions. moe_lowc_bf16, moe_lowc_t1 and fused_gate_up all need 2I <= 128. The real candidate
+  needs a new expert layout; it was not built.
+- With those kernels off (bf16 moe_block_tkg experts), a TP8 server starts on 2 chips. Attention and the EAGLE-3 draft
+  now trace at TP8 (the old note said attention failed), with 4 query heads a rank.
+- Memory: 15.1 GB a rank with bf16 experts (fp8 would be about half), of 36 GB. 18.9 GB is free after the 32k-token KV
+  and the 1 / 7 buckets. It fits.
+- Measured on that server at 7 streams (21 rows), rank-0 profile:
+  - attention 52.9 us a layer against TP16's 48.9;
+  - all-reduces 16.2 + 13.3, the same as TP16;
+  - tail 2.65 ms against 1.61. The LM head, the sampler's vocabulary shard and the draft head all double a rank.
+  - Experts with the fallback kernel take 745 us, so this server's 41.7 ms step says nothing about the experts.
+- Expert estimate at TP8: 2x the weight bytes a core (about 23 MB against 11.4), and two matmuls a slot for gate/up
+  and down. That is 80-100 us against 70.7. The bound at the DMA ceiling is ~72.
+- TP8 step = 8.84 + 48 x (4.0 + 1.3..29) us + 1.04 ms = 10.1-11.5 ms.
+- Chat at 7 streams on the 196 requests: 219.6 x 8.845 / step.
+  - At the bound: 192.
+  - Realistic: 169-185.
+  - The 6-stream replica has the same step.
+- Tool calls: 147 x 11.65 / (12.9..14.3) = 120-132, against 126-127 at 13 streams on TP16.
+- **Refuted by estimate.** Even with free experts, TP8 only ties 192. Halving the streams a replica saves 0.3 ms of
+  step; halving the ranks adds at least 1.3 ms.
+
+**One LNC1 TP32 replica.**
+- Blocked: the plugin fixes Qwen3-VL at LNC2 (catalog logical_nc=2, platform.set_logical_nc_config), and every decode
+  kernel is built for an LNC2 grid.
+- Estimate, per physical core:
+  - Experts: the 26-row expert layer takes I = 24 of all ~78 routed experts. That is twice the slots of today at the
+    same bytes. The layer is limited by slot issue (~0.8 us a slot, to 51 of 70 us) and PE instruction count, so
+    ~110-130 us.
+  - Attention: each core reads one KV head for all 13 requests (8x KV replication against 4x).
+  - The cross-core exchanges go (-3 to -8 us a layer).
+  - 32-rank all-reduces cost the same as 16-rank ones (22.7 vs 23.3 us, the TP32 section).
+- That is +35 to +60 us a layer, a 10.8-12 ms step, ~145-160 tok/s a stream. **Refuted by estimate.** This matches the
+  8-chip TP32 LNC2 decode (+2.5% on twice the chips): at this load, per-rank work does not shrink with more ranks.
+
+**Found on the way: draft acceptance** (TP16, 7 streams, the same 196 chat requests, greedy, 2 drafts):
+
+| server | tokens a step | step | rate | client p50 |
+|---|---|---|---|---|
+| split decode, fp8 experts | 1.888 | 8.845 ms | 213.4 | 219.6 |
+| normal server, fp8 experts | 2.064 | 8.792 | 234.7 | 204.6 |
+| normal server, bf16 experts (QWEN3_VL_MOE_LOWC_FP8=0) | 2.314 | 9.955 | 232.5 | 209.7 |
+
+- fp8 experts cost 11% of acceptance and save 12% of step: even at 7 streams. This is why the bf16-expert TP8 server
+  accepted 2.30. It does not depend on the layout.
+- The split decode accepts 8.5% less than a normal server on the same requests and stack (server accept rate
+  0.38-0.42 against 0.46-0.71). Open. One lead is the draft's prompt state: split serving sends only the last row's
+  draft features. If the split decode matched the normal server, chat at 13 streams would gain up to ~9%.
+
+Gate: no candidate layout was served. The TP16 control's 13 streamed constrained answers all complete with tool
+submit_report, 0 accept failures, and the only tracebacks are the row split's resource_tracker ones.
+
+Ledger rows: 8a61e0a468b4879a (TP8), c42bc2a1eeb0e8fc (LNC1 TP32), 3c89c0580c819761 (acceptance). Scripts:
+/tmp/trf/joblogs/q3vl-layout-scripts (pod.yaml, prep16.sh, srv.sh, go16.sh the TP16 control; srv8.sh, go8.sh the TP8
+server; gon.sh, gonbf.sh the normal TP16 servers; pq_layer.py, pq_ht.py profile split). Logs:
+/tmp/trf/joblogs/q3vl-layout-logs/logs.tgz. Profiles: /cache/layout/prof_ctl7.tar and prof_tp8b.tar on node 72.
