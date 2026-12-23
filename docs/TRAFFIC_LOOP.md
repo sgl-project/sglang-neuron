@@ -4534,3 +4534,77 @@ Ledger rows: 8194dbb3c456c691 a43aed36bccf47da e8b18eb059b09867 ac28d8b7386c61d8
 ab.sh, vb.sh, ana.sh, conv2.sh, pq_a26.py, pq_seg26.py, pq_ops.py, pq_dmaw.py, pq_pkt.py). Logs:
 /tmp/trf/joblogs/q3vl-att26-logs/d1222 (layer dumps, bench logs, run1_norm_ab.tgz, run2_qkv_ab.tgz,
 run2_profile_tables.tgz). Profiles: /cache/att26/prof_{ctl,cand,chk}.tar on node 72 (second pair).
+
+### 2026-12-22: the 26-row verify V gather's index table from the host (QWEN3_VL_MOE_ATTN_VIDX_PRE, exact; chat at 13 streams refuted under its line, tool calls at 13 streams +3.5%, merged default off)
+
+Setup: node ip-192-168-192-72, pod q3vl-vgather, fork vision 1c04490 plus this branch (b09a052). Split serving: one
+prefill (cores 0-15), the control decode (16-31) and the candidate decode (32-47), each with its own balancer. Both
+arms run the best stack with ROW_SPLIT, LEAN, QKV_NOSHARD and LOWC_OMS=vector. Timed one arm at a time: control,
+candidate, control, candidate.
+
+**What holds the V gather.** In the QKV_NOSHARD + OMS profile of the section above, GpSimd finishes issuing the K
+gather at 19.5 us, but the V gather (DMA_INDIRECT) starts only at 24.4.
+- Its wait is the V index table. nkilib's `_rearrange_indices_for_batched_dma` (attention_tkg.py:6004/6021) builds the
+  "snake" order the batched V dma_copy reads, in every layer: an SBUF -> HBM copy, then a DMA transpose back.
+- The transpose's trigger on Sync waits for the K gather's completion. The table lands at ~23.1.
+- Then the V transfer runs to 36.6, and PV waits for it. The softmax is done at 30.5.
+- So the gap is neither the queue nor the DMA rate.
+
+**Hypotheses and kill lines** (set before the runs):
+1. QWEN3_VL_MOE_ATTN_VIDX_PRE=1 (with BLKPRE): block_table_prep builds the same snake-ordered table on the host as a
+   third plane. The kernel loads it with the other block tables, and the rearrange returns it. Exact: the same
+   integers. Kill lines: microbench -2 us a layer at 13x2; serving host step -2% and chat at 13 streams above both
+   controls.
+2. The V gather on a second DMA queue, or split over the two cores. Closed by the profile:
+   - indirect gathers go only through GpSimd's software DMA;
+   - each core already gathers its own half of the prior;
+   - the gap is the index table.
+3. A KV layout with each request's K and V contiguous per core. It needs an allocator change and was not built.
+
+The host table was checked in the pod against the kernel's rearrange at 13, 16, 8 and 12 rows on the 2048 context, and
+at 13 rows on the 4096 context (batch 1 there, so the table is unused).
+
+**Microbench** (attn_verify_bench, 4 -> 8 layer slope, control QKV_NOSHARD=1 + LOWC_OMS=vector, us a layer):
+- 13x2: 63.83 / 63.65 -> **54.53 / 54.40** (-9.3).
+- 8x3: 50.10 / 50.25 -> 48.90 / 48.45.
+- sha256 identical at 1, 4 and 8 layers on both shapes. Passes.
+
+**Serving, 13 streams, 196 requests each, greedy:**
+
+| arm | chat tok/s a stream | chat step ms | tool tok/s a stream | tool step ms |
+|---|---|---|---|---|
+| control | 188.9 / 188.4 | 9.139 / 9.144 | 128.6 / 130.1 | 11.937 / 11.939 |
+| VIDX_PRE | 193.2 / 188.5 | 9.041 / 9.040 | **133.6 / 134.1** | **11.290 / 11.277** |
+
+- Chat tokens a step: 1.726 / 1.723 control, 1.747 / 1.704 candidate.
+- Device profile, rank 0, layer 24 (us from the experts' all-reduce):
+  - attention 60.8 -> 55.9 us; experts 69.9 -> 70.6;
+  - V gather 24.45 -> 19.06; PV 37.0-40.8 -> 32.3-36.1; the output projection 55.2 -> ~51.
+  - QK now runs in two parts (20.7-22.7 and 24.6-26.3) around the V issue on GpSimd.
+- The -4.9 us of attention a layer (~235 us a step over 48 layers) shows as only -0.1 ms of host step in chat. In tool
+  calls the step drops by 0.65 ms.
+
+**Gate.**
+- The kernel is exact: bench outputs are byte-identical.
+- Serving outputs differ between the two decode slots, as with the earlier exact arms. 2 of the 13 constrained answers
+  are identical, and token counts differ.
+- Teacher-forced top-1 of the 13 constrained answers against the control's server: control 0.9645, candidate 0.9644,
+  inside the earlier spread of identical numerics (0.9636-0.9676).
+- All 13 constrained answers complete as valid JSON with the right tool on both arms. 0 accept failures. The only
+  tracebacks are the row split's resource_tracker KeyError.
+
+**Verdict.**
+- Chat at 13 streams is **refuted** under its line: step -1.1%, and one of the two runs is inside the control.
+- Tool calls at 13 streams: +3.5% tok/s and step -5.5% on both runs. No line was set for tool calls before the run, so
+  this needs its own confirming pair.
+- Exact, so merged into vision default off.
+- The 6.2 ms target is still far: chat step 9.04 ms.
+
+**Next.**
+- Why the attention saving does not reach the chat step: profile more than rank 0, to see whether the all-reduce
+  absorbs it as rank skew.
+- QK's split around the V issue on GpSimd.
+
+Ledger rows: 9b4b535295f32be6 597486879b377b61 17eabb3a32e44002 and the closed second-queue / two-core / layout row (no config id). Scripts:
+/tmp/trf/joblogs/q3vl-vgather-scripts (pod.yaml, prep3.sh, srv.sh, go3.sh, ab.sh, vb.sh, ana.sh). Logs:
+/tmp/trf/joblogs/q3vl-vgather-logs/vg_logs.tgz. Profiles: /cache/vgather/prof_{ctl,cand}.tar on node 72.
