@@ -73,6 +73,17 @@ LAST = int(os.environ.get("QWEN3_VL_LOWC_LAST", "4"))
 # follows (QWEN3_VL_LOWC_OVAT, default 0; then every other position), the engine that clears their buffer once
 # (QWEN3_VL_LOWC_OMS: gpsimd | vector | scalar).
 _OQ = os.environ.get("QWEN3_VL_LOWC_OQ", "p")
+# QWEN3_VL_LOWC_WIDE_OVNOB=<main tiles>:<step> (default off; the wide layout only, T > 16): the static plan with
+# <main tiles> main tiles (QWEN3_VL_LOWC_STATIC for this layout), the rest up to the worst case as overflow tiles placed
+# every <step> positions after main tile 0 (QWEN3_VL_LOWC_OVSTEP for this layout), each with its own buffer, so every
+# overflow load (usually skipped) goes out at the start on its own queue and no overflow tile waits on a load issued
+# after an earlier one's compute. Real routing at 26 rows fills ~39 slots a core, but the uniform-routing plan puts
+# slots up to 55 in main tiles, whose (skipped) loads Sync issues one by one behind the real ones; as overflow tiles
+# their compute fills the Tensor engine's waits for the stream instead. Byte-equal while at most 48 slots a core are
+# routed (unused slots add exact zeros); wider routing moves slots into overflow tiles and changes the fp32 sum order.
+# Bench at 26 rows 69.4 -> 64.1 us a layer with 6:2; refuted in serving (experts 70.7 -> 73.8 us, step +1.4%).
+_OVNOB = os.environ.get("QWEN3_VL_LOWC_WIDE_OVNOB", "")
+OVNOB = tuple(int(v) for v in _OVNOB.split(":")) if _OVNOB else None
 # QWEN3_VL_LOWC_WSPLIT (main tiles' weight DMAs; default off: one DMA an expert): trim = two DMAs an expert, the
 # gate/up columns on all 128 partitions and the down columns on the 2I rows the down matmul reads (the zero rows
 # 2I..127 of pack_expert_weights' down part not moved: ~10% fewer bytes); half = two DMAs an expert, partitions 0..63
@@ -280,13 +291,13 @@ def capacity(T, E, nc):
     return -(-min(E, TOPK * T) // nc)
 
 
-def tile_plan(T, E, nc, TS):
+def tile_plan(T, E, nc, TS, static=None):
     """(main, overflow): (first slot, slots) of the unrolled tiles. Main: the expected count (static_tiles) in tiles of
     TS, the last one split into tiles of LAST (less compute left after the last load lands). Overflow: tiles of TSO up
     to the worst case; their loads are skipped unless routing is that wide, their compute always runs (between main
     tiles, where the PE has slack). QWEN3_VL_LOWC_CAP (measurement only) caps the slots, dropping experts past it."""
     cap = int(os.environ.get("QWEN3_VL_LOWC_CAP", capacity(T, E, nc)))
-    U = min(-(-cap // TS), static_tiles(T, E, nc, TS))
+    U = min(-(-cap // TS), static if static else static_tiles(T, E, nc, TS))
     main = []
     for t in range(U):
         k0, ns = t * TS, min(TS, cap - t * TS)
@@ -489,7 +500,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     _, nc, s = get_verified_program_sharding_info("moe_lowc_bf16", (0, 1))
     TS = tile_slots(T)
     TPAD = (T + 15) // 16 * 16
-    main, ovf = tile_plan(T, E, nc, TS)
+    main, ovf = tile_plan(T, E, nc, TS, static=OVNOB[0] if (WD and OVNOB) else None)
     NRAW = sum(ns for _, ns in main[:NBUF])  # the first fill of each main weight buffer
     TMAX = max(ns for _, ns in main)
     TJ = -(-max(ns for _, ns in main + ovf) // CT)  # slot columns per PE column tile
@@ -616,8 +627,10 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         order += [("o", i) for i in range(len(ovf))]  # in slot order, after the main tiles
     else:
         for i in range(len(ovf)):
-            order.insert(min(OVAT + 1 + OVSTEP * i, len(order)), ("o", i))
+            order.insert(min(OVAT + 1 + (OVNOB[1] if (WD and OVNOB) else OVSTEP) * i, len(order)), ("o", i))
     NOB = 2 if any(order[i][0] == order[i + 1][0] == "o" for i in range(len(order) - 1)) else 1
+    if WD and OVNOB and ovf:  # QWEN3_VL_LOWC_WIDE_OVNOB: one buffer per overflow tile
+        NOB = len(ovf)
     obufs = []
     for _ in range(NOB if ovf else 0):  # (after the routing in program order: off its path)
         obufs.append(nl.ndarray((P, max(ns for _, ns in ovf), WC), dtype=w_all.dtype, buffer=nl.sbuf))

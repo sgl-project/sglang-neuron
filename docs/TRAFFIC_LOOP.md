@@ -4608,3 +4608,75 @@ at 13 rows on the 4096 context (batch 1 there, so the table is unused).
 Ledger rows: 9b4b535295f32be6 597486879b377b61 17eabb3a32e44002 and the closed second-queue / two-core / layout row (no config id). Scripts:
 /tmp/trf/joblogs/q3vl-vgather-scripts (pod.yaml, prep3.sh, srv.sh, go3.sh, ab.sh, vb.sh, ana.sh). Logs:
 /tmp/trf/joblogs/q3vl-vgather-logs/vg_logs.tgz. Profiles: /cache/vgather/prof_{ctl,cand}.tar on node 72.
+
+### 2026-12-22/23: the 26-row verify expert layer's serial path; overflow tiles with their own buffers (QWEN3_VL_LOWC_WIDE_OVNOB, bench -5.3 us a layer, refuted in serving, default off)
+
+Setup: node ip-192-168-192-72, pod q3vl-moe26, fork vision 415b405 plus this branch. Split serving: one prefill
+(cores 0-15), control decode (16-31), candidate decode (32-47) and a check decode (48-63), each with its own balancer.
+All arms run the best stack with ROW_SPLIT, LEAN, QKV_NOSHARD, LOWC_OMS=vector and VIDX_PRE=1. Timed one arm at a
+time: control, candidate, control, candidate.
+
+**Where the 70 us go** (layer 24, rank 0, best stack; engine_overlap over the expert window):
+- Prologue 0-12.2 us is one dependent chain: x and h land at ~2.9, the add takes 1.1 on 26 partitions, the PE
+  transposes 1.8, then the router matmuls, max8 and the count matmul. Vector work off the routing path (xr :575,
+  xT :579, the acc memset :638) delays the routing ids by ~1-2 us. The first weight DMA goes out at 12.2.
+- Weights: 11.6-12.6 MB a core land at ~500 GB/s from 12 to 40 us, near the DMA ceiling.
+- Sync issues every main slot's weight DMA, even the ones routing leaves unused (skipped by oob, but still issued,
+  0.7-0.86 us a slot), until 50.7 us on core 0 and 51.9 on core 1. The last tiles' gate/up waits ~6 us for those
+  skipped DMAs to complete; the last tile's chain then runs to 58-61.
+- Tail 8.5-10 us: PSUM copies 1.2, the cross-core sendrecv 2-4.6 (core 1 runs ~2.7 us later), add and cast 1.1,
+  store ~1, barrier and collective launch ~3.
+- Tensor is busy 39-40 of 69.6 us.
+
+Why: real routing at 26 rows fills ~39 slots a core, but the uniform-routing static plan puts slots up to 55 in main
+tiles (7 of 8 plus overflow 56-63), so Sync spends ~10 us issuing skipped loads behind the real ones.
+
+**Hypotheses and kill lines** (bench -3 us a layer at 26 rows, ACTIVE=84 for ~39 slots a core as in serving; serving
+chat at 13 streams +3% over both controls and step -2%):
+1. Fewer static main tiles (LOWC_STATIC=5/6): control 69.3-69.7; 76.3/76.4 and 73.5/73.9; STATIC=5 with OVSTEP=2
+   82.5. Refuted: the extra overflow tiles share one or two buffers and serialize.
+2. Issue the high slots' DMAs on another queue (an experimental WIDE_HIQ, not kept): best 67.7-67.95 (slots past 48 on
+   GpSimd). Refuted under the line.
+3. The last main tile unsplit (LOWC_LAST=0): 71.8/71.9. Refuted.
+4. More main buffers (NBUF): 26 rows NBUF=5 66.1 (four runs), 6 68.2, 7 68.4; NBUF=5 with HIQ 48 65.2-65.55. 13 rows
+   54.7 against 55.7-55.8; 16 rows 60.5-60.9 against 64.2-64.5. Byte-equal. A bench-only exact gain; not served here.
+5. Overflow tiles with one buffer each, so every (usually skipped) overflow load goes out at the start
+   (QWEN3_VL_LOWC_WIDE_OVNOB=<main tiles>:<step>):
+   - STATIC 5, step 1 65.75, step 2 65.83, at the end 70.0; STATIC 6 at the end 69.5; step 3 66.3/66.4.
+   - **6:2: 64.27 / 63.96 against 69.37 / 69.46 (-5.3)**; with NBUF=5 64.2 (no stack).
+   - Byte-equal at 26 rows (ACTIVE=84), and no change at 13 and 16 rows (the flag is wide-only). With ACTIVE=128
+     (101 experts, more than 48 slots a core) 68.09 against 69.88 and not byte-equal: wider routing moves slots into
+     overflow tiles and changes the fp32 sum order.
+   - Passed the bench line, so served.
+
+**Serving, 13 streams, greedy** (tok/s a stream, host step ms):
+
+| arm | chat | chat step | tool calls | tool step |
+|---|---|---|---|---|
+| control | 196.6 / 192.9 | 9.037 / 9.035 | 129.4 / 131.3 | 11.833 / 11.846 |
+| OVNOB 6:2 | 189.9 / 189.0 | 9.162 / 9.167 | 126.2 / 126.5 | 11.924 / 11.911 |
+
+- Device profile: experts median 70.7 -> 73.8 us. Sync still issues the 48 main slots to ~51 us (the bench's skipped
+  DMAs complete faster than serving's ~6 us), and the overflow compute pushes the Tensor end from ~60 to ~65.6. The
+  4 overflow memsets land on Vector at ~-25 us, inside the attention window (attention median 55.9 -> 56.7).
+
+**VIDX_PRE confirming pair** (tool calls at 13 streams, line +3% set before the run, check decode against the control):
+VIDX_PRE=0 125.0 tok/s, step 11.947, 1.489 tokens a step; VIDX_PRE=1 131.5, step 11.856, 1.554 tokens a step.
++5.2% passes the line, but the step moves only -0.8%: most of the gain is tokens a step, which differs by decode slot.
+The earlier step drop 11.94 -> 11.28 did not reproduce (VIDX_PRE=1 steps 11.83-11.86 here). It stays default off.
+
+**Gate.** All 13 constrained answers complete with tool submit_report on control, candidate and check. 0 accept
+failures; only the row split's resource_tracker tracebacks. Teacher-forced top-1 against the control server: control
+0.9690, candidate 0.9646, check (VIDX_PRE=0) 0.9647.
+
+**Verdict.**
+- OVNOB 6:2 is **refuted** in serving: step +1.4%, chat -2.7%. Kept in the kernel default off.
+- Closed by estimate under the 3 us line: the prologue's Vector work moved behind the routing ids (~1-2 us, exact);
+  the tail has no exact overlap (NOX is not exact), ~3 us at best.
+- Open: NBUF=5 (exact, -3.3 us at 26 rows, -1 at 13, -3.7 at 16) has not been served; the issue cost of skipped
+  slots on Sync in serving (~6 us completions) is what a runtime-count loop would remove, and DYN was refuted before.
+
+Ledger rows: a92e55fc9c806772 62fde8d8fd306836 2d31b8cde5454143 b60575f95684c6cc c8e5a2493708aacc 1654222e344d280c
+9f266731ab4a356b df60fb35281097d1. Scripts: /tmp/trf/joblogs/q3vl-moe26-scripts (pod.yaml, runb.sh, moebench.py,
+wave1-8.sh, profb.sh, pq_moe.py, pq_bench.py, prep.sh, srv.sh, go.sh, ana.sh). Logs:
+/tmp/trf/joblogs/q3vl-moe26-logs (logs.tgz, eo_L24.txt). Profiles: /cache/moe26/prof_{ctl,cand}.tar on node 72.
