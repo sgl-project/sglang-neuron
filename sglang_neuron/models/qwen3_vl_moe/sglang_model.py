@@ -957,9 +957,14 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             return False
         n, Q = len(req_rows), k + 1
         chains = [()] * n
+        glog = eagle3.grammar_log_dir()
+        states = None
         if any(known):
             dbg = device_io.readback(pending.outputs["spec_debug"], pending.launch_event)
             cols = min(k, prev_k)
+            if glog:
+                # (test) QWEN3_VL_SPEC_GRAMMAR_LOG: each request's state (L, last token) after the last step
+                states = dbg[:len(prev_rows), 1, :eagle3.STATE_COLUMNS].tolist()
             new = dbg[:len(prev_rows), 1, eagle3.STATE_COLUMNS:eagle3.STATE_COLUMNS + cols].tolist()
             at = {int(r): i for i, r in enumerate(prev_rows)}
             device = ctrl[:n, 0].tolist()
@@ -978,12 +983,17 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             shared = self._spec_grammar_rows = grammar_rows.SharedGrammarRows(
                 self.tp_group.cpu_group, self.tp_rank, self.tp_size, max(64, most), words)
         vocab = si.vocab_size
+        logged = [] if glog else None
 
         def write(j, part):
             if j < n and live[j] is not None:
-                eagle3.fill_chain(live[j], part, chains[j], vocab)
+                taken = eagle3.fill_chain(live[j], part, chains[j], vocab)
+                if logged is not None:
+                    logged.append((j, taken))
 
         md.grammar_bitmask = shared.fill_groups(n * Q, Q, write)
+        if logged is not None:
+            self._spec_grammar_log(glog, req_rows, prev_rows, states, chains, logged)
         if eagle3.grammar_row_split_check():
             # (test) SGLang's own fill of the same rows beside the lean split one: the bitmasks must be equal
             import types
@@ -1009,6 +1019,23 @@ class Qwen3VLRuntime(NeuronModelRuntime):
                 logging.getLogger(__name__).info("[eagle3] grammar lean check: %d of %d steps differ", seen[1],
                                                  seen[0])
         return True
+
+    def _spec_grammar_log(self, glog, req_rows, prev_rows, states, chains, logged) -> None:
+        """(test) QWEN3_VL_SPEC_GRAMMAR_LOG: this rank's requests' rows of the step, buffered, appended every 64 steps:
+        step, request row, L and last token after the last step (-1 if unknown), first draft (-1: none), drafts the
+        grammar took (-2: grammar terminated)."""
+        buf = self.__dict__.setdefault("_spec_glog", [0, []])
+        buf[0] += 1
+        at = {int(r): i for i, r in enumerate(prev_rows)} if states is not None else {}
+        for j, taken in logged:
+            r = int(req_rows[j])
+            st = states[at[r]] if r in at else (-1, -1)
+            d = chains[j][0] if chains[j] else -1
+            buf[1].append(f"{buf[0]}\t{r}\t{int(st[0])}\t{int(st[1])}\t{int(d)}\t{taken}\n")
+        if buf[0] % 64 == 0 and buf[1]:
+            with open(os.path.join(glog, f"glog_rank{self.tp_rank}.tsv"), "a") as f:
+                f.writelines(buf[1])
+            buf[1] = []
 
     def run_spec_step(self, req_rows, lengths, rope_deltas, req_to_token, alloc_lens, sampling_info=None,
                       no_drafts=None, grammar_barrier=None, seeds=None):

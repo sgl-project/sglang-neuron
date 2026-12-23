@@ -108,13 +108,21 @@ def grammar_lean() -> bool:
     return value == "1"
 
 
-def fill_chain(grammar, part, chain, vocab_size) -> None:
+def grammar_log_dir() -> str:
+    """QWEN3_VL_SPEC_GRAMMAR_LOG=<dir> (test, LEAN path only): each rank appends one row a step for each request it
+    fills (step, request row, state L, last token, first draft, how many drafts the grammar took) to
+    <dir>/glog_rank<r>.tsv; while <dir>/on exists."""
+    d = os.environ.get("QWEN3_VL_SPEC_GRAMMAR_LOG", "")
+    return d if d and os.path.exists(os.path.join(d, "on")) else ""
+
+
+def fill_chain(grammar, part, chain, vocab_size) -> int:
     """SGLang's traverse_tree over one request's draft chain (a tree whose node i + 1 is the only child of node i and
     holds draft ``chain[i]``), into ``part`` [len(chain) + 1, words] (rows that start all allowed): node 0 is the
     target's token, always taken; each draft is taken if its parent row allows it, then its row is filled unless the
     grammar terminated; the grammar rolls back one token a taken draft, deepest first, as the walk returns."""
     if grammar.is_terminated():
-        return
+        return -2
     grammar.fill_vocab_mask(part, 0)
     taken = 0
     for i, tok in enumerate(chain, start=1):
@@ -129,6 +137,7 @@ def fill_chain(grammar, part, chain, vocab_size) -> None:
         grammar.fill_vocab_mask(part, i)
     for _ in range(taken):
         grammar.rollback(1)
+    return taken
 
 
 def draft_dir() -> str:
