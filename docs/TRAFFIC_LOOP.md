@@ -4948,7 +4948,7 @@ step ms, and client tok/s a stream p50), and tool calls are not worse.
     EARLY_BIND candidate: **PASS**.
   - 0 accept failures on either decode. The only tracebacks are the row split's resource_tracker ones (9 and 11).
 - **Verdict: win on the step rate (chat +4.7%, tool calls +2.2%, exact).** Chat's client p50 gain (+4.2%) is
-  inside the control's wide client spread, so the chat half of the kill line is met on the rate only.** The setting lives in the job (QWEN3_VL_SPEC_K_ROWS=0, or no K_ROWS, with QWEN3_VL_SPEC_K=2).
-  The plugin's default is already 2 drafts in every bucket, so no plugin change.
-- Ledger rows c8377fab6566cacc (2 drafts) and d2a504c2dec45469 (3 drafts, compile failure). Scripts: /tmp/trf/joblogs/q3vl-draft2b-scripts (pod.yaml, prep.sh, srv.sh, bal.sh, run.sh,
-  more.sh, ab.sh, acc.py, pos.py, phase2.sh, tgrun.sh, stop1.sh). Logs: /tmp/trf/joblogs/q3vl-draft2b-logs.
+  inside the control's wide client spread, so the chat half of the kill line is met on the rate only.
+  The setting lives in the job (QWEN3_VL_SPEC_K_ROWS=0, or no K_ROWS, with QWEN3_VL_SPEC_K=2). The plugin's default is already 2 drafts in every bucket, so no plugin change.
+- Ledger rows c8377fab6566cacc (2 drafts) and d2a504c2dec45469 (3 drafts, compile failure).
+  Scripts: /tmp/trf/joblogs/q3vl-draft2b-scripts (pod.yaml, prep.sh, srv.sh, bal.sh, run.sh, more.sh, ab.sh, acc.py, pos.py, phase2.sh, tgrun.sh, stop1.sh). Logs: /tmp/trf/joblogs/q3vl-draft2b-logs.
