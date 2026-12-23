@@ -4403,3 +4403,134 @@ host-bound change needs a flag-off run on the candidate's own slot, under the sa
   processes). Scripts: /tmp/trf/joblogs/q3vl-toolhost-scripts (srv.sh, go.sh, off.sh, sw.sh, ab.sh, xr.py, seg.py,
   test_lean.py, mb.py). Logs and splits: /tmp/trf/joblogs/q3vl-toolhost-logs (splits.txt). Traces:
   /cache/toolhost/ht_* on node 72.
+
+### 2026-12-22: the 26-row verify attention's serial path by engine; the norm and QKV whole on each core (QWEN3_VL_MOE_ATTN_QKV_NOSHARD, +3.8% chat at 13 streams with LOWC_OMS=vector, merged default off)
+
+Setup: node ip-192-168-192-72, pod q3vl-att26, fork vision 51b9958 plus this branch. Split serving as in the tool-call
+section above: one prefill (cores 0-15), the control decode (16-31) and two candidate decodes (32-47, 48-63), each with
+its own balancer. Timed one arm at a time: control, candidate, second candidate, then the same again. Chat at 13
+streams is 196 requests, greedy.
+
+**Ideas already measured at 13 or 26 rows.** None was repeated here.
+- Attention:
+  - x load (NORM_DMA_MAX_ROWS), small loads off Sync (SMALL_ACT), QKV weights on Scalar (QKV_WQ), the mask iota
+    (IOTA_EARLY).
+  - The K read: cap, KDMA_CAP, KGAT split, page and PE transposes; pre-transposed K; bigger blocks; skipping unused
+    blocks.
+  - The residual add fused in (ATTN_RESID), NOSPLIT, BSHARD and its pad, the 13-row exchange.
+- Experts: slot skip, slot cap, runtime loops, MX and double-row fp8, two slots a matmul, OUT_BF16, OVSTEP, RESID,
+  QMAP, WSPLIT and RWQ.
+
+**Where the 70 us of attention go.** Serving profile from the section above (prof_chat1), layer 24, rank 0, both
+physical cores. Times are in us from the end of the experts' all-reduce.
+- 0-14.4: x lands at ~12 and the norm runs 12.2-14.4. Each core normalizes 13 of the 26 rows: nkilib's rmsnorm_tkg
+  splits the rows over the cores above 18 rows.
+- 14.4-26.9, the first gap. The norm's halves are traded with a sendrecv (rmsnorm_tkg.py:244), and the QKV matmul
+  (qkv_tkg.py:1631) waits for it.
+  - On core 0, the sendrecv's Sync trigger waits for the GpSimd queue's K gather-transposes (attention_tkg.py:2380):
+    19.8-25.2 us.
+  - Its GpSimd control sits behind the same gathers.
+  - So the QKV matmul starts at 26.9, against ~15 at 13 rows, where there is no split.
+- 28.8-33.9, the second gap: the QKV partial-sum sendrecv (qkv_tkg.py:1224) and its bf16 add (qkv_tkg.py:1231).
+- 34-38: q/k norm and RoPE. 38.9-43.2: QK. ~42-44: softmax. 48.2-53.2: PV, waiting for the V gather on GpSimd
+  (DMA_INDIRECT, 23.6-26.9 and later) and for the softmax exchange.
+- 54.6-63.5, the third gap. The expert kernel's prologue sits on GpSimd ahead of the attention's last exchange (the
+  sb2sb at 59.2-62.7).
+  - It is two overflow-buffer memsets of 2.3 us each (moe_lowc_bf16.py:624) and the routing iotas.
+  - On core 1, two Vector ops (moe_lowc_bf16.py:359 / 363) wait behind them until 62.
+  - The output projection starts at 63.5. The all-reduce trigger is at 68.4.
+- None of the refuted ideas addressed these gaps. QKV_WQ and SMALL_ACT moved loads that were not what held the QKV.
+
+**Where the 68 us of experts go** (same layer; nothing was tested on them in this run):
+- 0-12.2: the prologue. Residual add, norm, router, route slots; the first weight DMA is at 12.2.
+- 12.2-50.3: the weight stream on Sync (moe_lowc_bf16.py:140, 256 DMAs).
+- 15.6-60.4: the Tensor engine (gate/up :678, down :727).
+- 60.4-70.2: the tail. PSUM copies :903/904, the cross-core partial exchange, add :907, cast :886, store :890, then the
+  graph's model.py:278 and the barrier.
+- Ceiling ~31 us. The tail (~10 us against ~3) and the prologue (~12 against ~5) are the parts not yet tried at 26
+  rows.
+
+**Hypotheses and kill lines:**
+1. QWEN3_VL_MOE_ATTN_NORM_NOSHARD=1: the norm on all rows on each core (no row split, no exchange). Exact. Kill line:
+   chat +3% at 13 streams.
+2. QWEN3_VL_LOWC_OMS=vector (an existing knob): the overflow memsets on Vector, off GpSimd. Exact. Kill line: -3 us
+   a layer.
+3. QWEN3_VL_MOE_ATTN_QKV_NOSHARD=1: the norm and the QKV both whole on each core, so there is no exchange before QK.
+   nkilib's rmsnorm_tkg and qkv_tkg see one program. It costs the other half of the QKV matmuls and 1 MB of QKV
+   weights a core. Not byte-equal: one fp32 QKV sum instead of two bf16 partials. Kill line: chat +3% at 13 streams
+   over both controls, teacher-forced no worse than the control.
+
+**Microbench** (attn_verify_bench, one logical core, 4->8 layer slope, two passes, us a layer):
+- NORM_NOSHARD: 13x2 70.75 / 70.7 against 69.4 / 69.6; 8x3 56.3 against 56.1. sha256 identical at 1/4/8 layers. The
+  bench has no serving-style K prefetch, so the stall does not show.
+- QKV_NOSHARD: 13x2 63.75 / 63.95 against 69.4 / 69.6 (**-5.7**); 8x3 50.1 / 50.0 against 56.2 / 56.1 (-6.1).
+  Against the control at 1 layer, 13x2: max abs 3.7e-4, mean abs 5.6e-5, max |ref| 6.4e-2. That is the size of the
+  kernel's bf16 error against torch (3.1e-4 at 13x1).
+- OMS (moe bench, 26 rows wide, stack flags): vector 69.9 against 67.6 / 67.6, sha256 identical. scalar does not
+  build (fake-tensor RuntimeError).
+
+**Serving, first pair:** control vs NORM_NOSHARD vs NORM_NOSHARD + OMS=vector (exact).
+- Chat at 13 streams, tok/s a stream p50 (host step median, ms):
+  - control 184.9 / 182.4 (9.571 / 9.570);
+  - norm 183.5 / 182.6 (9.435 / 9.425, -1.5%);
+  - norm + OMS 182.4 / 185.0 (9.368 / 9.370, -2.1%).
+- Device profile of the norm + OMS arm: attention 62.8 us a layer, against 68.4 in prof_chat1. Experts 70.0.
+  - With the norm's exchange gone, the QKV exchange became the gate. Its trigger now waits on the K gather at
+    26.3-29.1, and the QKV result is held to ~36.
+  - The tail moved: the output projection at 51.0 against 54.3, the memsets on Vector at 1.2 us each.
+- **Both refuted** under their lines: step -1.5% / -2.1%, chat tok/s flat. Each was exact.
+
+**Serving, second pair:** control vs QKV_NOSHARD vs QKV_NOSHARD + OMS=vector. Profile pass first, then timed.
+
+| arm | chat 13 tok/s | step ms | chat 6 | chat 1 | tool 13 (step ms) |
+|---|---|---|---|---|---|
+| control | 181.9 / 182.0 | 9.569 / 9.574 | 228.8 / 230.2 | 382.0 / 382.3 | 117.2 / 120.1 (13.00 / 12.94) |
+| QKV_NOSHARD | 186.4 / 187.8 | 9.255 / 9.252 | 260.5 / 257.9 | 436.4 / 401.4 | 118.2 / 118.2 (12.65 / 12.67) |
+| + OMS=vector | **189.1 / 188.8** | **9.146 / 9.142** | 246.8 / 257.9 | 384.9 / 393.9 | 118.5 / 119.3 (12.57 / 12.56) |
+
+- Tokens a step at 13 streams, chat: 1.73 / 1.73 control, 1.71 / 1.74 and 1.71 / 1.72 for the candidates.
+- Tool calls run 1.50-1.51 tokens a step on both candidate slots against 1.53 / 1.55 on the control slot. Their greedy
+  outputs are longer there too (out 345-363 against 335). The exact candidates of the first pair show the same on
+  those slots, so this is the slot, not the change.
+- Device profile, rank 0, 26 rows, us a layer (attention / experts / the two all-reduces), and device step:
+  - control 69.0 / 70.2 / 15.3 + 14.9, 9.567 ms;
+  - QKV_NOSHARD 62.6 / 70.0 / 14.3 + 15.4, 9.219 ms;
+  - with OMS 60.2 / 70.5 / 14.4 + 14.8, 9.140 ms.
+- What moved, in us from the experts' all-reduce:
+  - the QKV is done at 17.7 instead of 23.9;
+  - QK starts at 18.8 instead of 29.6;
+  - PV is at 37-45 instead of 42-54;
+  - the output projection is at 46.5-55.6 instead of 54.9-64.4.
+- Teacher-forced top-1 of the 13 constrained answers. The teacher is the control's balancer; its one-token
+  /generate is answered by the plain prefill.
+  - control 0.9671 / 0.9665; QKV_NOSHARD 0.9658 / 0.9676; with OMS 0.9636 (one set).
+  - The OMS arm's attention numerics are the QKV arm's, and its expert change is exact. So 0.9636-0.9676 is the spread
+    of identical numerics, and the candidate's mean (0.9667) equals the control's (0.9668).
+- All 13 constrained answers complete with the right tool on every arm. 0 accept failures. The only tracebacks are
+  the row split's resource_tracker KeyError.
+- **Verdict:**
+  - QKV_NOSHARD + LOWC_OMS=vector **wins**: chat at 13 streams 182.0 -> 189.0 tok/s a stream (+3.8%, both runs over
+    the +3% line), step -4.5%, 6 streams +7-12%. Merged into vision default off.
+  - QKV_NOSHARD alone: +2.5% / +3.2%, step -3.3%. One run is under the line. It is kept as the stack's base.
+  - The 285 target needs a 6.2 ms step; this is 9.14.
+
+**What is left on the attention path, at 60 us a layer:**
+- With the QKV exchange gone, the V gather is the gate. It runs on GpSimd's software DGE after the K gather
+  (24.2-36.6 us, ~2.1 MB at ~170 GB/s), and PV waits for it.
+- Then the softmax/output exchange (sb2sb, 38.9-44.4, which waits for the other core) and the tail to the output
+  projection at 55.5 (a 13-row DMA_INDIRECT and a second sb2sb).
+- The V gather on a hardware queue would need one register-addressed DMA per page. The K version of that (KGAT=page)
+  was 152 against 83 us a layer, so it is closed by estimate.
+- What remains is a layout or allocation change: the KV cache laid out so one request's K and V for a core are one
+  contiguous run (one DMA each, ~11 us at 614 GB/s for both), or the V read on the second core's queue in parallel
+  with K. Neither is built.
+
+**Next for experts:**
+- The tail (~10 us) and the prologue (~12 us) are the movable parts.
+- Removing the tail's cross-core partial exchange, like T1_NOX at one row, would save ~3 us a layer (~1.5%) and is not
+  exact.
+
+Ledger rows: 8194dbb3c456c691 a43aed36bccf47da e8b18eb059b09867 ac28d8b7386c61d8 bccddedc6dfb7004 de9e6f7292aa6ee2 40ed2f7cc369b77b f23fbe768d7e6c0c. Scripts: /tmp/trf/joblogs/q3vl-att26-scripts (pod.yaml, prep.sh, srv.sh, go.sh / go2.sh,
+ab.sh, vb.sh, ana.sh, conv2.sh, pq_a26.py, pq_seg26.py, pq_ops.py, pq_dmaw.py, pq_pkt.py). Logs:
+/tmp/trf/joblogs/q3vl-att26-logs/d1222 (layer dumps, bench logs, run1_norm_ab.tgz, run2_qkv_ab.tgz,
+run2_profile_tables.tgz). Profiles: /cache/att26/prof_{ctl,cand,chk}.tar on node 72 (second pair).
