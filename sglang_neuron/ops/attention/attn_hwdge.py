@@ -659,8 +659,52 @@ def block_table_prep(table):
     p = torch.arange(128, device=table.device, dtype=torch.int64).view(1, 1, 128)
     signed = blk * R + j  # [B, 2, 128]
     spread = torch.where(signed < 0, p.expand_as(signed), signed)
-    # -> [core, {signed, spread}, 128, B]
-    return torch.stack([signed, spread], dim=2).permute(1, 2, 3, 0).to(torch.int32).contiguous()
+    planes = [signed, spread]
+    if vidx_pre_enabled():
+        planes.append(_vidx_snake(spread, n))
+    # -> [core, {signed, spread[, V gather index]}, 128, B]
+    return torch.stack(planes, dim=2).permute(1, 2, 3, 0).to(torch.int32).contiguous()
+
+
+def vidx_pre_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_VIDX_PRE=1 (with QWEN3_VL_MOE_ATTN_BLKPRE): the V gather's index table, in the column-major
+    ("snake") order its batched dma_copy reads, also comes from the host graph (a third plane of block_table_prep),
+    instead of attention_tkg's _rearrange_indices_for_batched_dma, an SBUF -> HBM copy and a DMA transpose back.
+    Why: in the 26-row verify serving profile those two DMAs wait on the K gather's completion (the transpose's
+    trigger on Sync waits for the GpSimd queue) and land ~23 us into the layer; the V gather (GpSimd, ~12 us for
+    ~2 MB) starts after them, at ~24, though GpSimd is free from ~19.5, and PV waits for V to ~36.6 while the softmax
+    is done at ~30.5. Exact: the same integers."""
+    return os.environ.get("QWEN3_VL_MOE_ATTN_VIDX_PRE", "0") == "1"
+
+
+def _vidx_group(B: int, blocks: int, cap: int = 128, batching_cap: int = 64) -> int:
+    """attention_tkg's V DMA batch size (_compute_dma_batch_params with one fold a row, the V-load cap 128) for B
+    rows of ``blocks`` pages of 128 tokens: block_len = 128 * blocks / 256 tokens a partition."""
+    bl = blocks // 2
+    for m in range(B, 0, -1):
+        if B % m == 0 and m <= batching_cap and m * bl <= cap:
+            return m
+    return 1
+
+
+def _vidx_snake(spread, blocks: int):
+    """spread [B, 2, 128] (core, partition) -> [B, 2, 128]: per core, _rearrange_indices_for_batched_dma of the
+    [128, B] spread table for group size N: out[q, r] = in[p, g * N + n], f = r * 128 + q, g = f // (128 N),
+    p = f % (128 N) // N, n = f % N."""
+    import torch
+
+    B = spread.shape[0]
+    N = _vidx_group(B, blocks)
+    q = torch.arange(128, device=spread.device, dtype=torch.int64).view(128, 1)
+    r = torch.arange(B, device=spread.device, dtype=torch.int64).view(1, B)
+    f = r * 128 + q
+    g, rem = f // (128 * N), f % (128 * N)
+    flat = ((rem // N) * B + g * N + rem % N).reshape(-1)  # index into in[p, col] flattened as p * B + col
+    out = []
+    for c in range(2):
+        t = spread[:, c, :].t().reshape(-1)  # [128 * B]: in[p, col] at p * B + col
+        out.append(t[flat].view(128, B).t())  # [B, 128]
+    return torch.stack(out, dim=1)
 
 
 @contextlib.contextmanager
@@ -672,6 +716,20 @@ def blk_prep(pre):
 
     mod = importlib.import_module("nkilib.core.attention.attention_tkg")
     orig = mod._load_and_reshape_active_blk_table
+    orig_rearr = mod._rearrange_indices_for_batched_dma
+    nplanes = pre.shape[1]
+    vidx = {}
+
+    def rearranged(active_blocks_sb_u32, total_columns, group_size, TC, sbm):
+        hit = vidx.get("tile") is not None and active_blocks_sb_u32 is vidx.get("src")
+        if hit and group_size == vidx["N"] and total_columns == pre.shape[-1]:
+            vidx["used"] = vidx.get("used", 0) + 1
+            print(f"KMM attention V gather index from the host (N={group_size}, columns={total_columns})",
+                  file=sys.stderr, flush=True)
+            return vidx["tile"]
+        print(f"KMM attention V gather index rearranged in the kernel (host N={vidx.get('N')}, N={group_size}, "
+              f"columns={total_columns}, host table {'yes' if hit else 'no'})", file=sys.stderr, flush=True)
+        return orig_rearr(active_blocks_sb_u32, total_columns, group_size, TC, sbm)
 
     def patched(active_blk_table, atp, sbm, bufs, btc, fa_ctx, additionally_emit_fold_major=False):
         B = pre.shape[-1]
@@ -689,24 +747,35 @@ def blk_prep(pre):
                         additionally_emit_fold_major=additionally_emit_fold_major)
         print(f"KMM attention block table from the host at bs={B} (R={R}, core {c})", file=sys.stderr, flush=True)
         atp.num_folds_per_batch = 1
-        flat = pre.reshape((4 * 128, B))
+        flat = pre.reshape((nplanes * 2 * 128, B))
         sb = sbm.alloc_stack((128, B), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=sb, src=flat[nl.ds(2 * c * 128, 128), :], dge_mode=nisa.dge_mode.hwdge,
+        nisa.dma_copy(dst=sb, src=flat[nl.ds(nplanes * c * 128, 128), :], dge_mode=nisa.dge_mode.hwdge,
                       engine=nisa.engine.sync)
         bufs.active_blocks_sb = sb
         if atp.use_dma_transpose or not atp.use_v_dma_skipping:
             sp = sbm.alloc_stack((128, B), dtype=nl.int32, buffer=nl.sbuf)
-            nisa.dma_copy(dst=sp, src=flat[nl.ds((2 * c + 1) * 128, 128), :], dge_mode=nisa.dge_mode.hwdge,
+            nisa.dma_copy(dst=sp, src=flat[nl.ds((nplanes * c + 1) * 128, 128), :], dge_mode=nisa.dge_mode.hwdge,
                           engine=nisa.engine.sync)
             u32 = sbm.alloc_stack((128, B), dtype=nl.uint32, buffer=nl.sbuf)
             nisa.tensor_copy(u32, sp, engine=nisa.vector_engine)
             bufs.active_blocks_sb_u32 = u32
+            if nplanes > 2:
+                # the V gather's snake-ordered index (QWEN3_VL_MOE_ATTN_VIDX_PRE), loaded with the tables above
+                vs = sbm.alloc_stack((128, B), dtype=nl.int32, buffer=nl.sbuf)
+                nisa.dma_copy(dst=vs, src=flat[nl.ds((nplanes * c + 2) * 128, 128), :],
+                              dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+                vu = sbm.alloc_stack((128, B), dtype=nl.uint32, buffer=nl.sbuf, align=32)
+                nisa.tensor_copy(vu, vs, engine=nisa.vector_engine)
+                vidx.update(tile=vu, src=u32, N=_vidx_group(B, active_blk_table.shape[-1]))
 
     mod._load_and_reshape_active_blk_table = patched
+    if nplanes > 2:
+        mod._rearrange_indices_for_batched_dma = rearranged
     try:
         yield
     finally:
         mod._load_and_reshape_active_blk_table = orig
+        mod._rearrange_indices_for_batched_dma = orig_rearr
 
 
 def small_loads_enabled() -> bool:
