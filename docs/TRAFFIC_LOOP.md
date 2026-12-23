@@ -4814,3 +4814,80 @@ Ledger rows: 8a61e0a468b4879a (TP8), c42bc2a1eeb0e8fc (LNC1 TP32), 3c89c0580c819
 /tmp/trf/joblogs/q3vl-layout-scripts (pod.yaml, prep16.sh, srv.sh, go16.sh the TP16 control; srv8.sh, go8.sh the TP8
 server; gon.sh, gonbf.sh the normal TP16 servers; pq_layer.py, pq_ht.py profile split). Logs:
 /tmp/trf/joblogs/q3vl-layout-logs/logs.tgz. Profiles: /cache/layout/prof_ctl7.tar and prof_tp8b.tar on node 72.
+
+### 2026-12-23: split decode's lower acceptance: the prefill sent no draft state; QWEN3_VL_SPEC_PD_EARLY_BIND (chat +8% at 13 streams, tool calls +3-5%, merged default off)
+
+Question: on the same chat requests at 7 streams, the split decode accepted 1.89 tokens a step against 2.06 on a normal
+server with the same stack. Why?
+
+**Cause, from the code, then a dump.** A PD prefill builds its NIXL KV manager, and asks the worker for its draft pool,
+before the model binds its caches (`_build_runtimes`, at the first warm-up). `Eagle3Draft.pd_pool()` then returns None,
+so the prefill registers 96 target entries and no draft ones. The decode registers its draft entries later, after its
+bind (114 entries). Upstream pairs entries by layer id, finds every prefill entry on the decode and sends only those, so
+nothing fails. The decode's draft K/V of every prompt row and the seeded pending row's feature are never written: they
+stay zero, or hold whatever the page's last request left there.
+- Test dump (QWEN3_VL_SPEC_PD_DUMP, rank 0, node 72): at each request's first decode step, the draft K/V at the
+  prompt's slots and the pending feature, against the prefill's after its forward.
+  - Normal server: K nonzero on every prompt row but the last (which the first step writes), feature nonzero.
+  - Split decode: 0 of 56 requests had any prompt row equal to the prefill's. The first 21 were all zeros; later ones
+    had 48-1232 rows of stale data from reused pages. The pending feature was zero every time. The prefill's own copy
+    was right.
+  - The prefill's log has no `pd_pool` line at all.
+- Acceptance by output position (MIX_USAGE per-chunk usage, pos.py), first requests after start (5 requests, 1
+  stream): tokens 1-10 1.11 a step split against 1.83 normal; tokens 151-400 2.00 against 2.28. In the 196-request
+  7-stream pass the gap is spread over the whole output (1.75 / 2.03 / 1.98 / 2.26 against 1.81 / 2.12 / 2.06 / 2.38
+  for tokens 1-10 / 11-50 / 51-150 / 151-400). The draft attends to the prompt for the whole answer, not only its first
+  tokens.
+
+**Hypothesis, set before the timed run:** with the draft entries registered, the decode's first-step draft state
+equals the prefill's, and split acceptance rises at 7 and 13 streams. Kill line: 7-stream chat acceptance at least 2.0
+tokens a step, and 13-stream chat not below the control's spread.
+
+**Fix: QWEN3_VL_SPEC_PD_EARLY_BIND=1** (plugin, default off). The worker binds the head's buffers when the PD transfer
+asks for them, and the model's later bind keeps them. Off: unchanged, but a split server that registers no draft
+entries now logs a warning. Needed on the prefill; harmless on the decode.
+- Check: with the flag the candidate prefill logs the early bind. The decode's dumped request had all 1231 prompt rows
+  and the pending feature equal to the prefill's.
+
+**Timed A/B, node 59** (node 72 hung mid-run; caches recompiled on 59). One pod, two split pairs: control on cores
+0-15 (prefill) + 16-31 (decode), candidate on 32-47 + 48-63, each with its own balancer and bootstrap port. Both run
+plugin vision c8b2c63 plus this branch's code. Stack: every winning opt-in of the job yaml except PREFILL_PACK, plus
+ROW_SPLIT=1, LEAN=1, QKV_NOSHARD=1 and LOWC_OMS=vector. The candidate adds the flag on both servers. Servers unpinned.
+One arm timed at a time, order control, candidate, control, candidate. Greedy closed loop; 196 requests at 13 streams,
+182 chat / 113 tool at 7. Tokens a step and step from the decode's rank-0 host trace; tok/s is client p50.
+
+| kind, streams | tokens a step, control | candidate | tok/s a stream, control | candidate | step ms |
+|---|---|---|---|---|---|
+| chat, 13 | 1.624 / 1.657 | 1.701 / 1.834 | 173.1 / 186.4 | 190.3 / 199.2 | 9.14 both |
+| chat, 7 | 2.111 / 1.941 | 2.037 / 1.957 | 243.9 / 229.2 | 224.3 / 222.4 | 8.85 both |
+| forced tool call, 13 | 1.503 / 1.520 | 1.554 / 1.568 | 125.6 / 126.8 | 129.8 / 130.9 | 11.95 / 11.97 |
+| forced tool call, 7 | 1.731 / 1.737 | 1.810 / 1.817 | 148.6 / 148.5 | 155.0 / 155.7 | 11.68 / 11.69 |
+
+- Chat at 13 streams: +7.8% tokens a step (both candidate passes above both control passes), +8.3% tok/s.
+- Tool calls: +3.2% at 13 streams and +4.6% at 7, in both pairs; tok/s +3.3% and +4.5%.
+- Chat at 7 streams: no gain. The candidate (2.037 / 1.957) lies inside the control's own spread (2.111 / 1.941). The
+  kill line of 2.0 is not met (mean 1.997), and the control also averaged above 2.0 on this node. The 7-stream gap
+  from the layout section is not resolved by this A/B. Greedy chat with ignore_eos runs on a few repeated prompts, so
+  one pass swings 8% at 7 streams.
+- By output position, chat at 13 streams, tokens 51-150 / 151-400: 1.69 / 1.84 and 1.76 / 2.00 against 1.60 / 1.70 and
+  1.62 / 1.80. Tokens 1-10 are flat (1.44 against 1.42-1.46).
+- First token unchanged (66-68 ms chat, 77-84 tool).
+
+Gates:
+- 13 streamed constrained answers on each arm's first pass: all complete with tool submit_report.
+- The 13 non-streamed constrained answers with token ids, twice on each arm. The candidate's two runs were
+  token-identical. The control's were not, because its draft read stale pages. The control hit the 800-token cap 3 times
+  and then once; the candidate never did (longest 560).
+- Teacher-forced on a plain normal server (vision c8b2c63, job defaults): candidate 4534/4696 = 96.55% of tokens
+  are the teacher's argmax (both runs), control 5637/5837 = 96.57% and 4689/4867 = 96.34%. Inside the control's
+  spread: **PASS**.
+- 0 accept failures; the only tracebacks are the row split's resource_tracker ones (10 and 11).
+
+Verdict: **cause found and fixed.** Chat at 13 streams goes 180 -> 195 tok/s a stream (mean of two passes); tool calls
+gain +3-5%. The 7-stream chat kill line is not met (inside noise), so this is a 13-stream and tool-call win, not the
+closing of the 7-stream gap. Merged default off (vision 416be55).
+
+Logs: /tmp/trf/joblogs/q3vl-pdaccept-logs (run_all.log, ab_c1/k1/c2/k2.log, the diag runs from node 72); scripts:
+/tmp/trf/joblogs/q3vl-pdaccept-scripts (pod.yaml, srv2.sh, bal2.sh, run_all.sh, compile.sh, teach.sh, pos.py,
+rows.py, zstat.py, cmpdump.py).
+- Ledger rows 707433d99fef8797 (cause) and 9cb2071393fe1aaf (A/B).
