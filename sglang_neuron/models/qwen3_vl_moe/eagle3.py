@@ -89,6 +89,18 @@ def grammar_row_split_check() -> bool:
 GRAMMAR_LEAN_ENV = "QWEN3_VL_SPEC_GRAMMAR_LEAN"
 
 
+# QWEN3_VL_SPEC_PD_EARLY_BIND=1 (default off): split serving binds the head's draft buffers when SGLang's PD transfer
+# registers them (the worker's primary_draft_kv_pool), if the model has not bound them yet, and a later bind keeps them.
+# A PD prefill registers its KV with NIXL before its runtimes are built (and the model binds its caches there), so
+# without it the prefill registers no draft entries: the decode's draft K/V of the prompt and the pending row's feature
+# stay zero (or a page's last request's), while upstream pairs the target's entries by layer id and sends those alone.
+PD_EARLY_BIND_ENV = "QWEN3_VL_SPEC_PD_EARLY_BIND"
+
+
+def pd_early_bind() -> bool:
+    return os.environ.get(PD_EARLY_BIND_ENV, "0") == "1"
+
+
 def grammar_lean() -> bool:
     value = os.environ.get(GRAMMAR_LEAN_ENV, "0")
     if value.startswith("switch:"):
@@ -266,6 +278,9 @@ class Eagle3Draft(nn.Module):
 
     def bind(self, k_like: torch.Tensor) -> None:
         """Allocate the draft K/V like a target layer's cache, and the carry."""
+        if (self.k_cache is not None and pd_early_bind() and tuple(self.k_cache.shape[:3]) == tuple(k_like.shape[:3])
+                and self.k_cache.device == k_like.device):
+            return  # QWEN3_VL_SPEC_PD_EARLY_BIND: bound when the PD transfer registered them; keep those buffers
         self.page = int(k_like.shape[2])
         shape = (k_like.shape[0], 1, self.page, self.d)
         self.k_cache = torch.zeros(shape, dtype=k_like.dtype, device=k_like.device)
@@ -289,7 +304,16 @@ class Eagle3Draft(nn.Module):
     def pd_pool(self):
         """The draft entries SGLang's PD transfer registers after the target's (None on an aggregated server)."""
         if self.carry_slots is None:
+            if pd_role() in ("prefill", "decode"):
+                logger.warning("%s under split serving: the draft buffers are not bound yet, so the PD transfer "
+                               "registers none and the decode's draft state of each prompt is not sent (%s=1 binds "
+                               "them here)", DRAFT_ENV, PD_EARLY_BIND_ENV)
             return None
+        if os.environ.get("QWEN3_VL_SPEC_PD_DUMP"):
+            from sglang_neuron.backend.device_io import device_address
+
+            logger.info("[eagle3 dump] pd_pool: K at %#x, carry_slots at %#x", device_address(self.k_cache),
+                        device_address(self.carry_slots))
         return DraftPagePool([self.k_cache, self.v_cache] + [self.carry_slots[c] for c in range(self.carry_slots.shape[0])])
 
     def slot_features(self, slots):

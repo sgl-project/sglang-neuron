@@ -201,7 +201,17 @@ def worker_class():
         @property
         def primary_draft_kv_pool(self):
             # split serving: the head's draft K/V and its last-row features, sent with the target's KV pages
-            return self.model.spec_draft.pd_pool()
+            from sglang_neuron.models.qwen3_vl_moe import eagle3
+
+            draft = self.model.spec_draft
+            if draft.k_cache is None and eagle3.pd_early_bind() and eagle3.pd_role() in ("prefill", "decode"):
+                # a PD prefill registers its KV before the model binds its caches: bind the head's buffers now (the
+                # model's later bind keeps them), as the model's bind_kv_cache would
+                pool = self._target_worker.model_runner.token_to_kv_pool
+                draft.bind(pool.get_kv_buffer(self.model.start_layer)[0])
+                logger.info("%s: the draft buffers bound for the PD transfer (%s=1)", ALGORITHM,
+                            eagle3.PD_EARLY_BIND_ENV)
+            return draft.pd_pool()
 
         def init_attention_backends(self):
             return None
@@ -245,6 +255,8 @@ def worker_class():
                 eagle3.PREFILLED.add(int(req.kv.req_pool_idx))
                 self.held[int(req.kv.req_pool_idx)] = req.rid
             result = self._target_worker.forward_batch_generation(batch)
+            if os.environ.get("QWEN3_VL_SPEC_PD_DUMP"):
+                self._dump_prefill(batch)
             result.next_draft_input = placeholder_draft_input(len(batch.reqs))
             result.new_seq_lens = batch.seq_lens
             return result
@@ -295,6 +307,8 @@ def worker_class():
                         # its first step here: the prefill's token and the prompt's last slot (position n - 2)
                         seeds.append((int(req.output_ids[-1]), int(req_to_token[row][n - 2])))
                         self.held[row] = req.rid
+            if os.environ.get("QWEN3_VL_SPEC_PD_DUMP"):
+                self._dump_first_steps(batch, rows, req_to_token, seeds)
             t1 = time.perf_counter()
             si = getattr(batch, "sampling_info", None)
             if si is not None:
@@ -320,6 +334,77 @@ def worker_class():
             clock.last_exit = t3
             clock.done()
             return res
+
+        def _dump_prefill(self, batch):
+            """(test) QWEN3_VL_SPEC_PD_DUMP on a prefill: rank 0 saves the draft K/V at a finished prompt's slots and
+            the feature at its last slot (carry_slots on a split prefill, else none), as prefill_<rid>.pt."""
+            import torch.distributed as dist
+
+            from sglang_neuron.backend.device_io import device_address
+
+            if dist.is_initialized() and dist.get_rank() != 0:
+                return
+            done = self.__dict__.setdefault("_dumped_prefill", set())
+            dr = self.model.spec_draft
+            req_to_token = self.req_to_token_pool.req_to_token
+            for req, start, n in zip(batch.reqs, batch.prefix_lens, batch.extend_lens):
+                P = len(req.origin_input_ids)
+                if len(done) >= int(os.environ.get("QWEN3_VL_SPEC_PD_DUMP_N", "4")) or int(start) + int(n) < P:
+                    continue
+                done.add(req.rid)
+                slots = req_to_token[int(req.kv.req_pool_idx)][:P].to("cpu", torch.int64)
+                d = dr.d
+                k = dr.k_cache.to("cpu").reshape(-1, d).index_select(0, slots)
+                v = dr.v_cache.to("cpu").reshape(-1, d).index_select(0, slots)
+                feat = None
+                if dr.carry_slots is not None:
+                    C = dr.carry_slots.shape[0]
+                    feat = dr.carry_slots.to("cpu").view(C, -1, d)[:, int(slots[-1])].reshape(-1)
+                path = os.path.join(os.environ["QWEN3_VL_SPEC_PD_DUMP"], f"prefill_{req.rid}.pt")
+                torch.save({"rid": req.rid, "prompt": list(req.origin_input_ids), "out": [], "k": k, "v": v,
+                            "feat": feat, "split": True}, path)
+                logger.info("[eagle3 dump] prefill %s: prompt %d, K at %#x, carry_slots at %s -> %s", req.rid, P,
+                            device_address(dr.k_cache),
+                            None if dr.carry_slots is None else hex(device_address(dr.carry_slots)), path)
+
+        def _dump_first_steps(self, batch, rows, req_to_token, seeds):
+            """(test) QWEN3_VL_SPEC_PD_DUMP=<dir>: rank 0 saves, before a request's first decode step here, the draft
+            state that step reads: the draft K/V at the prompt's P slots and the pending row's feature (a normal
+            server's carry row, a split decode's sent feature at the prompt's last slot). Up to
+            QWEN3_VL_SPEC_PD_DUMP_N requests (default 4), each as <rid>.pt."""
+            import torch.distributed as dist
+
+            from sglang_neuron.models.qwen3_vl_moe import eagle3
+
+            if dist.is_initialized() and dist.get_rank() != 0:
+                return
+            done = self.__dict__.setdefault("_dumped", set())
+            limit = int(os.environ.get("QWEN3_VL_SPEC_PD_DUMP_N", "4"))
+            dr = self.model.spec_draft
+            for i, (req, row) in enumerate(zip(batch.reqs, rows)):
+                if len(done) >= limit or req.rid in done:
+                    continue
+                first = (seeds[i] is not None) if seeds is not None else (row in eagle3.PREFILLED)
+                if not first:
+                    continue
+                done.add(req.rid)
+                P = len(req.origin_input_ids)
+                slots = req_to_token[row][:P].to(torch.int64)
+                d = dr.d
+                k = dr.k_cache.to("cpu").reshape(-1, d).index_select(0, slots)
+                v = dr.v_cache.to("cpu").reshape(-1, d).index_select(0, slots)
+                if seeds is not None:
+                    C = dr.carry_slots.shape[0]
+                    feat = dr.carry_slots.to("cpu").view(C, -1, d)[:, int(slots[-1])].reshape(-1)
+                else:
+                    feat = dr.carry.to("cpu")[row]
+                path = os.path.join(os.environ["QWEN3_VL_SPEC_PD_DUMP"], f"{req.rid}.pt")
+                torch.save({"rid": req.rid, "prompt": list(req.origin_input_ids), "out": list(req.output_ids),
+                            "k": k, "v": v, "feat": feat, "split": seeds is not None}, path)
+                from sglang_neuron.backend.device_io import device_address
+
+                logger.info("[eagle3 dump] %s: prompt %d, output so far %s, K at %#x -> %s", req.rid, P,
+                            req.output_ids[-1:], device_address(dr.k_cache), path)
 
     _WORKER["cls"] = NeuronEagle3Worker
     return NeuronEagle3Worker
