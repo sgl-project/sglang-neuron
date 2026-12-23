@@ -1068,6 +1068,9 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         if counts[rows] < eagle3.LATE_MASK_WARM:
             counts[rows] += 1
             return None
+        if counts[rows] == eagle3.LATE_MASK_WARM:
+            counts[rows] += 1
+            eagle3.late_mask_gc()  # QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_GC, once a shape leaves its warm-up
         return got
 
     def _late_mask_write(self, ring, md, bucket: int, n: int, k: int) -> None:
@@ -1159,15 +1162,17 @@ class Qwen3VLRuntime(NeuronModelRuntime):
                 safe, (t_launched - t_pre) * 1e3, (t_start - t_pre) * 1e3, (t_seen - t_pre) * 1e3,
                 (t_barrier - t_seen) * 1e3, (t_fill - t_barrier) * 1e3, (t_written - t_fill) * 1e3,
                 ", ".join(gcs) or "none")
-        if st["steps"] % 2000 == 0 and self.tp_rank == 0:
+        if st["steps"] % 2000 == 0:
             import numpy as np
 
             o = np.asarray(st["offsets"])
+            st["offsets"] = []
+            if self.tp_rank != 0:
+                return redo
             logging.getLogger(__name__).info(
                 "[eagle3] late mask: %d steps, %d redone (%d with this rank late); write offset p50 %.2f p99 %.2f "
                 "p99.9 %.2f max %.2f ms", st["steps"], st["redo"], st["own"], np.percentile(o, 50),
                 np.percentile(o, 99), np.percentile(o, 99.9), o.max())
-            st["offsets"] = []
         return redo
 
     def _late_mask_redo(self, res, kwargs, md, bucket: int, n: int, k: int, ctrl, req_rows, dev):
@@ -1231,7 +1236,8 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             seen[1] += 1
             if seen[1] <= 20 or seen[1] % 100 == 0 or eagle3.grammar_late_mask_check():
                 logging.getLogger(__name__).warning("[eagle3] late mask: step %d sampled the poison token in %d "
-                                                    "rows (%d late steps)", seen[0], bad, seen[1])
+                                                    "rows (%d late steps): WRONG TOKENS reached the result",
+                                                    seen[0], bad, seen[1])
         if seen[0] % 2000 == 0 and self.tp_rank == 0:
             logging.getLogger(__name__).info("[eagle3] late mask: %d late of %d steps", seen[1], seen[0])
 

@@ -149,6 +149,26 @@ def gc_passes() -> list:
     return list(_GC["passes"])
 
 
+def late_mask_gc() -> None:
+    """QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_GC (default unset: nothing): ``freeze`` moves every object alive now out of
+    the collector's generations (gc.freeze), so later passes scan only new objects; ``a,b,c`` sets the collector's
+    thresholds (gc.set_threshold); ``freeze,a,b,c`` both. Called once each time a mask shape leaves its warm-up."""
+    import gc
+
+    raw = os.environ.get("QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_GC", "").strip()
+    if not raw:
+        return
+    parts = [p for p in raw.split(",") if p]
+    if parts and parts[0] == "freeze":
+        gc.collect()
+        gc.freeze()
+        parts = parts[1:]
+    if parts:
+        gc.set_threshold(*(int(p) for p in parts))
+    logger.info("[eagle3] late mask gc %s: frozen %d objects, thresholds %s", raw, gc.get_freeze_count(),
+                gc.get_threshold())
+
+
 def grammar_late_mask() -> bool:
     return os.environ.get(GRAMMAR_LATE_MASK_ENV, "0") in ("1", "check")
 
