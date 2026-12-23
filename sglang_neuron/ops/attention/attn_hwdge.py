@@ -817,8 +817,76 @@ def iota_early():
         print(f"KMM attention mask iota early: {dict(used)}", file=sys.stderr, flush=True)
 
 
+def norm_noshard_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_NORM_NOSHARD=1: the decode attention's input RMSNorm runs on all rows on each core of the
+    LNC2 pair, instead of nkilib's BxS split (rmsnorm_tkg shards rows over the two cores above SHARDING_THRESHOLD = 18
+    rows and trades the halves with a sendrecv).
+    Why: in the 26-row speculative verify profile (13 requests x 2 rows) that sendrecv is the first cross-core exchange
+    of the kernel, and the QKV matmul waits for it. Its GpSimd control and its Sync trigger sit behind the K
+    gather-transposes in those engines' queues, so it lands ~11 us after the norm (norm done ~14.4 us into the layer,
+    QKV matmul at ~26.9). At 13 rows (no split) the QKV matmul starts right after the norm. Exact: each row's norm is
+    the same instructions on the same data, done on both cores instead of one."""
+    return os.environ.get("QWEN3_VL_MOE_ATTN_NORM_NOSHARD", "0") == "1"
+
+
+@contextlib.contextmanager
+def norm_no_row_shard():
+    import importlib
+
+    mod = importlib.import_module("nkilib.core.subkernels.rmsnorm_tkg")
+    orig = mod.SHARDING_THRESHOLD
+    mod.SHARDING_THRESHOLD = 1 << 30
+    try:
+        yield
+    finally:
+        mod.SHARDING_THRESHOLD = orig
+        print(f"KMM attention input norm on all rows on each core (rmsnorm_tkg threshold {orig} -> off)",
+              file=sys.stderr, flush=True)
+
+
+def qkv_noshard_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_QKV_NOSHARD=1: the decode attention's input RMSNorm and QKV projection run whole on each core
+    of the LNC2 pair (nkilib's rmsnorm_tkg and qkv_tkg see one program), instead of the norm's row split and the QKV's
+    split of the H contraction, whose partial sums the cores trade with a sendrecv and add in bf16.
+    Why: in the 26-row speculative verify profile both sendrecvs sit on the QKV path, and each one's trigger waits on
+    Sync for the K gather-transposes queued on GpSimd: with QWEN3_VL_MOE_ATTN_NORM_NOSHARD the norm's exchange goes,
+    and the QKV exchange then holds the QKV result from ~22 to ~36 us into the layer (QK at ~30). Costs each core the
+    other half of the QKV matmuls (~1 us) and of the QKV weight read (1 MB). Not byte-equal: the QKV sum is one fp32
+    accumulation rounded once, not two bf16 partials added in bf16."""
+    return os.environ.get("QWEN3_VL_MOE_ATTN_QKV_NOSHARD", "0") == "1"
+
+
+@contextlib.contextmanager
+def qkv_no_shard():
+    import importlib
+
+    mods = [importlib.import_module(n) for n in ("nkilib.core.qkv.qkv_tkg", "nkilib.core.subkernels.rmsnorm_tkg")]
+    saved = [(m, m.get_verified_program_sharding_info) for m in mods]
+    calls = collections.Counter()
+
+    def one_program(orig, tag):
+        def info(*args, **kwargs):
+            r = orig(*args, **kwargs)
+            calls[f"{tag} lnc {r[1]} -> 1"] += 1
+            return (r[0], 1, 0)
+        return info
+
+    for m, orig in saved:
+        m.get_verified_program_sharding_info = one_program(orig, m.__name__.rsplit(".", 1)[-1])
+    try:
+        yield
+    finally:
+        for m, orig in saved:
+            m.get_verified_program_sharding_info = orig
+        print(f"KMM attention norm + QKV whole on each core: {dict(calls)}", file=sys.stderr, flush=True)
+
+
 def maybe():
     stack = contextlib.ExitStack()
+    if qkv_noshard_enabled():
+        stack.enter_context(qkv_no_shard())
+    if norm_noshard_enabled():
+        stack.enter_context(norm_no_row_shard())
     if iota_early_enabled():
         stack.enter_context(iota_early())
     if pe_k_transpose_enabled():
