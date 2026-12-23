@@ -4952,3 +4952,27 @@ step ms, and client tok/s a stream p50), and tool calls are not worse.
   The setting lives in the job (QWEN3_VL_SPEC_K_ROWS=0, or no K_ROWS, with QWEN3_VL_SPEC_K=2). The plugin's default is already 2 drafts in every bucket, so no plugin change.
 - Ledger rows c8377fab6566cacc (2 drafts) and d2a504c2dec45469 (3 drafts, compile failure).
   Scripts: /tmp/trf/joblogs/q3vl-draft2b-scripts (pod.yaml, prep.sh, srv.sh, bal.sh, run.sh, more.sh, ab.sh, acc.py, pos.py, phase2.sh, tgrun.sh, stop1.sh). Logs: /tmp/trf/joblogs/q3vl-draft2b-logs.
+
+### 2026-12-23: why tool calls decode slower than chat at 13 streams; 3 drafts closed by estimate
+
+Same split servers, best stack plus QWEN3_VL_SPEC_PD_EARLY_BIND=1, two passes each, alternating. Chat 1.67 / 1.73 tokens a
+step at 9.07 ms (about 187 tok/s a stream); tool calls 1.55 / 1.56 at 11.89 ms (about 131).
+
+- Tool step 11.89 ms = device 9.18 (layers 7.86, tail 1.31 with the sampler about 0.65) + exposed launch and completion
+  0.65 + host path 2.14 (device done to the ranks meeting 0.77: grammar advance 0.10, draft setup 0.12, slowest rank's
+  fill about 0.2, the rest waiting for it; mask upload 0.27; submit 0.79 and the spread across ranks). Sum 11.97 ms.
+  Chat's step is device-bound, so its host time stays hidden.
+- Of the gap, step time is about three quarters (host path 55%, launch 17%, device +0.11 ms 3%) and acceptance one
+  quarter. Acceptance is the draft model, not the grammar: the grammar refused a draft on 1.5% of steps; the target
+  matched 57% of allowed drafts against about 70% on chat (argument text 86% of steps at 55%, keys 84%, structure 65%).
+- Ceilings (estimates): argument text at chat's acceptance +9%; host path floor about 1.4 ms with today's launch order,
+  near 0 if the mask is written after launch; grammar refusals at most +0.5%.
+- Next lever: queue each grammar step behind the previous one and write the mask into its device buffer after launch,
+  before the sampler reads it about 7.9 ms into the step: about 169 tok/s, +30% (estimate). A microtest decides it.
+- Test-only draft log on fork branch q3vl-toolsplit (801852f, default off, not merged; step 11.88 vs 11.90 ms).
+  Ledger row ae00d1855038eefc. Logs and scripts: /tmp/trf/joblogs/q3vl-toolsplit-{logs,scripts}.
+
+3 drafts closed by estimate from the 2-draft run (the second draft accepted 0.656 of the time after the first on chat,
+0.450 on tool calls, costing 1.94 / 1.63 ms): chat 2.44 tokens a step at about 13.0 ms = 187.7 tok/s against 193.8
+with 2 drafts; tool calls 126.1 against 133.1. Chat would need the third draft accepted 80% of the time at no more than
+1.45 ms. The NCC_IGCA108 compile error is not worth fixing for speed. Ledger row abde1a57c59c42e5.
