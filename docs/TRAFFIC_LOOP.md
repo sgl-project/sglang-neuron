@@ -4680,3 +4680,52 @@ Ledger rows: a92e55fc9c806772 62fde8d8fd306836 2d31b8cde5454143 b60575f95684c6cc
 9f266731ab4a356b df60fb35281097d1. Scripts: /tmp/trf/joblogs/q3vl-moe26-scripts (pod.yaml, runb.sh, moebench.py,
 wave1-8.sh, profb.sh, pq_moe.py, pq_bench.py, prep.sh, srv.sh, go.sh, ana.sh). Logs:
 /tmp/trf/joblogs/q3vl-moe26-logs (logs.tgz, eo_L24.txt). Profiles: /cache/moe26/prof_{ctl,cand}.tar on node 72.
+
+### 2026-12-23: five main weight buffers in the 26-row verify expert layer, served (QWEN3_VL_LOWC_NBUF=5): refuted
+
+Setup: node ip-192-168-192-72, pod q3vl-moe5buf, fork vision 2c035e3 for both arms. Split serving: one prefill (cores
+0-15), control decode (16-31) and candidate decode (32-47), each with its own balancer. Both on the best stack without
+PREFILL_PACK, with ROW_SPLIT, LEAN, QKV_NOSHARD and LOWC_OMS=vector (no VIDX_PRE). The candidate adds only
+QWEN3_VL_LOWC_NBUF=5; the flag already existed (default 4), so no code change. Timed one arm at a time: control,
+candidate, control, candidate. Kill line, set before the run: step at least 2% shorter and chat at 13 streams above
+both controls.
+
+**The flag changes the compiled graph.** Both decodes started from copies of one cache. Each compiled 10 new NEFFs,
+and none of the candidate's 10 match the control's. The candidate's profile also carries the current kernel's line
+numbers, so it did not reuse a cached default-NBUF graph.
+
+**Serving, 13 streams, greedy** (tok/s a stream, host step ms; first / second pass):
+
+| arm | chat | chat step | tool calls | tool step |
+|---|---|---|---|---|
+| control | 192.9 / 183.1 | 9.148 / 9.144 | 128.9 / 130.7 | 11.928 / 11.936 |
+| NBUF=5 | 191.9 / 191.5 | 9.114 / 9.114 | 131.9 / 132.3 | 11.367 / 11.356 |
+
+- Chat step -0.4%, and chat is below the first control: refuted on both parts of the line.
+- Tool calls: the step drops 4.8% on both passes, but tokens a step fall from 1.54-1.56 to 1.51, so tok/s gains only
+  1.2-2.3%. The profile was taken on chat only, so this tool-call step drop is not explained here.
+
+**Rank-0 profile of the expert layer** (chat at 13 streams, 26 verify rows):
+- Expert median 69.8 us on the control against 70.6 on the candidate; layer 24 69.2 against 69.5.
+- Weight bytes a core rise from 11.59 to 14.22 MB. The first fill of every main buffer is loaded with no routing
+  check, so the fifth buffer adds 8 slots that always load. Serving's real routing leaves many of them unused (the
+  bench assumed ~39 slots a core).
+- Sync's last weight issue moves about 1 us earlier (50.8 / 51.5 -> 49.7 / 50.4 us on the two cores). The extra
+  bytes keep the DMA busy longer, so the Tensor end does not move (60.0 / 58.7 -> 59.7 / 60.3).
+- Attention median 60.2 -> 58.5 us (not caused by this flag; attention varies from run to run).
+
+**Gate.**
+- All 13 constrained answers complete with tool submit_report on both arms, with 0 accept failures. The only
+  tracebacks are the row split's resource_tracker ones.
+- Byte-equal can't be tested in serving: the control's 13 answers match its own rerun on only 1 of 13, and the text
+  answers on 3 of 4. The candidate matches the control on 1 of 13 and 0 of 4.
+- Teacher-forced top-1 against the control server: control 0.9685 / 0.9638, candidate 0.9647 / 0.9602, inside the
+  control's own spread. The bench's byte-equality (26, 13 and 16 rows) is still the evidence that the change is exact.
+
+**Verdict.** NBUF=5 is **refuted** in serving and stays default 4. It wins in the microbench because the bench routes
+~39 slots a core. In serving, the fifth buffer's unconditional first fill adds dead bytes, which use up the issue time
+it saves. Still open: why the tool-call step drops 4.8% (it needs a tool-call profile).
+
+Ledger row: e1d48dda9276a0cb. Scripts: /tmp/trf/joblogs/q3vl-moe5buf-scripts (pod.yaml, prep.sh, srv.sh, go.sh,
+cachediff.sh, ab.sh, ana.sh). Logs: /tmp/trf/joblogs/q3vl-moe5buf-logs/logs.tgz. Profiles: /cache/moe5buf/prof_{ctl,cand}.tar
+on node 72.
