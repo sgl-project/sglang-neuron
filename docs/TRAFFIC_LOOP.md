@@ -5051,6 +5051,8 @@ Ledger rows 0ba924429e594842 (bench), 62100e34bc790f11 (serving), b7086762e08e41
 
 ### 2026-12-24: fused verify sampler at 39 rows (SGLANG_NEURON_SAMPLER_FUSED, merged default off, vision d2746a3)
 
+- Not yet with SGLANG_NEURON_SAMPLER=topk_topp plus the device grammar: the split decode crashed on forced tool calls above 1 stream (NRT 1006, indirect memcopy out of bound), twice, in the end-to-end run on node 59. The gate above ran the greedy sampler only. Fix pending, behind the same flag.
+
 The 39-row verify sampler took 0.92 ms of the 13-stream step: the random-noise hash over the vocabulary shard ~310 us
 (with its log), the first max 63 us, the two exact top-256 passes ~270 us, waits ~77 us, the rest ~110 us. Hash, log and
 max scale with rows (277 us at 26 rows, 366 us at 39). Estimated ceilings: hash ~15 us (about 4.4 M integer ops a rank
