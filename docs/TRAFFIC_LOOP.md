@@ -4976,3 +4976,28 @@ step at 9.07 ms (about 187 tok/s a stream); tool calls 1.55 / 1.56 at 11.89 ms (
 0.450 on tool calls, costing 1.94 / 1.63 ms): chat 2.44 tokens a step at about 13.0 ms = 187.7 tok/s against 193.8
 with 2 drafts; tool calls 126.1 against 133.1. Chat would need the third draft accepted 80% of the time at no more than
 1.45 ms. The NCC_IGCA108 compile error is not worth fixing for speed. Ledger row abde1a57c59c42e5.
+
+### 2026-12-23: grammar mask written after launch (QWEN3_VL_SPEC_GRAMMAR_LATE_MASK, merged default off, vision b5fe962)
+
+The tool-call breakdown above put 2.79 ms of the 11.89 ms step in the host path and the exposed launch. With the flag,
+a speculative grammar step launches at its forward, behind the step in flight, on a poisoned mask buffer (only the
+unused token 151935 allowed). The host writes the filled mask after launch, while the step runs.
+
+- Microtest first (/tmp/trf/joblogs/q3vl-latemask-logs/microtest.txt): a host write into a buffer the next graph reads
+  lands while the previous graph runs, or as late as 97% into the reading graph. It returns in 0.07-0.1 ms without
+  waiting for the queue. This is not the refuted program switch: there is one graph and no fence.
+- Late writes: each rank times its write against the earliest its step could start, and one all-reduce agrees. A late
+  step is redone after it finishes, with its mask uploaded first; its tokens never reach SGLang. The safe offsets are
+  2.5 / 4.5 / 5.5 ms for 1 / 6-8 / 16-row buckets (1-stream steps read the mask from about 4.1 ms). Each shape's
+  first 64 steps take the usual path. At 13 streams about 25 steps in 10,000 are late, all redone. Cause: grammar
+  fills of 5-85 ms when requests join a batch, plus rare slow submits and writes. Not Python GC (no collection in any
+  of 184 late windows).
+- Forced tool calls, control -> flag, tok/s a stream: 13 streams 128.8 / 128.2 / 127.9 -> 162.3 / 162.2 / 161.1
+  (+26%), step 14.1 -> 11.2 ms at the same 1.80 tokens a step; 6 streams 154.7 -> 203.6 (+32%); 1 stream
+  243.4 -> 329.4 (+35%).
+- Chat 13 streams 188.7 / 189.6 / 186.8 against 188.5 / 190.4 / 189.6, with the same 11.07 ms step.
+- Gate: the 13 constrained answers' token ids equal the control's and the 2-draft run's. With forced 0 / 3 / 5 ms
+  late writes (6,000 steps redone): ids equal, 0 poison tokens, 0 wrong-token warnings. Teacher-forced on the plain
+  teacher server: control 4534/4696, flag 4534/4696.
+
+Logs: /tmp/trf/joblogs/q3vl-latemask2-logs/logs.tgz; scripts: /tmp/trf/joblogs/q3vl-latemask2-scripts.
