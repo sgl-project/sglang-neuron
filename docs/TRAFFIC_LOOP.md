@@ -5165,3 +5165,11 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - All-reduce on partial results: closed by estimate (each extra all-reduce ~12 us fixed against ~8 us of exit over its ceiling; all-reducing both cores' partials instead of the exchange doubles the bytes, about +35 us a layer).
 - Router small ops on an idle engine: probably small; the pre-TRIM profile shows a dependency chain of ~10 ops at 0.4-0.7 us, not a busy engine; the visible pieces are two 1.28 us Scalar activation-table loads (exp, silu), and silu-from-exp is already refuted.
 - Exit levers to check in the next profile: the cross-core exchange sends 256 KB of fp32, and with C2BD only 28 of 128 rows of the second chunk's 64-partition half carry data (about 128 KB could be cut exactly); the four store copies share one queue and could be split.
+
+### 2026-12-24: fused-sampler late-off failures: no NaN in serving; not reproduced on b3c7849
+
+- Correction to the db72bd8 entry: serving never produced NaN scores. A per-step hook reading back the first verify row's logprob and tokens for every row, padding included, saw no NaN, no infinite logprob and no bad token over 7,000 steps (late off, fused on) and 6,000 steps (late on, fused on); 0 errors and all tool-call JSON valid at 1/6/13 streams. NaN was only the microbench input found to trigger the same out-of-range index.
+- A debug build returning each fused kernel's raw answer next to the non-fused one, late off with fused on: 115,578 real rows over 6,000 steps matched exactly, never out of range, 0 errors (13-stream step 14.4 ms from the debug work).
+- The late-off failures (91-94 of 107 requests at 13 streams) were on 54c2f4d and do not reproduce on b3c7849, which also has the newer MoE commits. Cause unknown (the MoE change, or a timing-dependent kernel fault); next run: the debug build on 54c2f4d. db72bd8 stays as a guard.
+- Latent: with NaN logits, other rows can pick forbidden tokens in both sampler paths (microbench only; never seen in serving).
+- Repeat numbers, fused on: late on 13 streams step 10.23 ms, ~180 tok/s; 6 streams 8.66 ms; late off 13 streams 13.52 ms, ~137 tok/s.
