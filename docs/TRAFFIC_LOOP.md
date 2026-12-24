@@ -5094,3 +5094,10 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - Serving gate, split prefill + decode on node 72, late mask on, sampled forced tool calls: 0 errors at 1/6/13 streams, 270/270 valid tool-call JSON, chat at 13 streams 107 requests 0 errors, 0 out-of-bound notices on both servers, fused on and off. Late-mask redos 45-66 per 6,000 steps.
 - 13-stream decode step, fused on vs off: tool calls 10.11-10.14 vs 10.51-10.54 ms; chat 10.04 vs 10.46 ms. Tool calls 181 vs 174 tok/s per stream. First fused-on runs had p99 stalls of about 9 s (hypothesis: lazy compiles on a fresh decode server); the rerun was clean.
 - Not yet measured: tool calls with late mask on vs off on the fixed code (node 72 rebooted at 12:56 UTC during that compile). The earlier +26-35% late-mask gain was measured with the bug present and stands only after that rerun.
+
+### 2026-12-24: tool-call draft acceptance by token class; grammar-side draft levers closed by estimate
+
+- Source: the older grammar draft log, 196 forced calls at 13 streams, first draft only. Free-form argument text is 86% of steps and accepts 55%; keys 84%, structure 65%, closing quotes 67%, literals 33%. Misses are mostly synonyms (" report" vs " quarterly"), so the loss is the draft model on argument text, not the grammar.
+- Masking the drafts with the grammar: the grammar refused a first draft on only 1.5% of steps, at most +0.03 to +0.045 tokens a step. Closed under the +0.1 line.
+- Grammar-forced token as the draft: the test tool is not strict, so only the fixed begin and end tags have one allowed token (about 15 of ~400), and those drafts are already accepted. Nothing beyond the refused steps. Closed.
+- The one lever left on tool calls: argument-text acceptance from 55% to chat's ~70%, about +9% tok/s (estimate), which needs a draft head trained on tool-call outputs.
