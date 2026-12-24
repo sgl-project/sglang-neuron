@@ -123,6 +123,12 @@ FP8_MAX = 448.0
 # gate/up matmuls and the weight stream stay as at T <= 16 (per chunk), the down matmuls double. T <= 16 is unchanged.
 WIDE = os.environ.get("QWEN3_VL_LOWC_WIDE", "0") == "1"
 WIDE_MAX = 2 * CW
+# QWEN3_VL_LOWC_C2FIRST=1 (read at trace time; default off; the wide layout only, T > 32): the experts any row past
+# the first chunk (rows 32 ..) picked take the first compacted positions (then the rest, each group in expert-id
+# order), so the second chunk's rows reach only this core's first ceil(min(E, 8 (T - 32)) / nc) slots (28 at 39 rows)
+# and the second chunk's gate/up, h and down run only on the tiles holding those slots (4 of 8 tiles at 39 rows), with
+# no runtime control flow. The fp32 down sums take the slots in another order, so not byte-identical to the default.
+C2FIRST = os.environ.get("QWEN3_VL_LOWC_C2FIRST", "0") == "1"
 # QWEN3_VL_LOWC_DYN=1 (read at trace time; default off): the tiles past the first fill of the main buffers (first slot
 # >= NRAW: the main tiles whose unused slots' loads are skipped, and every overflow tile) compute only when this core
 # has a routed expert in their first slot (0/1-trip nl.fori_loop on a flag row made from the slot matrix: the released
@@ -350,9 +356,16 @@ def rstd_rows(x_sb, T, H, eps, col=False):
     return (r_sb, rstd) if col else r_sb
 
 
-def route_consts(T, E, NS, nc, s, wide=False):
-    """Routing / compaction constants (no inputs: scheduled off the critical path)."""
+def route_consts(T, E, NS, nc, s, wide=False, r2=None):
+    """Routing / compaction constants (no inputs: scheduled off the critical path). r2 (QWEN3_VL_LOWC_C2FIRST): the
+    first row of the second chunk (a 0/1 row selector and an all-ones [E, E] for the count of its experts)."""
     c = {}
+    if r2 is not None:
+        c["onesT2"] = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.memset(c["onesT2"], 0.0)
+        nisa.memset(c["onesT2"][r2:T], 1.0)
+        c["onesEE"] = nl.ndarray((E, E), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.memset(c["onesEE"], 1.0)
     i = nl.ndarray((1, E), dtype=nl.int32, buffer=nl.sbuf)
     nisa.iota(i, pattern=[[1, E]], offset=0, channel_multiplier=0)
     c["nud"] = nl.ndarray((1, E), dtype=nl.bfloat16, buffer=nl.sbuf)  # -e * 2^-22: ties go to the lower id
@@ -400,9 +413,30 @@ def route_slots(lg, c, T, E, NS, aff_scale=None, lg_scale=None, chunks=None):
     act = nl.ndarray((E, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=act, data=ps_cnt, op0=nl.greater, operand0=0.0)
     ps_pos = nl.ndarray((E, 1), dtype=nl.float32, buffer=nl.psum)
-    nisa.nc_matmul(ps_pos, c["tri"], act)
+    if "onesT2" in c:
+        # QWEN3_VL_LOWC_C2FIRST: act2 = experts a second-chunk row picked, first (prefix over act2); the others after
+        # them (n2 + prefix over act - act2). Integer counts in fp32: exact.
+        ps_c2 = nl.ndarray((E, 1), dtype=nl.float32, buffer=nl.psum)
+        nisa.nc_matmul(ps_c2, msk, c["onesT2"])
+        act2 = nl.ndarray((E, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=act2, data=ps_c2, op0=nl.greater, operand0=0.0)
+        act1 = nl.ndarray((E, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=act1, data1=act, data2=act2, op=nl.subtract)
+        ps_p2 = nl.ndarray((E, 1), dtype=nl.float32, buffer=nl.psum)
+        nisa.nc_matmul(ps_p2, c["tri"], act2)
+        nisa.nc_matmul(ps_pos, c["tri"], act1, accumulate=False)  # q = prefix over act1 + n2
+        nisa.nc_matmul(ps_pos, c["onesEE"], act2, accumulate=True)
+        q = nl.ndarray((E, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=q, src=ps_pos)
+        dq = nl.ndarray((E, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=dq, data1=ps_p2, data2=q, op=nl.subtract)
+        pos = nl.ndarray((E, 1), dtype=nl.float32, buffer=nl.sbuf)  # act2 ? p2 : q
+        nisa.tensor_scalar(dst=pos, data=dq, op0=nl.multiply, operand0=act2, op1=nl.add, operand1=q)
+    else:
+        nisa.nc_matmul(ps_pos, c["tri"], act)
+        pos = ps_pos
     msl = nl.ndarray((E, NS), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_scalar(dst=msl, data=c["kk"], op0=nl.equal, operand0=ps_pos, op1=nl.multiply, operand1=act)
+    nisa.tensor_scalar(dst=msl, data=c["kk"], op0=nl.equal, operand0=pos, op1=nl.multiply, operand1=act)
     c["msl"] = msl
     # ids: sum_l msl[l, j] * [l, l - E] + [0, E]
     ps_id = nl.ndarray((2, NS), dtype=nl.float32, buffer=nl.psum)
@@ -525,7 +559,13 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     rw = nl.ndarray((P, H1, E), dtype=router_w.dtype, buffer=nl.sbuf)  # rw[p, h1] = router_w[h1 * 128 + p]
     nisa.dma_copy(dst=rw, src=router_w.ap(pattern=[[E, P], [P * E, H1], [1, E]], offset=0),
                   dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
-    cs = route_consts(T, E, NS, nc, s, wide=WD)
+    # QWEN3_VL_LOWC_C2FIRST: the second chunk's experts first; its rows only on this core's first C2S slots
+    C2S = -(-min(E, TOPK * (T - CW)) // nc) if (WD and C2FIRST and NCH == 2) else None
+    if C2S is not None and C2S >= capacity(T, E, nc):
+        C2S = None
+    cs = route_consts(T, E, NS, nc, s, wide=WD, r2=CW if C2S is not None else None)
+    if WD and C2FIRST:
+        print(f"MOE_LOWC trace: T={T} c2first second-chunk slots {C2S} of {capacity(T, E, nc)}", file=sys.stderr, flush=True)
     if COL:
         # every expert's scale row (partition = expert), and the constants that spread the slots' rows (no inputs)
         NS4U = -(-max(k0 + ns for k0, ns in main + ovf) // CT)  # slot columns of a column tile, up to the worst case
@@ -670,7 +710,10 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     # Slot k of a tile sits in PE column tile c = k % 4 (column j = k // 4): gate/up accumulates every H tile into
     # partitions 32c .. 32c + 2T (the tokens twice), the four column tiles side by side, so the elementwise ops run on
     # all 128 partitions (four slots at once) and nothing is summed across partitions.
-    def gate_up(wb, ns, ps):
+    def chunks_at(k0):  # the chunks a tile from slot k0 runs (QWEN3_VL_LOWC_C2FIRST: chunk 1 only on slots < C2S)
+        return chunks if (C2S is None or k0 < C2S) else chunks[:1]
+
+    def gate_up(wb, ns, ps, k0=0):
         if DR:
             # H tiles 2i, 2i + 1 in one matmul (rows W apart in a slot's packed row, a multiple of 32), no column
             # tiling: column tile c's stationary is zero outside columns 32c .. 32c + 2T, so its slots land on
@@ -684,7 +727,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
                                    perf_mode=nisa.matmul_perf_mode.double_row, accumulate=(i > 0 or c > 0))
             return
         if WD:
-            for ch, (t0, tc) in enumerate(chunks):
+            for ch, (t0, tc) in enumerate(chunks_at(k0)):
                 for h1 in range(H1):
                     for c in range(min(CT, ns)):
                         nj = len(range(c, ns, CT))
@@ -703,7 +746,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     def down_wide(wb, k0, ns, ps, pt):
         nj = -(-ns // CT)
         NS4A = NS // CT
-        for ch, (t0, tc) in enumerate(chunks):
+        for ch, (t0, tc) in enumerate(chunks_at(k0)):
             o = ch * TJ * W
             sg = nl.ndarray((P, nj, I), dtype=nl.float32, buffer=nl.sbuf)
             gate = ps.ap(pattern=[[NCH * TJ * W, P], [W, nj], [1, I]], offset=o)
@@ -810,8 +853,8 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
             issue(bufs[(t + NBUF - 1) % NBUF], *main[t + NBUF - 1], split=bool(WSPLIT))
 
     def gu_at(i):
-        nb, _, nns = tile(i)
-        gate_up(nb, nns, ps_g[i % 2])
+        nb, nk0, nns = tile(i)
+        gate_up(nb, nns, ps_g[i % 2], nk0)
 
     def dn_at(i):
         kind, t = order[i]
@@ -820,7 +863,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         if kind == "o" and t + NOB < len(ovf):
             issue(obufs[t % NOB], *ovf[t + NOB], qmap=_OQ)
 
-    gate_up(tile(0)[0], tile(0)[2], ps_g[0])
+    gate_up(tile(0)[0], tile(0)[2], ps_g[0], tile(0)[1])
     if not DY:
         for i in range(len(order)):
             pre(i)
