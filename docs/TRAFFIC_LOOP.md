@@ -5001,3 +5001,22 @@ unused token 151935 allowed). The host writes the filled mask after launch, whil
   teacher server: control 4534/4696, flag 4534/4696.
 
 Logs: /tmp/trf/joblogs/q3vl-latemask2-logs/logs.tgz; scripts: /tmp/trf/joblogs/q3vl-latemask2-scripts.
+
+### 2026-12-24: 13-stream chat step with 2 drafts (39 rows) re-profiled; wider expert chunk and prefill draft setting refuted
+
+Best stack plus QWEN3_VL_SPEC_GRAMMAR_LATE_MASK, split serving, node 59 (tables: /tmp/trf/joblogs/q3vl-prof39-logs/tables.md).
+Step 11.075 ms, device-bound (device 11.04 ms): attention 2.77 (57.8 us a layer), experts 4.80 (99.9 us), all-reduces
+1.46, tail 1.88 (LM head 0.16, verify sampler 0.92, draft 0.80), head and layer spread 0.13, host gap 0.03. Same-stack
+1 draft (26 rows): 9.14 ms, experts 3.37, sampler 0.64, draft 0.50. From 26 to 39 rows experts grow +1.43 ms; the wide
+layout runs 32 + 7 row chunks, so every expert matmul runs twice. Ceilings (estimates): attention ~25 us a layer,
+experts ~30 us, all-reduce ~10 us each, tail ~0.5 ms; floor ~4.2 ms. 285 tok/s at 2.24 tokens a step needs <= 7.86 ms.
+Ledger 0872a43bfdd3a49f.
+
+- One 39-row pass in the expert kernel: refuted (ledger 0ed0d679b3faef0e). Legal tile widths are 32, 64 and 128; the
+  four 32-column tiles already run side by side, so 39 rows take two tiles a slot either way. PE bench at 39 rows:
+  6.24 us a tile today, 64-wide 6.07, 128-wide 12.04 (bf16 the same); outputs byte-identical. Real kernel 96.85 us a
+  layer at 39 rows, of which PE work is only ~34 us. Next lever there: each slot computes only its routed rows (new kernel).
+- Prefill at 2 drafts in every bucket against K_ROWS=8 / K_WIDE=1: refuted. Chat 13 streams tokens a step A 2.166 /
+  2.184 / 2.310, B 2.084 / 2.142 / 2.192, step 11.07 ms in every pass; tool calls flat (~161 tok/s). Fresh prompts move
+  acceptance 0.08-0.14 tokens a step pass to pass, which covers the earlier 2.07-2.20 against 2.23-2.25. 13 constrained
+  answers identical. Logs /tmp/trf/joblogs/q3vl-pfdraft-logs.
