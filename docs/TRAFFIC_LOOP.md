@@ -5021,7 +5021,7 @@ Ledger 0872a43bfdd3a49f.
   acceptance 0.08-0.14 tokens a step pass to pass, which covers the earlier 2.07-2.20 against 2.23-2.25. 13 constrained
   answers identical. Logs /tmp/trf/joblogs/q3vl-pfdraft-logs.
 
-### 2026-12-24: 39-row expert layer, second chunk's experts first (QWEN3_VL_LOWC_C2FIRST, merged default off, vision 908062a)
+### 2026-12-24: 39-row expert layer, second chunk's experts first (QWEN3_VL_LOWC_C2FIRST, merged default off, vision 1172fcd)
 
 The 39-row expert layer (96.9 us; PE work ~34 us) split by engine against 26 rows: Tensor busy 70 against 40 us, 29 of
 them with no other engine running; down matmuls 25 against 15 us, gate/up 18 against 10.5. The tile plan gives each
