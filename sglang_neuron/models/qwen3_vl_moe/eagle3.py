@@ -616,7 +616,12 @@ class Eagle3Execution(nn.Module):
         pending = dr.carry.index_select(0, rows)
         if dr.carry_slots is not None:
             # a seeded request's pending row: its prefill's last feature, sent with its KV pages
-            sent = dr.slot_features(ctrl[:, 1 + STATE_COLUMNS].clamp(min=0))
+            at = ctrl[:, 1 + STATE_COLUMNS]
+            if grammar_late_mask():
+                # a late-mask redo's control holds a fresh row's state, whose first draft (a token id, past the slots)
+                # sits in this column: read slot 0 for every row that is not seeded
+                at = torch.where(seed.view(B), at, torch.zeros_like(at))
+            sent = dr.slot_features(at.clamp(min=0))
             pending = torch.where(seed, sent, pending)
         hid = torch.cat([pending.view(B, 1, H), feat], 1).reshape(-1, H)
         emb_ids = torch.cat([input_ids.to(torch.int64).view(B, 1), t], 1).reshape(-1)
