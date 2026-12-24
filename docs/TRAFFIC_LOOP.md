@@ -5074,3 +5074,14 @@ fused kernels (shard score + first max in one NKI kernel; pool filter and pick i
   against control over all 4+4 splits median 0.0010, max 0.0030.
 
 Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
+
+### 2026-12-24: end to end, shipping defaults (OLD) vs every merged opt-in (NEW), one replica, node 59
+
+- NEW = 2 drafts, early bind, row split, lean, QKV no-shard + OMS, late mask, C2FIRST; the fused sampler was on for the prefill and off for the decode (it crashed the decode, see the root cause above). Sampler topk_topp, TOOL_ARGS_WS=1, device grammar. Two passes per arm; scripts and logs from the q3vl-e2efull job (ab.sh, summ.py, mix_replay.py).
+- Tok/s per stream p50, OLD -> NEW, at 1 / 6 / 13 streams: chat 367-418 -> 391-463, 242-251 -> 251-252, 193-194 -> 198-203; image 389-391 -> 406-408, 241-246 -> 250-254, 188 -> 209; forced tool calls 210-214 -> 325-333, 146-149 -> 201-203, 125-127 -> 170.
+- First token p50 unchanged: chat 66-69 ms, image 80-97, tool calls 77-89.
+- Moderation end to end p50/p90, OLD -> NEW: 1 stream 108/113-119 -> 101-106/107 ms; 6 streams 257-274/347-355 -> 195/213; 13 streams 391-399/452 -> 382/444.
+- 13-stream decode step, OLD -> NEW: chat 9.15 ms at 1.75 tokens a step -> 10.49 ms at 2.06-2.18; image 9.15 -> 10.48 at 2.21; tool calls 11.97 at 1.50 -> 10.55 at 1.80. The 10.49 ms chat step is the 10.13 ms of the step tests plus about 0.35 ms from the fused sampler being off on the decode.
+- Mixed replay at 1.955 req/s, p50 OLD -> NEW: chat 214-219 -> 277 tok/s (end to end 1.9 -> 1.5 s), image 212 -> 250, tool calls 152 -> 206 (2.4 -> 1.8 s), moderation 106 -> 100-108 ms, 0 errors. The mean in flight at that rate is 3.1 (OLD) and 2.5 (NEW), not the profile's 6; a rate that gives 6 in flight was not run.
+- Gate: the image answer is identical on all runs. The 13 constrained answers are identical 13/13 on NEW across restarts, fused on or off. OLD matches itself only 1/13 between runs: without early bind its draft reads stale pages.
+- Caveat: the NEW decode logged out-of-bound reads only in tool-call windows (16 lines per event; tool runs 0-48 lines, replay 352-1120). This is the late-mask redo bug, so NEW tool-call numbers are not valid until the fix is re-measured. Chat, image and moderation windows logged none.
