@@ -415,6 +415,11 @@ def _fused_tempered_first_max(logits, rank, vocabulary_size, temperatures, row_k
     inverse = torch.where(sampled, 1.0 / torch.where(sampled, temperature, torch.ones_like(temperature)),
                           torch.ones_like(temperature))
     value, local_id = sampling_fused.fused_first_max(logits, rank, row_keys, inverse, sampled)
+    # a row without a maximum (NaN scores): the kernel's index is not a column; take _first_max's answer for it,
+    # (NaN, the last column), so the gather below stays in the shard and the merge sees what the XLA ops send
+    ok = (local_id >= 0) & (local_id < width) & ~torch.isnan(value)
+    local_id = torch.where(ok, local_id, torch.full_like(local_id, width - 1))
+    value = torch.where(ok, value, torch.full_like(value, float("nan")))
     return logits, sampled, inverse, value, local_id
 
 
@@ -526,6 +531,11 @@ def _filtered_pick(per_rank, vocabulary_size, sampled, inverse, scale, row_keys,
 
         pool_token, pool_raw = sampling_fused.fused_pool_pick(vals, pool_tokens, inverse, global_tempered_lse,
                                                               filters, row_keys)
+        # a row whose draw has no maximum (NaN scores): _max_smallest_id's answer, the last vocabulary id
+        ok = (pool_token >= 0) & (pool_token < vocabulary_size)
+        last = torch.full_like(pool_token, float(vocabulary_size - 1))
+        pool_token = torch.where(ok, pool_token, last)
+        pool_raw = torch.where(ok, pool_raw, vals.masked_fill(pool_tokens != last, float("-inf")).amax(-1, keepdim=True))
         top_k, top_p, min_p = filters[:, 0:1], filters[:, 1:2], filters[:, 2:3]
     else:
         probs = torch.exp(vals * inverse - global_tempered_lse)
