@@ -89,6 +89,94 @@ def grammar_row_split_check() -> bool:
 GRAMMAR_LEAN_ENV = "QWEN3_VL_SPEC_GRAMMAR_LEAN"
 
 
+# QWEN3_VL_SPEC_GRAMMAR_LATE_MASK=1 (default 0; with LEAN and ROW_SPLIT, on the device): a grammar step launches at
+# its forward, queued behind the step in flight as a plain decode's, on a mask buffer holding a poison mask (only the
+# unused token LATE_MASK_POISON allowed in every row); after SGLang's grammar barrier the host fills the mask as before
+# and writes it straight into that buffer (device_io.LateWriteRing) while the step runs: the sampler reads it about
+# 1.3 ms before the step's end. A write that lands after the read leaves the poison, so the row's target is the poison
+# token; the next step's state readback finds it as a request's last token and counts the step late (a warning).
+# ``check`` (a test): also reads each written buffer back, which must equal the host's mask, and checks that no live
+# grammar row allows the poison token. QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_DELAY_MS (a test): sleep before each write
+# (``file:<path>``: the milliseconds read from the file at every step).
+GRAMMAR_LATE_MASK_ENV = "QWEN3_VL_SPEC_GRAMMAR_LATE_MASK"
+LATE_MASK_WARM = 64  # a mask shape's first grammar steps on the usual path
+LATE_MASK_POISON = 151935  # the last id of Qwen3-VL's padded vocabulary: no tokenizer token, so no grammar allows it
+
+
+# QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_SAFE_MS="<bucket>:<ms>,...": the latest a mask write may end after its step could
+# have started on the device, per decode bucket (the sampler's earliest read, measured by the delay scans, less a margin)
+LATE_MASK_SAFE_ENV = "QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_SAFE_MS"
+LATE_MASK_SAFE_DEFAULT = "1:2.5,8:4.5,16:5.5"
+
+
+def late_mask_safe_ms(bucket: int) -> float:
+    table = _late_mask_safe_table(os.environ.get(LATE_MASK_SAFE_ENV, LATE_MASK_SAFE_DEFAULT))
+    fits = [b for b in table if b >= bucket]
+    return table[min(fits)] if fits else min(table.values())
+
+
+_SAFE_CACHE: dict = {}
+
+
+def _late_mask_safe_table(raw: str) -> dict:
+    got = _SAFE_CACHE.get(raw)
+    if got is None:
+        got = _SAFE_CACHE[raw] = {int(b): float(ms) for b, ms in (p.split(":") for p in raw.split(",") if p)}
+    return got
+
+
+_GC = {"passes": None, "start": None}
+
+
+def gc_passes() -> list:
+    """(start, end, generation) of the process's recent GC passes (perf_counter seconds), recorded from the first call
+    on (gc.callbacks)."""
+    import collections
+    import gc
+    import time
+
+    if _GC["passes"] is None:
+        _GC["passes"] = collections.deque(maxlen=64)
+
+        def note(phase, info):
+            if phase == "start":
+                _GC["start"] = time.perf_counter()
+            elif _GC["start"] is not None:
+                _GC["passes"].append((_GC["start"], time.perf_counter(), info.get("generation", -1)))
+                _GC["start"] = None
+
+        gc.callbacks.append(note)
+    return list(_GC["passes"])
+
+
+def late_mask_gc() -> None:
+    """QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_GC (default unset: nothing): ``freeze`` moves every object alive now out of
+    the collector's generations (gc.freeze), so later passes scan only new objects; ``a,b,c`` sets the collector's
+    thresholds (gc.set_threshold); ``freeze,a,b,c`` both. Called once each time a mask shape leaves its warm-up."""
+    import gc
+
+    raw = os.environ.get("QWEN3_VL_SPEC_GRAMMAR_LATE_MASK_GC", "").strip()
+    if not raw:
+        return
+    parts = [p for p in raw.split(",") if p]
+    if parts and parts[0] == "freeze":
+        gc.collect()
+        gc.freeze()
+        parts = parts[1:]
+    if parts:
+        gc.set_threshold(*(int(p) for p in parts))
+    logger.info("[eagle3] late mask gc %s: frozen %d objects, thresholds %s", raw, gc.get_freeze_count(),
+                gc.get_threshold())
+
+
+def grammar_late_mask() -> bool:
+    return os.environ.get(GRAMMAR_LATE_MASK_ENV, "0") in ("1", "check")
+
+
+def grammar_late_mask_check() -> bool:
+    return os.environ.get(GRAMMAR_LATE_MASK_ENV, "0") == "check"
+
+
 # QWEN3_VL_SPEC_PD_EARLY_BIND=1 (default off): split serving binds the head's draft buffers when SGLang's PD transfer
 # registers them (the worker's primary_draft_kv_pool), if the model has not bound them yet, and a later bind keeps them.
 # A PD prefill registers its KV with NIXL before its runtimes are built (and the model binds its caches there), so
@@ -108,13 +196,21 @@ def grammar_lean() -> bool:
     return value == "1"
 
 
-def fill_chain(grammar, part, chain, vocab_size) -> None:
+def grammar_log_dir() -> str:
+    """QWEN3_VL_SPEC_GRAMMAR_LOG=<dir> (test, LEAN path only): each rank appends one row a step for each request it
+    fills (step, request row, state L, last token, first draft, how many drafts the grammar took) to
+    <dir>/glog_rank<r>.tsv; while <dir>/on exists."""
+    d = os.environ.get("QWEN3_VL_SPEC_GRAMMAR_LOG", "")
+    return d if d and os.path.exists(os.path.join(d, "on")) else ""
+
+
+def fill_chain(grammar, part, chain, vocab_size) -> int:
     """SGLang's traverse_tree over one request's draft chain (a tree whose node i + 1 is the only child of node i and
     holds draft ``chain[i]``), into ``part`` [len(chain) + 1, words] (rows that start all allowed): node 0 is the
     target's token, always taken; each draft is taken if its parent row allows it, then its row is filled unless the
     grammar terminated; the grammar rolls back one token a taken draft, deepest first, as the walk returns."""
     if grammar.is_terminated():
-        return
+        return -2
     grammar.fill_vocab_mask(part, 0)
     taken = 0
     for i, tok in enumerate(chain, start=1):
@@ -129,6 +225,7 @@ def fill_chain(grammar, part, chain, vocab_size) -> None:
         grammar.fill_vocab_mask(part, i)
     for _ in range(taken):
         grammar.rollback(1)
+    return taken
 
 
 def draft_dir() -> str:

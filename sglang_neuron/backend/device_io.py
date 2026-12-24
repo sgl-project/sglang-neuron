@@ -230,6 +230,108 @@ class UploadRing:
         self.current = None
 
 
+class LateWriteRing:
+    """Fixed device tensors a graph reads late in its run, written by the host after the graph was launched.
+
+    ``reserve(poison)`` takes the next buffer, waits on the host for the last graph that read it (``used`` records it)
+    and writes ``poison`` into it; the caller launches the graph on it; ``write(host)`` then writes the real values
+    straight into the buffer's runtime tensor (``nrt_tensor_write``: synchronous, outside torch-neuronx's streams, so
+    it does not queue behind the graphs in flight). The graph reads whichever bytes are there when it reaches its read;
+    the poison lets its output show a late write."""
+
+    def __init__(self, shape, dtype, dev, size: int = 4):
+        import torch
+        import torch_neuronx
+
+        self.shape, self.dtype = tuple(shape), dtype
+        self.slots = [torch.zeros(self.shape, dtype=dtype, device=dev) for _ in range(size)]
+        torch_neuronx.synchronize()  # bound before the first direct write
+        self.events = [None] * size
+        self.next = 0
+        self.current = None
+
+    def reserve(self, poison):
+        i = self.next
+        self.next = (i + 1) % len(self.slots)
+        if self.events[i] is not None:
+            self.events[i].synchronize()
+            self.events[i] = None
+        self._io(self.slots[i], poison, write=True)
+        self.current = i
+        return self.slots[i]
+
+    def write(self, host) -> None:
+        self._io(self.slots[self.current], host, write=True)
+
+    def read(self):
+        """(test) the current buffer's bytes on the device, read straight from its runtime tensor"""
+        import torch
+
+        out = torch.empty(self.shape, dtype=self.dtype)
+        self._io(self.slots[self.current], out, write=False)
+        return out
+
+    def used(self) -> None:
+        """Right after the graph that reads the current buffer was launched."""
+        dev = self.slots[self.current].device
+        self.events[self.current] = _default(dev.index if dev.index is not None else 0).record_event()
+
+    def _io(self, dst, host, write: bool) -> None:
+        import ctypes
+
+        import torch_neuronx
+
+        if tuple(host.shape) != self.shape or host.dtype != self.dtype or not host.is_contiguous():
+            raise ValueError(f"late-write ring of {self.shape} {self.dtype} given {tuple(host.shape)} {host.dtype}")
+        lib, get = _libnrt()
+        handle = get(torch_neuronx._C._get_nrt_tensor_capsule(dst), b"nrt_tensor_t")
+        call = lib.nrt_tensor_write if write else lib.nrt_tensor_read
+        status = call(handle, ctypes.c_void_p(host.data_ptr()), dst.storage_offset() * dst.element_size(),
+                      dst.numel() * dst.element_size())
+        if status != 0:
+            raise RuntimeError(f"nrt_tensor_{'write' if write else 'read'} of a {self.shape} late-write buffer "
+                               f"failed: NRT status {status}")
+
+
+def read_tensor(tensor):
+    """A device tensor's bytes on the host, read straight from its runtime tensor (``nrt_tensor_read``; contiguous).
+    The caller knows no graph that writes it is running."""
+    import ctypes
+
+    import torch
+    import torch_neuronx
+
+    if not tensor.is_contiguous():
+        raise ValueError(f"read_tensor of a non-contiguous {tuple(tensor.shape)} tensor")
+    out = torch.empty(tensor.shape, dtype=tensor.dtype)
+    lib, get = _libnrt()
+    handle = get(torch_neuronx._C._get_nrt_tensor_capsule(tensor), b"nrt_tensor_t")
+    status = lib.nrt_tensor_read(handle, ctypes.c_void_p(out.data_ptr()), tensor.storage_offset() * tensor.element_size(),
+                                 out.numel() * out.element_size())
+    if status != 0:
+        raise RuntimeError(f"nrt_tensor_read of a {tuple(tensor.shape)} tensor failed: NRT status {status}")
+    return out
+
+
+def write_row(tensor, row: int, host) -> None:
+    """Write ``host`` into row ``row`` of a contiguous device tensor, straight into its runtime tensor
+    (``nrt_tensor_write``). The caller knows no graph that reads or writes it is running."""
+    import ctypes
+
+    import torch_neuronx
+
+    host = host.to(tensor.dtype).contiguous()
+    width = tensor[0].numel() * tensor.element_size()
+    if not tensor.is_contiguous() or host.numel() * host.element_size() != width:
+        raise ValueError(f"write_row of {tuple(host.shape)} into a {tuple(tensor.shape)} tensor")
+    lib, get = _libnrt()
+    handle = get(torch_neuronx._C._get_nrt_tensor_capsule(tensor), b"nrt_tensor_t")
+    status = lib.nrt_tensor_write(handle, ctypes.c_void_p(host.data_ptr()),
+                                  tensor.storage_offset() * tensor.element_size() + row * width, width)
+    if status != 0:
+        raise RuntimeError(f"nrt_tensor_write of row {row} of a {tuple(tensor.shape)} tensor failed: NRT status {status}")
+
+
 MAX_INFLIGHT = "SGLANG_NEURON_MAX_INFLIGHT_LAUNCHES"
 
 
@@ -488,6 +590,8 @@ def _libnrt():
     lib.nrt_tensor_get_size.argtypes = [ctypes.c_void_p]
     lib.nrt_tensor_read.restype = ctypes.c_int
     lib.nrt_tensor_read.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+    lib.nrt_tensor_write.restype = ctypes.c_int
+    lib.nrt_tensor_write.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
     lib.nrt_get_vnc_memory_stats.restype = ctypes.c_int
     lib.nrt_get_vnc_memory_stats.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
     get = ctypes.pythonapi.PyCapsule_GetPointer
