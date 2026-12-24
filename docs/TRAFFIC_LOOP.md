@@ -5048,3 +5048,26 @@ pass needs only 28 slots a core (4 of 8 tiles). No runtime loop.
 
 Ledger rows 0ba924429e594842 (bench), 62100e34bc790f11 (serving), b7086762e08e411e (accuracy). Logs:
 /tmp/trf/joblogs/q3vl-{moe39,c2first,c2chk}-logs; scripts beside them.
+
+### 2026-12-24: fused verify sampler at 39 rows (SGLANG_NEURON_SAMPLER_FUSED, merged default off, vision d2746a3)
+
+The 39-row verify sampler took 0.92 ms of the 13-stream step: the random-noise hash over the vocabulary shard ~310 us
+(with its log), the first max 63 us, the two exact top-256 passes ~270 us, waits ~77 us, the rest ~110 us. Hash, log and
+max scale with rows (277 us at 26 rows, 366 us at 39). Estimated ceilings: hash ~15 us (about 4.4 M integer ops a rank
+on the vector engine), max ~3 us; the top-k passes stay as they are to keep the tie order. The flag runs the earlier
+fused kernels (shard score + first max in one NKI kernel; pool filter and pick in another), refuted at 26 rows for
+0.16-0.23 ms, now at 39 rows where their stage is larger.
+
+- Microbench at 39 rows: whole sampler 868 -> 583 us, shard stage 366 -> 134 us; 0 token differences over 780 mixed
+  draws (logprobs differ in the last bits).
+- Serving profile: verify sampler 939 -> 572 us; device step 10.443 -> 10.067 ms.
+- Timed, one arm at a time, best stack with QWEN3_VL_LOWC_C2FIRST: 13-stream chat step 10.485 / 10.486 / 10.488 ->
+  10.126 / 10.136 / 10.129 ms (-3.4% every pass); tool calls 10.553-10.560 -> 10.213-10.228 ms (-3.2%); 6 streams
+  8.844 -> 8.612 ms; 1 stream 5.308 -> 5.198.
+- Gate: 13 constrained answers sent one at a time identical. Direct token check on HF CPU logits of 26 served answers
+  in 39-row batches through the verify sampler on 16 simulated ranks: 10,452 rows (3,484 verify groups), greedy and
+  sampled (temperature 0.7, top-k 20, top-p 0.8), 0 token and 0 accept differences. Teacher-forced on batched answers,
+  8 runs per arm interleaved: control 0.9671 (sd 0.0019, 0.9641-0.9698), flag 0.9663 (sd 0.0018), p 0.35; control
+  against control over all 4+4 splits median 0.0010, max 0.0030.
+
+Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
