@@ -5157,3 +5157,11 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - 5.667 req/s (cap 32): OLD queues (mean 21.4, max 32, 332 requests held at the cap; first token 1.1-1.3 s, moderation 2.0/3.5 s). NEW keeps up (mean 8.25, max 21, none held): chat 246 tok/s, first token 73-88 ms, moderation 109/235 ms.
 - Gate: image answer identical on every arm and run; 13 constrained answers 13/13 identical on NEW across a restart of both servers; 60/60 constrained answers valid JSON. OLD matches its own earlier answers only 1/13 (no early bind), so NEW vs OLD is 1/13.
 - Against the targets at the customer's arrival rate: chat 285-287 tok/s p50 (target 285) met; first token met; moderation p50 met (111 ms), p90 158 ms. At a fixed 13 streams chat is 220-224 tok/s, still under 285.
+
+### 2026-12-24: expert layer entry/exit ideas checked offline (no node free; nothing measured)
+
+- Prefetch first expert weights before routing: not possible as stated, since the expert in each slot depends on routing. Variant: load a fixed set of 8 experts per core at kernel start and run their gate/up while routing finishes. At 39 rows about 86 of 128 experts are picked, so about a third of those loads are wasted; the sums add in another order, so it needs the teacher-forced gate. Estimate 5-8 us a layer (0.25-0.4 ms a step), the only idea over the 0.2 ms line; risk: in-order tensor-engine issue can delay the routing matmuls unless interleaved. First to microbench.
+- Overlap layer N+1's norm and router with layer N's tail: closed (N+1's expert input needs N's all-reduce and N+1's attention).
+- All-reduce on partial results: closed by estimate (each extra all-reduce ~12 us fixed against ~8 us of exit over its ceiling; all-reducing both cores' partials instead of the exchange doubles the bytes, about +35 us a layer).
+- Router small ops on an idle engine: probably small; the pre-TRIM profile shows a dependency chain of ~10 ops at 0.4-0.7 us, not a busy engine; the visible pieces are two 1.28 us Scalar activation-table loads (exp, silu), and silu-from-exp is already refuted.
+- Exit levers to check in the next profile: the cross-core exchange sends 256 KB of fp32, and with C2BD only 28 of 128 rows of the second chunk's 64-partition half carry data (about 128 KB could be cut exactly); the four store copies share one queue and could be split.
