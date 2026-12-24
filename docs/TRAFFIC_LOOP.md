@@ -5020,3 +5020,31 @@ Ledger 0872a43bfdd3a49f.
   2.184 / 2.310, B 2.084 / 2.142 / 2.192, step 11.07 ms in every pass; tool calls flat (~161 tok/s). Fresh prompts move
   acceptance 0.08-0.14 tokens a step pass to pass, which covers the earlier 2.07-2.20 against 2.23-2.25. 13 constrained
   answers identical. Logs /tmp/trf/joblogs/q3vl-pfdraft-logs.
+
+### 2026-12-24: 39-row expert layer, second chunk's experts first (QWEN3_VL_LOWC_C2FIRST, merged default off, vision 908062a)
+
+The 39-row expert layer (96.9 us; PE work ~34 us) split by engine against 26 rows: Tensor busy 70 against 40 us, 29 of
+them with no other engine running; down matmuls 25 against 15 us, gate/up 18 against 10.5. The tile plan gives each
+core 64 slots (sized for uniform routing) while real routing fills ~43, and every slot runs twice (rows 0-31, then
+32-38), so the 7-row pass costs as much as the 32-row one. The existing unused-slot skip (QWEN3_VL_LOWC_STATIC=6 with
+DYN=3) was refuted: 95.6-96.2 against 97.0 us, because the loop that never runs still costs ~13 us (ledger
+f88392897bdef8a1).
+
+With the flag, the experts picked by rows 32-38 go first in slot order; seven rows pick at most 56 experts, so that
+pass needs only 28 slots a core (4 of 8 tiles). No runtime loop.
+- One layer at 39 rows: 83.86 / 83.09 us against 96.84 / 96.98 (cores swapped), 83.7 / 83.2 against 97.2 / 97.8 with
+  wider routing. At 32 rows or fewer the flag does nothing (26 rows byte-identical).
+- Split serving, best stack, 13 streams, one arm timed at a time: chat step 10.489 / 10.487 / 10.488 ms against
+  11.070 / 11.075 / 11.074 (-5.3% every pass), 225.6 / 226.5 / 225.5 tok/s a stream against 192.7 / 193.7 / 195.5;
+  tool calls step 10.57 against 11.16 ms, 170.1-171.2 against 163.4-165.2. 6 streams 8.851 against 8.847 ms,
+  1 stream 5.308 against 5.308.
+- Not byte-exact: slots are summed in another fp32 order. On 40 real 39-row cases (HF bf16 CPU captures of the
+  served answers at layers 0 / 12 / 24 / 36 / 47) at most 5 of 79,872 elements differ per case; error against fp32
+  CPU unchanged. Rows 32-38 picked at most 49 experts (25 slots a core against 28); every row has 8 picks; the
+  smallest 8th-9th router logit gap is 3.2e-6 (no ties).
+- Teacher-forced on batched answers, 8 runs per arm interleaved: control 0.9649 (sd 0.0017, 0.9615-0.9666), flag
+  0.9644 (sd 0.0019), p 0.58. Control against control over all 4+4 splits: median gap 0.0010, max 0.0023. The first
+  5-run gap (-0.0045) was noise. 13 constrained answers sent one at a time identical (they run at 3 rows).
+
+Ledger rows 0ba924429e594842 (bench), 62100e34bc790f11 (serving), b7086762e08e411e (accuracy). Logs:
+/tmp/trf/joblogs/q3vl-{moe39,c2first,c2chk}-logs; scripts beside them.
