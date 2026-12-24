@@ -5085,3 +5085,12 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - Mixed replay at 1.955 req/s, p50 OLD -> NEW: chat 214-219 -> 277 tok/s (end to end 1.9 -> 1.5 s), image 212 -> 250, tool calls 152 -> 206 (2.4 -> 1.8 s), moderation 106 -> 100-108 ms, 0 errors. The mean in flight at that rate is 3.1 (OLD) and 2.5 (NEW), not the profile's 6; a rate that gives 6 in flight was not run.
 - Gate: the image answer is identical on all runs. The 13 constrained answers are identical 13/13 on NEW across restarts, fused on or off. OLD matches itself only 1/13 between runs: without early bind its draft reads stale pages.
 - Caveat: the NEW decode logged out-of-bound reads only in tool-call windows (16 lines per event; tool runs 0-48 lines, replay 352-1120). This is the late-mask redo bug, so NEW tool-call numbers are not valid until the fix is re-measured. Chat, image and moderation windows logged none.
+
+### 2026-12-24: late-mask redo out-of-bound read fixed (vision 54c2f4d, behind QWEN3_VL_SPEC_GRAMMAR_LATE_MASK)
+
+- Fix: with late mask on, rows that are not seeded read carry slot 0 instead of the control's draft column (eagle3.py:419), so a draft token id above the 32,896-slot pool is never used as an index. The value read for those rows was already discarded, so outputs are unchanged; graphs without late mask are unchanged.
+- Repro: a one-core microbench of the carry-slot read with a redo's control (batch 1 and 16) gave NRT 1006 at eagle3.py:419 on the old code, and CPU-matching values on the fix.
+- Fused sampler: no change needed. topk_topp with forced-tool-call masks at 48 rows (39 real), 16 shards, rows allowing 0/1/2/5/40/300 tokens: fused vs unfused identical tokens 3/3, logprobs within 2e-6, no disallowed tokens.
+- Serving gate, split prefill + decode on node 72, late mask on, sampled forced tool calls: 0 errors at 1/6/13 streams, 270/270 valid tool-call JSON, chat at 13 streams 107 requests 0 errors, 0 out-of-bound notices on both servers, fused on and off. Late-mask redos 45-66 per 6,000 steps.
+- 13-stream decode step, fused on vs off: tool calls 10.11-10.14 vs 10.51-10.54 ms; chat 10.04 vs 10.46 ms. Tool calls 181 vs 174 tok/s per stream. First fused-on runs had p99 stalls of about 9 s (hypothesis: lazy compiles on a fresh decode server); the rerun was clean.
+- Not yet measured: tool calls with late mask on vs off on the fixed code (node 72 rebooted at 12:56 UTC during that compile). The earlier +26-35% late-mask gain was measured with the bug present and stands only after that rerun.
