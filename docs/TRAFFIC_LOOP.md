@@ -5116,3 +5116,13 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - 3.444 req/s, two 300 s runs per arm, OLD -> NEW: mean in flight 6.48-6.56 -> 5.91-5.99 (max 13). Chat tok/s per stream p50/p90 180/142, 175/136 -> 206/171, 207/170; first token p50 73 -> 71-72 ms; end to end p50 2.3 -> 2.0 s. Image 187-190 -> 197-200 tok/s, first token 87 -> 84-87 ms. Forced tool calls 144-145 -> 154 tok/s, first token 83 -> 81-82 ms, end to end 2.54 -> 2.39-2.49 s. Moderation end to end p50/p90 109-112/165-172 -> 109-113/156-158 ms.
 - 5.667 req/s, one run per arm (client cap 32): NEW mean in flight 12.5 (max 27), chat 170/127 tok/s, first token 77/500 ms, image 168 tok/s, tool calls 136 tok/s, moderation end to end 135/1226 ms. OLD cannot keep up and queues (mean 19.6, max 32): chat 127 tok/s with first token 576/2341 ms, tool calls 118, moderation 1414/3226 ms.
 - Against the targets at the customer's load: first token met (71-87 ms p50), moderation met at p50 (109-113 ms) but p90 156-158 ms; 285 tok/s per stream not met (chat 206, tool calls 154).
+
+### 2026-12-24: EAGLE-3 draft at 39 rows split; three draft flags refuted (fork branch q3vl-draftgap, not merged)
+
+- Draft is about 0.64 ms of the 13-stream step against a ~0.30 ms ceiling (the earlier 0.80 ms included ~125 us of the verify sampler tail). First draft step (52 rows) ~330 us: embedding + all-reduce 45, hidden-input matmul 30 + 50 prep, attention 70, two all-reduces 31, MLP 27, LM head 45, accepted-row pick + next embedding 53, embedding all-reduce 14. Second step (13 rows) ~280 us: prep 48, attention 90, two all-reduces 26, MLP 19, LM head 45, argmax + all-gather 22, end wait 31. Nine collectives total 115 us (~10 us ceiling each).
+- The draft costs 0.60 ms even at 3 rows (1-stream profile): fixed serial latency, not row count. The lever is fewer serial steps (fused kernels), not fewer rows.
+- 13-stream chat step, one aggregated TP16 server on node 22, control 10.031-10.039 ms over 9 passes:
+  - QWEN3_VL_SPEC_DRAFT_SELECT (only accepted rows after the first step's attention): 10.146-10.150 ms, 0.11 ms slower; not exact (11/13 one-at-a-time answers vs 13/13 control). Refuted.
+  - QWEN3_VL_SPEC_DRAFT_EMBED_LOCAL (second step's embedding from a local draft-vocab table, one all-reduce fewer): 10.033-10.115 ms, no gain; 13/13 identical. Refuted.
+  - QWEN3_VL_SPEC_CARRY_DENSE (carry write as one dense rewrite instead of 8 serial indirect DMAs): 10.024-10.026 ms, -0.01 ms; 13/13 identical. At 1 stream the scatter is ~100 us at the step end, but at 13 streams it is already overlapped. Refuted under the 0.15 ms line (1-stream timing not taken).
+- Gate note: with 13 in flight, answers differ control vs control (1-2/13 match), so one-at-a-time answers are the gate there.
