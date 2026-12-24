@@ -5145,3 +5145,15 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - New bug, found by the late-off arm: without the guard, late off + fused on failed at 13 streams every pass (91-94 of 107 requests, steps refused for a token of -2147483647). A one-core microbench with NaN logit rows reproduces it: the fused shard kernel returns an index outside the shard and the next gather is an out-of-bound read (NRT 1006, sampling.py:502).
 - Fix (behind SGLANG_NEURON_SAMPLER_FUSED): where a fused kernel's index is out of range or its maximum is NaN, take the XLA path's answer (the last column, the last vocabulary id). Other rows unchanged; the microbench matches unfused except the all-NaN greedy row (both are arbitrary).
 - Open, not from the fused sampler: in the microbench, NaN rows also make other rows pick tokens outside their mask, fused and unfused alike. Where the NaN logits come from in serving is not known.
+
+### 2026-12-24: end to end with every win (vision 0f45b98: + late mask fixed, fused sampler on both servers, LOWC_TRIM + LOWC_C2BD) vs shipping defaults
+
+- One replica, split prefill/decode on node 59, one pod; topk_topp, TOOL_ARGS_WS=1, device grammar. Scripts in the q3vl-e2eall job (allsumm.py). 0 errors and 0 out-of-bound lines on all four servers, NEW also after a restart. (The fused-sampler NaN-row fix db72bd8 came after this run.)
+- Tok/s per stream p50, OLD -> NEW, two passes, at 1 / 6 / 13 streams: chat 394-432 -> 407-471, 251-252 -> 266-269, 194-196 -> 220-224; image 373-395 -> 407-422, 238-250 -> 257-264, 184-192 -> 222-226; forced tool calls 220-222 -> 297-327, 147-148 -> 211-212, 125-126 -> 182-183.
+- First token p50 unchanged: chat 65-97 ms, image 77-101, tool calls 77-92.
+- Moderation end to end p50/p90: 1 stream 109/119 -> 105/107 ms; 6 streams 266/335-356 -> 193/219; 13 streams 391-398/452 -> 387/446.
+- 13-stream decode step: chat 9.14 ms at 1.74-1.77 tokens a step -> 9.74 ms at 2.09-2.17; image 9.15 -> 9.75 at 2.19-2.24; tool calls 11.97 at 1.51 -> 9.80 at 1.80.
+- Mixed replay at the customer's 3.444 req/s, two runs each: mean in flight 6.41-6.46 -> 4.51-4.54 (max 13); chat 188-193 -> 285-287 tok/s p50 (end to end 2.18-2.22 -> 1.49-1.51 s), image 185-190 -> 261-268, tool calls 145 -> 211; moderation p50/p90 106-114/158-166 -> 111/158 ms.
+- 5.667 req/s (cap 32): OLD queues (mean 21.4, max 32, 332 requests held at the cap; first token 1.1-1.3 s, moderation 2.0/3.5 s). NEW keeps up (mean 8.25, max 21, none held): chat 246 tok/s, first token 73-88 ms, moderation 109/235 ms.
+- Gate: image answer identical on every arm and run; 13 constrained answers 13/13 identical on NEW across a restart of both servers; 60/60 constrained answers valid JSON. OLD matches its own earlier answers only 1/13 (no early bind), so NEW vs OLD is 1/13.
+- Against the targets at the customer's arrival rate: chat 285-287 tok/s p50 (target 285) met; first token met; moderation p50 met (111 ms), p90 158 ms. At a fixed 13 streams chat is 220-224 tok/s, still under 285.
