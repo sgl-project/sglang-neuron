@@ -5135,3 +5135,13 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - One-layer bench (4-to-8 chained-layer slope, one LNC2 core pair, 90 routable experts), 39 rows: control 83.2-83.9 us, TRIM 81.4, C2BD 78.3-79.2, both 77.0; 26 rows both 68.5 vs 70.1. Refuted knobs: tile 12 93.7, tile 16 with 3 buffers 103.4, 3 buffers 87.5, last tile unsplit 82.5.
 - Serving, one aggregated TP16 server per arm in one pod (C2FIRST + fused sampler, no late mask): 13-stream chat step 9.960/9.963/9.961 -> 9.708/9.709/9.710 ms; about 230 -> 237-242 tok/s per stream; 1-stream step unchanged (5.131 vs 5.133 ms).
 - Gate: 13 constrained answers one at a time identical 13/13. Teacher-forced score 0.9657 off vs 0.9642 on (gap 0.0016, inside the ~0.003 control spread), but one flags-on run (0.9610) fell below the lowest control run. TRIM alone is exact; C2BD needs more teacher-forced runs before it is turned on for the customer. Both arms show the same NRT 1006 on all ranks after server stop (shutdown only).
+
+### 2026-12-24: late mask on vs off on the fixed code; fused sampler guard for rows without a maximum (vision db72bd8)
+
+- Setup: one pod on node 22, split prefill + decode (TP8 each), EAGLE-3 2 drafts, topk_topp, TOOL_ARGS_WS, device grammar, fused sampler on in both arms, sampled forced tool calls. Both arms with the guard below; 0 errors, all tool-call JSON valid, 0 out-of-bound notices.
+- Late mask on: 1 stream 315 tok/s; 6 streams step 8.65 ms, 212 tok/s; 13 streams step 10.24 / 10.22 ms, 179 tok/s a stream. Redos 111 per 6,000 steps.
+- Late mask off: 1 stream 239 tok/s; 6 streams step 11.50 ms, 159 tok/s; 13 streams step 13.21 / 13.19 ms, 139-140 tok/s a stream.
+- So late mask is +28% tok/s and -22% step at 13 streams on the fixed code (the earlier +26-35% stands). Fused off, late off: 13 streams 13.59 ms, 135-136 tok/s.
+- New bug, found by the late-off arm: without the guard, late off + fused on failed at 13 streams every pass (91-94 of 107 requests, steps refused for a token of -2147483647). A one-core microbench with NaN logit rows reproduces it: the fused shard kernel returns an index outside the shard and the next gather is an out-of-bound read (NRT 1006, sampling.py:502).
+- Fix (behind SGLANG_NEURON_SAMPLER_FUSED): where a fused kernel's index is out of range or its maximum is NaN, take the XLA path's answer (the last column, the last vocabulary id). Other rows unchanged; the microbench matches unfused except the all-NaN greedy row (both are arbitrary).
+- Open, not from the fused sampler: in the microbench, NaN rows also make other rows pick tokens outside their mask, fused and unfused alike. Where the NaN logits come from in serving is not known.
