@@ -5101,3 +5101,10 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - Masking the drafts with the grammar: the grammar refused a first draft on only 1.5% of steps, at most +0.03 to +0.045 tokens a step. Closed under the +0.1 line.
 - Grammar-forced token as the draft: the test tool is not strict, so only the fixed begin and end tags have one allowed token (about 15 of ~400), and those drafts are already accepted. Nothing beyond the refused steps. Closed.
 - The one lever left on tool calls: argument-text acceptance from 55% to chat's ~70%, about +9% tok/s (estimate), which needs a draft head trained on tool-call outputs.
+
+### 2026-12-24: 39-row all-reduces split per call site; closed under the 0.15 ms line
+
+- Per step, rank 0: attention output 48 x 160 KB at 15.2 us (0.73 ms), MoE output 48 x 160 KB at 15.5 us (0.74 ms), embedding 1 call 34.7 us (mostly waiting for step start), verify sampler one 80 KB all-gather (18.1 us) and one 213 KB all-reduce (14.9 us), draft 7 calls about 86 us, LM head none.
+- Ceiling per 160 KB call about 10.5 us (estimate: 7.4 us fixed from a 4 KB call plus about 3.1 us of bytes from the 160-320 KB slope), so the 96 layer calls have a 1.00 ms floor against 1.47 ms measured.
+- A standalone 160 KB all-reduce with all 16 ranks in step takes 14.9 us, the same as in serving: no rank-skew wait to hide. The extra ~4.5 us a call is a cost step between 27 and 53 KB; only fewer bytes avoid it, and fp8 is already refuted on accuracy.
+- Refuted: other runtime algorithms at 160 KB (default 22.0-22.3 us with the two adds, bandwidth mesh 23.3, latency mesh 22.0, single-step mesh 35.4); reduce-scatter + all-gather (the reduce-scatter alone is slower than the all-reduce); smaller row pieces (each pays the fixed cost). Closed by estimate: fusing adjacent calls (each layer's two calls depend on each other; only the draft has back-to-back pairs, at most 0.03 ms) and overlap (no independent compute beside either call).
