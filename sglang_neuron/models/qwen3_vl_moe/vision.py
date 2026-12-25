@@ -56,6 +56,8 @@ VIDEO_SIZE = (352, 208)  # width, height
 # QWEN3_VL_VIDEO_DIGEST=1: the tokenizer logs the sha256 of each video request's fp32 patches (the gate compares them
 # with the CPU reference's; sglang_patches/qwen3_vl_video.py)
 VIDEO_DIGEST_ENV = "QWEN3_VL_VIDEO_DIGEST"
+# QWEN3_VL_VIDEO_DUMP=<path>: rank 0 saves the first video's tower rows and patches there (a debug check)
+DUMP_ENV = "QWEN3_VL_VIDEO_DUMP"
 # the image processor's normalization (Qwen3-VL's preprocessor_config: image_mean = image_std = 0.5 per channel), for
 # uint8 features (sglang_patches/qwen3_vl_image_size.py, QWEN3_VL_PIXELS_U8)
 U8_NORM = (0.5, 0.5)
@@ -473,6 +475,17 @@ class VisionEncoder:
         out = enc.run(item.feature)
         if capture is not None:
             capture.after(out)
+        dump = os.environ.get(DUMP_ENV, "")
+        if dump and enc.is_video and not getattr(self, "_dumped", False):
+            import torch.distributed as dist
+
+            self._dumped = True
+            if not dist.is_initialized() or dist.get_rank() == 0:
+                # the tower's rows of the first video (its merged rows, then the three deepstack features), on the
+                # host: a CPU check against HF's tower on the same patches (qwen3-vl scripts/video_tower_check.py)
+                torch.save({"rows": out[:enc.grid_rows].cpu(), "grid": enc.grid,
+                            "feature": item.feature.to(torch.float32).cpu()}, dump)
+                logger.info("[neuron] Qwen3-VL video tower rows saved to %s", dump)
         if key is not None:
             self._cache[key] = out
             while len(self._cache) > CACHE_ENTRIES:
