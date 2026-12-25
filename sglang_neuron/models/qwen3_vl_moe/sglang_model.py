@@ -1148,6 +1148,16 @@ class Qwen3VLRuntime(NeuronModelRuntime):
 
         offset = (marks[-1] - t_start) * 1e3
         self._spec_late_offset = (bucket, n, offset)  # (test) the poison check of the next step logs it
+        if eagle3.grammar_late_mask_check():
+            # (test) every rank's start bound and write end (perf_counter: CLOCK_MONOTONIC, one clock for the host's
+            # ranks): the start skew and the latest write after the earliest start, which the poison check logs
+            mine = torch.tensor([t_start, marks[-1], marks[0]], dtype=torch.float64)
+            every = [torch.zeros_like(mine) for _ in range(self.tp_size)]
+            dist.all_gather(every, mine, group=self.tp_group.cpu_group)
+            every = torch.stack(every)
+            self._spec_late_skew = (float(every[:, 0].max() - every[:, 0].min()) * 1e3,
+                                    float(every[:, 1].max() - every[:, 0].min()) * 1e3,
+                                    float(every[:, 2].max() - every[:, 2].min()) * 1e3)
         safe = eagle3.late_mask_safe_ms(bucket)
         flag = torch.tensor([1 if offset > safe else 0], dtype=torch.int32)
         dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=self.tp_group.cpu_group)
@@ -1237,8 +1247,10 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             # (test) every step's write offset on this rank and whether it read the poison: the delay scans' read point
             last = getattr(self, "_spec_late_offset", None)
             if last is not None:
-                logging.getLogger(__name__).info("[eagle3] late mask offset: bucket %d requests %d offset %.3f poison %d",
-                                                 last[0], last[1], last[2], bad)
+                skew = getattr(self, "_spec_late_skew", (-1.0, -1.0, -1.0))
+                logging.getLogger(__name__).info("[eagle3] late mask offset: bucket %d requests %d offset %.3f poison %d "
+                                                 "start skew %.3f latest write after earliest start %.3f launch skew "
+                                                 "%.3f", last[0], last[1], last[2], bad, skew[0], skew[1], skew[2])
         if bad and dbg is not None and eagle3.grammar_late_mask_check():
             self._late_mask_dump(dbg)
         if bad:
