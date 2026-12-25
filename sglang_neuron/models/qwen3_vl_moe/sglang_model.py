@@ -1147,7 +1147,9 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         from sglang_neuron.models.qwen3_vl_moe import eagle3
 
         offset = (marks[-1] - t_start) * 1e3
-        self._spec_late_offset = (bucket, n, offset)  # (test) the poison check of the next step logs it
+        # (test) the poison check of the next step logs it, with the write's end and the previous graph's observed
+        # end after this rank's launch start
+        self._spec_late_offset = (bucket, n, offset, (marks[-1] - marks[0]) * 1e3, (t_start - marks[0]) * 1e3)
         if eagle3.grammar_late_mask_check():
             # (test) every rank's start bound and write end (perf_counter: CLOCK_MONOTONIC, one clock for the host's
             # ranks): the start skew and the latest write after the earliest start, which the poison check logs
@@ -1250,7 +1252,9 @@ class Qwen3VLRuntime(NeuronModelRuntime):
                 skew = getattr(self, "_spec_late_skew", (-1.0, -1.0, -1.0))
                 logging.getLogger(__name__).info("[eagle3] late mask offset: bucket %d requests %d offset %.3f poison %d "
                                                  "start skew %.3f latest write after earliest start %.3f launch skew "
-                                                 "%.3f", last[0], last[1], last[2], bad, skew[0], skew[1], skew[2])
+                                                 "%.3f write after launch start %.3f previous done after launch "
+                                                 "start %.3f", last[0], last[1], last[2], bad, skew[0], skew[1],
+                                                 skew[2], last[3], last[4])
         if bad and dbg is not None and eagle3.grammar_late_mask_check():
             self._late_mask_dump(dbg)
         if bad:
