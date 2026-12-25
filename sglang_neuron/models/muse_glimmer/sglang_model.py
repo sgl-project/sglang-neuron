@@ -7,6 +7,7 @@ sglang_patches/muse_glimmer_media.py) resizes each input to a fixed shape and ex
 of the token embeddings (1-D positions, as text). With --language-model-only the text graphs alone, as before."""
 
 import copy
+import os
 import logging
 
 import torch
@@ -55,7 +56,9 @@ class MuseGlimmerForConditionalGeneration(ModelHost):
 
     @property
     def runtime_class(self):
-        return MuseGlimmerRuntime if self.serves_media else None
+        if self.serves_media:
+            return MuseGlimmerRuntime
+        return MuseGlimmerTextRuntime if os.environ.get(PREFILL_BUCKETS_ENV, "").strip() else None
 
     def load_weights(self, weights):
         super().load_weights(weights)
@@ -100,7 +103,36 @@ class MuseGlimmerForConditionalGeneration(ModelHost):
         return MuseGlimmerGraph(text_config(config), phase, vision=getattr(self, "serves_media", False))
 
 
-class MuseGlimmerRuntime(NeuronModelRuntime):
+# MUSE_GLIMMER_PREFILL_BUCKETS (opt-in, comma list, e.g. 128,512): prefill graphs below the chunk. The prefill's attention
+# is the graph's own PyTorch over any token count, so a short prompt runs the smallest graph that holds it instead of
+# the whole chunk's (the shared ladder only offers KV segment tiles of 512 and up, for the segmented kernel).
+PREFILL_BUCKETS_ENV = "MUSE_GLIMMER_PREFILL_BUCKETS"
+
+
+def add_prefill_buckets(runtime) -> None:
+    raw = os.environ.get(PREFILL_BUCKETS_ENV, "").strip()
+    have = list(runtime.buckets.prefill_token_buckets)
+    if not raw or not have:
+        return
+    extra = {int(t) for t in raw.split(",") if t.strip()}
+    tp = int(runtime.model_tp_size)
+    bad = [t for t in extra if t % 128 or t % tp or t <= tp]
+    if bad:
+        raise ValueError(f"{PREFILL_BUCKETS_ENV} {sorted(bad)}: a prefill bucket must be a multiple of 128 and of the "
+                         f"attention TP size ({tp}), and above it")
+    runtime.buckets.prefill_token_buckets = sorted(set(have) | {t for t in extra if t < have[-1]})
+
+
+class MuseGlimmerTextRuntime(NeuronModelRuntime):
+    """The platform runtime of a text-only launch with MUSE_GLIMMER_PREFILL_BUCKETS: the text runtime with the extra
+    prefill graphs."""
+
+    def __init__(self, model_runner, sgl_model, phase=None):
+        super().__init__(model_runner, sgl_model, phase)
+        add_prefill_buckets(self)
+
+
+class MuseGlimmerRuntime(MuseGlimmerTextRuntime):
     """The platform runtime of a media-serving launch: a prefill first runs the request's image or video through its
     vision graph (once per item; a later chunk of the prompt reuses its rows) and adds the chunk's row index; a decode
     is the text one."""

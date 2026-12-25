@@ -1,9 +1,10 @@
 # Muse-Glimmer on Neuron
 
-`MuseGlimmerForConditionalGeneration` (Muse-Glimmer-30B) runs text only on the [runtime](../design/runtime.md) in
-bf16, as an aggregated server. The host is `sglang_neuron/models/muse_glimmer/sglang_model.py` and the graphs are
-`sglang_neuron/models/muse_glimmer/graph.py`. The host reads none of the vision tower's weights, so a launch takes
-`--language-model-only`, which makes SGLang refuse image and video input.
+`MuseGlimmerForConditionalGeneration` (Muse-Glimmer-30B) runs text, one image or one video a request on the
+[runtime](../design/runtime.md) in bf16, as an aggregated server. The host is
+`sglang_neuron/models/muse_glimmer/sglang_model.py`, the text graphs are `graph.py`, the vision tower is `vision.py`
+and the media preprocessing is `media.py` (with `sglang_patches/muse_glimmer_media.py`). `--language-model-only`
+still works: the host then skips the vision weights and SGLang refuses media.
 
 ## The model
 
@@ -23,22 +24,47 @@ decode's attention runs nkilib's `attention_block_tkg` (QKV projection, Q/K norm
 write); the gate and `o_proj` stay in PyTorch. The kernel reads one KV head a rank, so it needs an attention TP of at
 least 2.
 
+## Image and video
+
+Media runs at fixed shapes, so each one is one compiled vision graph (fullgraph, static shapes):
+
+- an image is resized to the closest of 448x448, 644x476 and 476x672 by aspect ratio
+  (`MUSE_GLIMMER_IMAGE_SHAPES=644x476` serves only that one);
+- a video is cut to 8 frames (`np.linspace(0, n-1, 8).round()`), resized to 480x368: grid [4, 20, 26], 520 tokens,
+  with the real timestamps.
+
+The tower runs once per item (rows cached by the item's hash) and its rows replace the media tokens in the prefill's
+embedding. With `MUSE_GLIMMER_VISION_TP=1` the tower's layers are split over the attention TP group (one head a rank
+at TP16); otherwise every rank runs it whole. `MUSE_GLIMMER_VISION_EARLY=1` runs the tower when a request arrives,
+before its prefill. `MUSE_GLIMMER_VISION_TIMING=1` logs each tower run. A media prefill runs one request a forward.
+
 ## Serving
 
-Aggregated, on two Trn3 chips (`--tp-size 8`), with the flags it was tested with:
+Aggregated, on four Trn3 devices (`--tp-size 16`, LNC2), with the flags it was tested with:
 
 ```bash
-SGLANG_NEURON_MUSE_GLIMMER_TKG_ATTN=1 SGLANG_NEURON_MULTI_REQ_PREFILL=1 SGLANG_NEURON_FRESH_PREFILL_TABLE=1 \
-SGLANG_NEURON_DECODE_CONTEXTS=512 \
-python3 -m sglang.launch_server --model-path /models/Muse-Glimmer-30B --language-model-only --tp-size 8 \
-  --context-length 4096 --chunked-prefill-size 1024 --max-running-requests 40 --cuda-graph-bs-decode 40 \
-  --max-total-tokens 16384 --mem-fraction-static 0.6 --disable-radix-cache \
+MUSE_GLIMMER_TKG_ATTN=1 MUSE_GLIMMER_NEURON_MODEL_TYPE=transformer SGLANG_NEURON_DECODE_CONTEXTS=256,512 \
+MUSE_GLIMMER_IMAGE_SHAPES=644x476 MUSE_GLIMMER_VISION_TP=1 \
+python3 -m sglang.launch_server --model-path /models/Muse-Glimmer-30B --served-model-name Muse-Glimmer-30B \
+  --tp-size 16 --context-length 2048 --chunked-prefill-size 1024 --max-running-requests 1 \
+  --max-total-tokens 16384 --mem-fraction-static 0.6 --disable-radix-cache --reasoning-parser muse \
   --host 127.0.0.1 --port 30000
 ```
 
+`SGLANG_NEURON_MUSE_GLIMMER_TKG_ATTN` is accepted as another name for `MUSE_GLIMMER_TKG_ATTN`.
+
+For 13 concurrent requests, add `--max-running-requests 13 --cuda-graph-bs-decode 1 6 13`. Keep
+`--max-total-tokens` as small as the load allows (16384 holds 13 clips of 856 tokens): the decode step grows with
+the KV pool, 117.5 tok/s at one stream with 16384 tokens against 72.4 with 32768.
+
+`MUSE_GLIMMER_PREFILL_BUCKETS=128,512` (opt-in) adds prefill graphs below the chunk, so a short prompt does not run
+padded to the chunk's graph: text first token 0.099 -> 0.053 s at one stream. The answers stay correct but are no
+longer token for token the 1024-graph ones (the bf16 sums change).
+
 ## What a launch refuses
 
-- a launch without `--language-model-only`;
+- image or video input on a `--language-model-only` launch, more than one media request in a prefill, or a media
+  shape outside the served ones;
 - a dtype other than bf16, a quantized checkpoint, tied word embeddings, expert parallelism;
 - layer kinds other than sliding and full attention, or more than one RoPE theta;
 - `SGLANG_NEURON_MUSE_GLIMMER_TKG_ATTN=1` with more than one KV head a rank.
