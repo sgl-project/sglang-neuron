@@ -56,6 +56,10 @@ TKG_ATTN = (os.environ.get("MUSE_GLIMMER_TKG_ATTN", "0") == "1"
 # through F.linear, which the compiler serves by transposing the whole shard on the PE every step (decode profile,
 # TP16: 368 us of the 8.6 ms step, 86% of the step's PE FLOPs; the shard's read alone is 143 us).
 LM_HEAD_IN_OUT = os.environ.get("MUSE_GLIMMER_LM_HEAD_IN_OUT", "0") == "1"
+# MUSE_GLIMMER_TKG_FUSED_NORM=1 (with MUSE_GLIMMER_TKG_ATTN): the decode kernel applies the layer's input RMSNorm itself
+# (gamma 1 + w in fp32), so it starts from the residual stream; the output gate's normed input is computed in torch
+# beside it. Off: the norm in torch before the kernel.
+TKG_FUSED_NORM = os.environ.get("MUSE_GLIMMER_TKG_FUSED_NORM", "0") == "1"
 # the decoder's prefix in the multimodal checkpoint (HF MuseGlimmerForConditionalGeneration)
 SRC = "model.language_model"
 
@@ -128,9 +132,11 @@ class Attention(nn.Module):
         self.k_cache = None
         self.v_cache = None
 
-    def tkg(self, x, cos_half, sin_half, inputs, swa_start):
+    def tkg(self, x, cos_half, sin_half, inputs, swa_start, residual=None, gamma=None):
         """MUSE_GLIMMER_TKG_ATTN: one decode step (one token a row) of this layer through nkilib attention_block_tkg;
-        returns the layer's attention output, all-reduced over the attention TP."""
+        returns the layer's attention output, all-reduced over the attention TP. With ``residual`` and ``gamma``
+        (MUSE_GLIMMER_TKG_FUSED_NORM) the kernel takes the un-normed ``residual`` and norms it with ``gamma`` [1, H]
+        fp32; ``x`` (the normed input) feeds only the output gate."""
         from sglang_neuron.backend.stack import wrap_nki
         from sglang_neuron.utils.hardware_config import get_logical_nc_config
 
@@ -138,12 +144,15 @@ class Attention(nn.Module):
         B = x.shape[0]
         ones = torch.ones(1, D, dtype=DTYPE, device=x.device)
         rope = self.use_rope
-        out, _, _ = wrap_nki(_tkg_attention)[get_logical_nc_config()](
-            x.unsqueeze(1), self.qkv_weight, ones, ones, self.eps,
-            cos_half if rope else None, sin_half if rope else None,
-            inputs.table.view(B, -1), self.k_cache, self.v_cache, inputs.active_mask, inputs.update_idx,
-            inputs.pos_ids, inputs.max_context, float(self.q_scale),
-            swa_start if self.sliding_window is not None else None)
+        args = (self.qkv_weight, ones, ones, self.eps, cos_half if rope else None, sin_half if rope else None,
+                inputs.table.view(B, -1), self.k_cache, self.v_cache, inputs.active_mask, inputs.update_idx,
+                inputs.pos_ids, inputs.max_context, float(self.q_scale),
+                swa_start if self.sliding_window is not None else None)
+        if residual is None:
+            out, _, _ = wrap_nki(_tkg_attention)[get_logical_nc_config()](x.unsqueeze(1), *args)
+        else:
+            out, _, _ = wrap_nki(_tkg_attention_norm)[get_logical_nc_config()](residual.unsqueeze(1), gamma,
+                                                                             float(self.x_eps), *args)
         attn = out.reshape(B, nq, D).reshape(B, nq * D).to(DTYPE)  # [B, q_heads, d_head, 1] -> [B, nq * D]
         out = (attn * torch.sigmoid(x @ self.gate_weight)) @ self.o_weight
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
@@ -300,7 +309,29 @@ def _tkg_attention_impl(X, W_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blo
         max_context_len=max_context_len)
 
 
+def _tkg_attention_norm_impl(X, gamma_X, eps_X, W_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table, K_cache,
+                             V_cache, attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale,
+                             swa_start_pos_ids):
+    """_tkg_attention_impl with the input RMSNorm in the kernel (MUSE_GLIMMER_TKG_FUSED_NORM)."""
+    from nkilib.core.utils.common_types import QuantizationType
+    from nkilib.experimental.transformer.attention_block_tkg import attention_block_tkg
+
+    return attention_block_tkg(
+        X=X, X_hidden_dim_actual=None, rmsnorm_X_enabled=True, rmsnorm_X_eps=eps_X, rmsnorm_X_gamma=gamma_X,
+        W_qkv=W_qkv, bias_qkv=None, quantization_type_qkv=QuantizationType.NONE, weight_dequant_scale_qkv=None,
+        input_dequant_scale_qkv=None, rmsnorm_QK_pre_rope_enabled=True, rmsnorm_QK_pre_rope_eps=norm_eps,
+        rmsnorm_QK_pre_rope_W_Q=q_norm, rmsnorm_QK_pre_rope_W_K=k_norm, cos=cos, sin=sin, rope_contiguous_layout=True,
+        rmsnorm_QK_post_rope_enabled=False, rmsnorm_QK_post_rope_eps=0.0, rmsnorm_QK_post_rope_W_Q=None,
+        rmsnorm_QK_post_rope_W_K=None, K_cache_transposed=False, active_blocks_table=active_blocks_table,
+        K_cache=K_cache, V_cache=V_cache, attention_mask=attention_mask, sink=None, update_cache=True,
+        kv_cache_update_idx=kv_cache_update_idx, W_out=None, bias_out=None, quantization_type_out=QuantizationType.NONE,
+        weight_dequant_scale_out=None, input_dequant_scale_out=None, transposed_out=False, out_in_sb=False,
+        softmax_scale=softmax_scale, pos_ids=pos_ids, swa_start_pos_ids=swa_start_pos_ids,
+        max_context_len=max_context_len)
+
+
 _tkg_attention = _nki.jit(_tkg_attention_impl) if _nki is not None else None
+_tkg_attention_norm = _nki.jit(_tkg_attention_norm_impl) if _nki is not None else None
 
 
 def _rope(x, cos, sin):
@@ -416,7 +447,14 @@ class MuseGlimmerGraph(nn.Module):
             swa_start = torch.clamp(inputs.pos_ids - (window - 1), min=0.0)
             for layer in self.layers:
                 a = layer.self_attn
-                h = h + layer.post_attention_layernorm(a.tkg(layer.input_layernorm(h), cos_h, sin_h, inputs, swa_start))
+                if TKG_FUSED_NORM:
+                    norm = layer.input_layernorm
+                    gamma = (1.0 + norm.weight.float()).view(1, -1)
+                    a.x_eps = norm.eps
+                    attn = a.tkg(norm(h), cos_h, sin_h, inputs, swa_start, residual=h, gamma=gamma)
+                else:
+                    attn = a.tkg(layer.input_layernorm(h), cos_h, sin_h, inputs, swa_start)
+                h = h + layer.post_attention_layernorm(attn)
                 h = h + layer.post_feedforward_layernorm(layer.mlp(layer.pre_feedforward_layernorm(h)))
             h = self.norm(h.index_select(0, sampling_positions))
             logits = self.lm_head(h)

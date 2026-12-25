@@ -60,7 +60,8 @@ clips of 856 tokens). The decode step does not depend on the KV pool size: one s
 
 `MUSE_GLIMMER_LM_HEAD_IN_OUT=1` (opt-in) holds the LM head shard as [H, V / tp]. Off, the compiler transposes the
 whole shard on the PE every step: the decode graph's tail falls from 487 to 291 us, and one stream decodes 119.3
-tok/s instead of 117.4.
+tok/s instead of 117.4. `MUSE_GLIMMER_TKG_FUSED_NORM=1` (opt-in, with the TKG attention) applies each layer's input
+RMSNorm inside the decode attention kernel: 120.6 tok/s with both.
 
 `MUSE_GLIMMER_PREFILL_BUCKETS=128,512` (opt-in) adds prefill graphs below the chunk, so a short prompt does not run
 padded to the chunk's graph: text first token 0.099 -> 0.053 s at one stream. The answers stay correct but are no
