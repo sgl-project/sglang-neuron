@@ -5268,3 +5268,16 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - SGLANG_NEURON_DIRECT_SUBMIT_LEAN=1 (only changing inputs, executor parts called directly): 13 streams 12.47-12.66 vs 12.50-12.66 ms control, 1 stream 12.16-12.26 vs 12.22-12.30; submit 0.73-0.78 -> 0.65-0.73. Refuted. SGLANG_NEURON_INLINE_RESULTS=1 stopped by estimate (removes 0.06 ms).
 - What is left (C++ enqueue, output allocation, runtime wake/schedule, completion wake-ups) is inside torch-neuronx; the one lever is queueing the step ahead, which the mask dependency blocks.
 - Experiment cost: the compile-cache source check covers every plugin file, so any host-only change forces an ~11-minute recompile.
+
+## Moderation at 13 streams, split (2026-12-25)
+
+- The 383 ms figure was 13 moderation calls sent at once with no chat. One moderation call next to 13 decoding chat
+  streams is 115-116 ms p50 on the final settings (two runs), so moderation beside 13 streams meets the target.
+- 13 moderation calls at once (three runs alike, parts add to 397 against a client mean of 396.5 ms): waiting at the
+  prefill server 206, prefill plus KV hand-off 88, waiting at the decode server under 1, 20 tokens of decode 96
+  (11 steps of about 8.5 ms at 13 rows), client and streaming about 9. The prefill server runs one request a forward
+  (about 30 ms each), so the calls queue. With no queueing the floor is still about 127 ms; only multi-request
+  prefill removes the wait, and it crashes under EAGLE-3 and measured about 32 ms a request at this prompt size.
+- Refuted: a 14-row decode bucket with 14 requests allowed. Moderation beside 13 chat p50 128 / 159 ms against
+  115 / 116, chat beside it 205-210 against 218-222 tok/s (5-7% worse). Gate identical. Nothing merged.
+- Logs: /tmp/trf/joblogs/q3vl-modq-logs.
