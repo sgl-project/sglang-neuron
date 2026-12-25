@@ -64,7 +64,12 @@ tok/s instead of 117.4. `MUSE_GLIMMER_TKG_FUSED_NORM=1` (opt-in, with the TKG at
 RMSNorm inside the decode attention kernel: 120.6 tok/s with both. `MUSE_GLIMMER_TKG_SB_OUT=1` (opt-in, with
 `MUSE_GLIMMER_TKG_FUSED_NORM`) keeps the kernel's attention output in SBUF and stores it as whole rows, instead of
 one 4-byte DMA descriptor per element (about 11.5 us a layer): the device step goes from 8.27 to 7.76 ms, and one
-stream decodes 128.3 tok/s with all three.
+stream decodes 128.3 tok/s with all three. `MUSE_GLIMMER_MLP_SPLIT=1` (opt-in, with the TKG attention) computes
+the decode MLP's gate and up projections as two matmuls on the two column halves of the fused weight, so each
+physical core holds the gate and up columns it multiplies; one matmul over both put gate on one core and up on the
+other, and silu(gate) * up waited about 10 us a layer for a core-to-core copy. Device step 7.76 -> 7.51 ms; 13-sequence
+server, per stream / total: text 1 stream 132.6, 6 streams 97.4 / 567, 13 streams 84.7 / 1048 tok/s (128.8, 92.2 / 538,
+76.5 / 951 without it); image 13 streams 74.9 / 831, clip 13 streams 68.2 / 699.
 
 `MUSE_GLIMMER_PREFILL_BUCKETS=128,512` (opt-in) adds prefill graphs below the chunk, so a short prompt does not run
 padded to the chunk's graph: text first token 0.099 -> 0.053 s at one stream. The answers stay correct but are no

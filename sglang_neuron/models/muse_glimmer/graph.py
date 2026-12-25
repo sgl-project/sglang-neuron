@@ -65,6 +65,12 @@ TKG_FUSED_NORM = os.environ.get("MUSE_GLIMMER_TKG_FUSED_NORM", "0") == "1"
 # a row. Off: nkilib stores [d_head, B * q_heads] into [B, q_heads, d_head, 1] element by element (one 4-byte
 # descriptor per element with two query heads a rank; profile: ~11.5 us a layer). Same values.
 TKG_SB_OUT = os.environ.get("MUSE_GLIMMER_TKG_SB_OUT", "0") == "1"
+# MUSE_GLIMMER_MLP_SPLIT=1 (decode with MUSE_GLIMMER_TKG_ATTN): the MLP's gate and up projections as two matmuls on the
+# two column halves of the same [H, 2 * I / tp] weight (exact: the same products). The compiler splits each matmul's
+# columns over a logical core's two physical cores, so each core holds the gate and up columns it multiplies;
+# one matmul over both splits gate onto one core and up onto the other, and silu(gate) * up then waits for a core-to-core
+# copy of 4-byte elements (about 10 us a layer, behind the weight loads on the same DMA engines).
+MLP_SPLIT = os.environ.get("MUSE_GLIMMER_MLP_SPLIT", "0") == "1"
 # the decoder's prefix in the multimodal checkpoint (HF MuseGlimmerForConditionalGeneration)
 SRC = "model.language_model"
 
@@ -391,6 +397,13 @@ class MLP(nn.Module):
         gate, up = (x @ self.gate_up_weight).chunk(2, dim=-1)
         return neuron_collectives.all_reduce(self.attn_tp_group, (F.silu(gate) * up) @ self.down_weight)
 
+    def forward_split(self, x):
+        """MUSE_GLIMMER_MLP_SPLIT: gate and up as two matmuls on the weight's two column halves."""
+        rows = self.down_weight.shape[0]
+        gate = x @ self.gate_up_weight[:, :rows]
+        up = x @ self.gate_up_weight[:, rows:]
+        return neuron_collectives.all_reduce(self.attn_tp_group, (F.silu(gate) * up) @ self.down_weight)
+
 
 class DecoderLayer(nn.Module):
     def __init__(self, config: MuseGlimmerTextConfig, layer_idx: int):
@@ -486,7 +499,8 @@ class MuseGlimmerGraph(nn.Module):
                 else:
                     attn = a.tkg(layer.input_layernorm(h), cos_h, sin_h, inputs, swa_start)
                 h = h + layer.post_attention_layernorm(attn)
-                h = h + layer.post_feedforward_layernorm(layer.mlp(layer.pre_feedforward_layernorm(h)))
+                mlp = layer.mlp.forward_split if MLP_SPLIT else layer.mlp
+                h = h + layer.post_feedforward_layernorm(mlp(layer.pre_feedforward_layernorm(h)))
             h = self.norm(h.index_select(0, sampling_positions))
             logits = self.lm_head(h)
             cap = self.config.logit_cap
