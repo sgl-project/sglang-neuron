@@ -154,6 +154,10 @@ C2BD = os.environ.get("QWEN3_VL_LOWC_C2BD", "0") == "1"
 # the partial sent to the other core is copied out of PSUM on Scalar and Vector at once, and the received partial is
 # added straight from PSUM into x's dtype (no separate copy and cast).
 TRIM = os.environ.get("QWEN3_VL_LOWC_TRIM", "0") == "1"
+# QWEN3_VL_LOWC_NOSKIP=1 (read at trace time; default off; diagnostic): every slot's weight DMA takes the id row whose
+# unused slots are expert 0 (in range), so no runtime-indexed load is skipped; unused slots' affinities are 0, so their
+# weights add exact zeros (more weight bytes a step)
+NOSKIP = os.environ.get("QWEN3_VL_LOWC_NOSKIP", "0") == "1"
 
 
 def tile_slots(T):
@@ -776,7 +780,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     def issue(wb, k0, ns, qmap=_QMAP, split=False):
         for k in range(ns):
             r = nisa.register_alloc()
-            row = 0 if k0 + k < NRAW else 1
+            row = 0 if (k0 + k < NRAW or NOSKIP) else 1
             nisa.register_load(r, tb["ids"][row : row + 1, k0 + k : k0 + k + 1])
             src = w_all.select(dim=0, index=r)
             q1 = _QNAME[qmap[k % len(qmap)]]
