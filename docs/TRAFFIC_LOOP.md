@@ -5292,3 +5292,11 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - Steps at the customer load by requests in flight: mean 5.13; 2-7 requests are 83% of steps and all pad to the
   8 graph (10.97 ms) against 5.27 ms for one request; 37% of the computed rows are padding. Next: graphs 1 2 4 8 13
   (no 6-row graph), node 59.
+- Graphs 1 2 4 8 13 (node 59, pod q3vl-ladder2, ledger cbe66ecc05d44bdf): all 15 graphs warm clean. At 3.44 req/s
+  chat p50 200.8 / 200.1 -> 212.7 / 220.9 tok/s (+6 / +10%, control spread 0.35%), image 203-206 -> 209-213, tool
+  calls 160 both, first token unchanged, moderation p50 115 -> 108-109 ms. Step ms: 1 row 5.27, 2 rows 6.4, 4 rows 9.8,
+  8 rows 11.1, 13 rows 12.8; padded share 0.36 -> 0.19. 13 streams: chat and image inside the control range, tool
+  calls -1.2% (fewer tokens accepted a step). Gate (one at a time) identical, 0 errors.
+- Not shipped yet (MIXED): under load the candidate's tool answers are ~6% longer (mean 354-358 vs 333-336 tokens)
+  and hit the 400 cap more often (46-53 vs 17-34 of 201). The one-at-a-time gate runs on the 1-row graph in both arms,
+  so a batched answer check (validity, length, teacher-forced agreement at 2 and 4 requests) is running, node 59.
