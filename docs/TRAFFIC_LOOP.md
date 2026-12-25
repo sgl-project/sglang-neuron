@@ -5226,3 +5226,10 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - Missed the pre-set 0.15 ms line but is ~25x the noise and gated; kept as an opt-in, not recommended by default yet.
 - Profile (bucket-13 control step, no crash): the two draft steps take 643 us: 400 busy, 243 idle waiting on collectives. Busy: attention 135, untagged 150, draft glue 79; the fused pieces (LM head, norms, MLP, argmax) were 158 us, so at most ~40 us is left there. Next draft lever: the collective waits (243 us) and the draft attention.
 - Needs its own compile cache (kernel sources differ). Logs: q3vl-draftfuse2-logs.
+
+### 2026-12-25: late mask correctness holes fixed (vision e700c6c; QWEN3_VL_SPEC_GRAMMAR_LATE_MASK only)
+- Hole 1 (host load): _late_mask_start (sglang_model.py ~1124) took the last time the previous graph was seen unfinished as the step's earliest start; under host CPU load the host sees a graph finish up to ~10 ms late, so poisoned steps showed write offsets of 1.7-2.2 ms (under the 5.5 ms line) and were not redone. Fix: on the late path a step launches only once the previous graph is seen finished, and the offset counts from the step's own launch start.
+- Hole 2 (no load needed): a late-mask redo on a request's first decode step restored the previous request's draft state, so answers drifted from flag-off. Fix: such a step takes the usual path.
+- Gate (36 unpinned busy loops in the pod): 3 passes, 13/13 identical to flag off, 0 WRONG TOKENS, 0 HTTP 500, 55/55 forced tool calls at 13 streams. Before: 5-12 of 13 broken per pass. No load: 13/13 identical.
+- Cost: forced tool calls 13 streams, no load: 125 tok/s fixed vs 139 unfixed (-10%); the device idles for the finish check and launch. The earlier late-mask gains (13 streams 139 -> 179) were measured with the holes and must be re-measured against late mask off.
+- Ledger: 4 rows (q3vl-latefix). Logs: q3vl-latefix-logs.
