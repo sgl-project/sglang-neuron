@@ -89,6 +89,11 @@ decode graph uses it. Device step 7.41 -> 7.26 ms (layer 133 -> 126 us). 13-sequ
 per stream / total (without it in brackets): text 1 stream 137.4 (135.1), 6 streams 102.1 / 594 (97.3 / 567),
 13 streams 86.8 / 1073 (84.7 / 1048); image 136.0 (134.1), 93.4 / 505 (92.1 / 498), 75.6 / 836 (74.9 / 829); clip
 135.2 (133.7), 87.7 / 447 (87.7 / 445), 68.7 / 703 (68.2 / 699).
+With head-split, also setting the platform's `QWEN3_VL_MOE_ATTN_IOTA_EARLY=1` (the mask's position iota on Vector,
+early, instead of on GpSimd behind the weight-prefetch DMAs) adds a little at one stream: text 137.9, image 137.3, clip
+137.3; 6 and 13 streams unchanged within noise (text 102.0 / 593, 86.4 / 1066; image 93.5 / 505, 75.8 / 839; clip
+88.0 / 448, 68.9 / 704). Its other attention patches do not help here: HWDGE and QKV_ICOL are slower, SMALL_ACT and
+PE_KT change nothing.
 
 `MUSE_GLIMMER_PREFILL_BUCKETS=128,512` (opt-in) adds prefill graphs below the chunk, so a short prompt does not run
 padded to the chunk's graph: text first token 0.099 -> 0.053 s at one stream. The answers stay correct but are no
