@@ -5181,3 +5181,11 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - Exact variants, all hash-equal at 1/4/8 layers, branch q3vl-expio f77d74a (not merged): QWEN3_VL_LOWC_IDFIRST (ids on Scalar) 74.0-76.1 us; exit add on GpSimd + stores on two queues 76.3-76.5; both 73.7-77.4 (mean -1.1 us, ~0.05 ms a step); QWEN3_VL_LOWC_NXTOK (normed x per token on GpSimd) 94.7 us. All refuted under the 0.2 ms line.
 - Exchange trim to the rows the other core reads: at most ~1 of its 2.5 us. Closed by estimate.
 - The remaining expert lever is tensor-engine work on empty slots: busy 55.6 us against a ~39 us used-slots floor.
+
+### 2026-12-25: expert TRIM and C2BD scored separately (plugin 8e29419, node 22, 4 answer sets per arm; pooled with node 95)
+- Teacher-forced agreement, same teacher for all sets: control 0.9669 (spread 0.0010), TRIM alone 0.9675 (0.0016, p 0.60 vs control), TRIM+C2BD 0.9651 (0.0021, p 0.20).
+- Pooled 8 sets per arm: control 0.9663, TRIM+C2BD 0.9646, difference -0.0017, exact permutation p 0.06. Lower in both batches, so the loss is taken as real (C2BD's changed summing order).
+- Decision: TRIM alone kept (exact, passes the gate); C2BD stays off: it is not at least as close to the teacher as the baseline.
+- TRIM alone at the one-layer bench: 81.4 vs 83.5 us per layer (both flags 77.0). Step estimate with TRIM alone: about -0.1 ms at 13 streams (48 layers x ~2 us, estimate, not measured end to end).
+- Profiling note: the device profiler crashes the server (NRT 1006, out-of-bound indirect copy, profiling.py capture) on any captured bucket-13 decode step with TRIM+C2BD on; unprofiled the same stack serves 129 requests with 0 errors. Not a serving bug.
+- Ledger 514843f28c70d473. Logs: q3vl-expertgap-logs (srv2.tgz, pv.txt).
