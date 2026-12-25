@@ -70,6 +70,11 @@ physical core holds the gate and up columns it multiplies; one matmul over both 
 other, and silu(gate) * up waited about 10 us a layer for a core-to-core copy. Device step 7.76 -> 7.51 ms; 13-sequence
 server, per stream / total: text 1 stream 132.6, 6 streams 97.4 / 567, 13 streams 84.7 / 1048 tok/s (128.8, 92.2 / 538,
 76.5 / 951 without it); image 13 streams 74.9 / 831, clip 13 streams 68.2 / 699.
+`MUSE_GLIMMER_NORM_ADD=1` (opt-in, with `MUSE_GLIMMER_TKG_FUSED_NORM`; one-row decode graphs only) runs, after
+each all-reduce, one NKI kernel on one physical core for the norm of the reduced row, the residual add and the norm of
+the sum (the graph's norms split the row over both physical cores and exchange each sum between them). Device step
+7.51 -> 7.41 ms; one stream: text 132.6 -> 135.2, image 129.0 -> 134.1, clip 127.8 -> 133.6 tok/s. The 6-row graph
+lost 4-7% with it, so graphs of more rows keep the graph's norms.
 
 `MUSE_GLIMMER_PREFILL_BUCKETS=128,512` (opt-in) adds prefill graphs below the chunk, so a short prompt does not run
 padded to the chunk's graph: text first token 0.099 -> 0.053 s at one stream. The answers stay correct but are no

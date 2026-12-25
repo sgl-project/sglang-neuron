@@ -71,6 +71,13 @@ TKG_SB_OUT = os.environ.get("MUSE_GLIMMER_TKG_SB_OUT", "0") == "1"
 # one matmul over both splits gate onto one core and up onto the other, and silu(gate) * up then waits for a core-to-core
 # copy of 4-byte elements (about 10 us a layer, behind the weight loads on the same DMA engines).
 MLP_SPLIT = os.environ.get("MUSE_GLIMMER_MLP_SPLIT", "0") == "1"
+# MUSE_GLIMMER_NORM_ADD=1 (decode with MUSE_GLIMMER_TKG_ATTN): after each all-reduce, one NKI kernel on one physical
+# core takes the norm of the all-reduced row, adds it to the residual and norms the sum for the next projection
+# (h = h + norm_a(y); x = norm_b(h)). The graph's norms split the row over the two physical cores, and each norm's
+# sum then crosses between them (two DMA handshakes a norm). One-row decode graphs only: measured at 1 stream
+# 131.9 -> 134.8 tok/s, but the 6-row graph lost 4-7% (text 567 -> 548 tok/s in all) and the 13-row one gained only
+# for text, so the graphs of more rows keep the graph's norms.
+NORM_ADD = os.environ.get("MUSE_GLIMMER_NORM_ADD", "0") == "1"
 # the decoder's prefix in the multimodal checkpoint (HF MuseGlimmerForConditionalGeneration)
 SRC = "model.language_model"
 
@@ -366,6 +373,65 @@ def _tkg_attention_norm_sb_impl(X, gamma_X, eps_X, W_qkv, q_norm, k_norm, norm_e
     return out, k_cache, v_cache
 
 
+def _post_norm_add_impl(Y, R, gamma_a, gamma_b, eps_a, eps_b):
+    """MUSE_GLIMMER_NORM_ADD: h = R + bf16(rms(Y) * gamma_a), x = bf16(rms(h) * gamma_b), on physical core 0.
+    Y, R [B, H] bf16; gamma_a, gamma_b [1, H] fp32 (1 + w for a centered norm). The row lives as [128, B, H / 128]
+    (partition p holds the H / 128 contiguous elements from p * H / 128); the sums over the partitions go through a
+    ones matmul. Returns h and x, [B, H] each."""
+    import nki.isa as nisa
+    import nki.language as nl
+    from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
+
+    B, H = Y.shape
+    P = nl.tile_size.pmax
+    F = H // P
+    h_out = nl.ndarray((B, H), dtype=Y.dtype, buffer=nl.shared_hbm, name="pna_h")
+    x_out = nl.ndarray((B, H), dtype=Y.dtype, buffer=nl.shared_hbm, name="pna_x")
+    _, _, prg_id = get_verified_program_sharding_info("muse_post_norm_add", (0, 1), 2)
+    if prg_id == 0:
+        def rows(t):  # [B, H] in HBM as [P, B, F]
+            return t.reshape_dim(dim=1, shape=[P, F]).permute(dims=[1, 0, 2])
+
+        y = nl.ndarray((P, B, F), dtype=Y.dtype, buffer=nl.sbuf, name="pna_y")
+        r = nl.ndarray((P, B, F), dtype=Y.dtype, buffer=nl.sbuf, name="pna_r")
+        nisa.dma_copy(dst=y, src=rows(Y), dge_mode=3)
+        nisa.dma_copy(dst=r, src=rows(R), dge_mode=3)
+        gammas = []
+        for i, g in enumerate((gamma_a, gamma_b)):
+            gs = nl.ndarray((P, F), dtype=g.dtype, buffer=nl.sbuf, name=f"pna_g{i}")
+            nisa.dma_copy(dst=gs, src=g.flatten_dims(start_dim=0, end_dim=1).reshape_dim(dim=0, shape=[P, F]),
+                          dge_mode=3)
+            gammas.append(gs)
+        ones = nl.ndarray((P, P), dtype=nl.float32, buffer=nl.sbuf, name="pna_ones")
+        nisa.memset(ones, value=1.0)
+
+        def norm(src, gs, eps, dst, tag):
+            sq = nl.ndarray((P, B, F), dtype=nl.float32, buffer=nl.sbuf, name=f"pna_sq{tag}")
+            nisa.activation(sq, op=nl.square, data=src)
+            part = nl.ndarray((P, B), dtype=nl.float32, buffer=nl.sbuf, name=f"pna_part{tag}")
+            nisa.tensor_reduce(part, nl.add, sq, axis=2)
+            tot = nl.ndarray((P, B), dtype=nl.float32, buffer=nl.psum, name=f"pna_tot{tag}")
+            nisa.nc_matmul(stationary=ones, moving=part, dst=tot)
+            e = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"pna_eps{tag}")
+            nisa.memset(e, value=eps)
+            rs = nl.ndarray((P, B), dtype=nl.float32, buffer=nl.sbuf, name=f"pna_rs{tag}")
+            nisa.activation(rs, op=nl.rsqrt, data=tot, scale=1.0 / H, bias=e)
+            xs = nl.ndarray((P, B, F), dtype=nl.float32, buffer=nl.sbuf, name=f"pna_xs{tag}")
+            nisa.tensor_tensor(xs, src, rs.expand_dim(dim=2).broadcast(dim=2, size=F), nl.multiply)
+            nisa.tensor_tensor(dst, xs, gs.expand_dim(dim=1).broadcast(dim=1, size=B), nl.multiply)
+
+        ny = nl.ndarray((P, B, F), dtype=Y.dtype, buffer=nl.sbuf, name="pna_ny")
+        norm(y, gammas[0], eps_a, ny, "a")
+        h = nl.ndarray((P, B, F), dtype=Y.dtype, buffer=nl.sbuf, name="pna_hrow")
+        nisa.tensor_tensor(h, r, ny, nl.add)
+        nisa.dma_copy(dst=rows(h_out), src=h, dge_mode=3)
+        x = nl.ndarray((P, B, F), dtype=Y.dtype, buffer=nl.sbuf, name="pna_xrow")
+        norm(h, gammas[1], eps_b, x, "b")
+        nisa.dma_copy(dst=rows(x_out), src=x, dge_mode=3)
+    return h_out, x_out
+
+
+_post_norm_add = _nki.jit(_post_norm_add_impl) if _nki is not None else None
 _tkg_attention = _nki.jit(_tkg_attention_impl) if _nki is not None else None
 _tkg_attention_norm = _nki.jit(_tkg_attention_norm_impl) if _nki is not None else None
 _tkg_attention_norm_sb = _nki.jit(_tkg_attention_norm_sb_impl) if _nki is not None else None
@@ -489,6 +555,8 @@ class MuseGlimmerGraph(nn.Module):
             sin_h = sin[:, :half].t().unsqueeze(-1).contiguous()
             window = self.config.sliding_window
             swa_start = torch.clamp(inputs.pos_ids - (window - 1), min=0.0)
+            if NORM_ADD and TKG_FUSED_NORM and h.shape[0] == 1:
+                return self._decode_norm_add(h, cos_h, sin_h, inputs, swa_start, sampling_positions)
             for layer in self.layers:
                 a = layer.self_attn
                 if TKG_FUSED_NORM:
@@ -509,6 +577,35 @@ class MuseGlimmerGraph(nn.Module):
             h = layer(h, positions, cos, sin, attn_metadata[layer.self_attn.name])
         h = self.norm(h.index_select(0, sampling_positions))
         logits = self.lm_head(h)
+        cap = self.config.logit_cap
+        return (torch.tanh(logits.float() * (self.config.output_multiplier / cap)) * cap).to(logits.dtype)
+
+    def _decode_norm_add(self, h, cos_h, sin_h, inputs, swa_start, sampling_positions):
+        """MUSE_GLIMMER_NORM_ADD: the TKG decode layers with each all-reduce followed by _post_norm_add (the norm of
+        the all-reduced row, the residual add, and the norm of the sum that the next projection takes)."""
+        from sglang_neuron.backend.stack import wrap_nki
+        from sglang_neuron.utils.hardware_config import get_logical_nc_config
+
+        pna = wrap_nki(_post_norm_add)[get_logical_nc_config()]
+        centered = lambda n: (1.0 + n.weight.float()).view(1, -1)
+        layers = self.layers
+        x = layers[0].input_layernorm(h)
+        for i, layer in enumerate(layers):
+            a = layer.self_attn
+            norm = layer.input_layernorm
+            a.x_eps = norm.eps
+            attn = a.tkg(x, cos_h, sin_h, inputs, swa_start, residual=h, gamma=centered(norm))
+            h, x = pna(attn, h, centered(layer.post_attention_layernorm), centered(layer.pre_feedforward_layernorm),
+                       float(layer.post_attention_layernorm.eps), float(layer.pre_feedforward_layernorm.eps))
+            m = layer.mlp.forward_split(x) if MLP_SPLIT else layer.mlp(x)
+            if i + 1 < len(layers):
+                nxt = layers[i + 1].input_layernorm
+                gamma_b, eps_b = centered(nxt), float(nxt.eps)
+            else:  # the final norm (x * w), row by row, so the sampled rows can be picked after it
+                gamma_b, eps_b = self.norm.weight.float().view(1, -1), float(self.norm.eps)
+            h, x = pna(m, h, centered(layer.post_feedforward_layernorm), gamma_b,
+                       float(layer.post_feedforward_layernorm.eps), eps_b)
+        logits = self.lm_head(x.index_select(0, sampling_positions))
         cap = self.config.logit_cap
         return (torch.tanh(logits.float() * (self.config.output_multiplier / cap)) * cap).to(logits.dtype)
 
