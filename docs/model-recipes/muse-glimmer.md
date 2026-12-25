@@ -74,7 +74,12 @@ server, per stream / total: text 1 stream 132.6, 6 streams 97.4 / 567, 13 stream
 each all-reduce, one NKI kernel on one physical core for the norm of the reduced row, the residual add and the norm of
 the sum (the graph's norms split the row over both physical cores and exchange each sum between them). Device step
 7.51 -> 7.41 ms; one stream: text 132.6 -> 135.2, image 129.0 -> 134.1, clip 127.8 -> 133.6 tok/s. The 6-row graph
-lost 4-7% with it, so graphs of more rows keep the graph's norms.
+lost 4-7% with it, so graphs of more rows keep the graph's norms. With it the norm scales are fp32 and precomputed at
+load, and the attention kernel takes the already-normed row.
+`MUSE_GLIMMER_NORM_ATTN=1` (opt-in, with `MUSE_GLIMMER_NORM_ADD` and `MUSE_GLIMMER_TKG_SB_OUT`; one-row decode graphs)
+runs the norm-add after each MLP all-reduce and the next layer's attention as one NKI kernel. One stream: text 135.3,
+image 131.4, clip 131.4 tok/s, within 1% of NORM_ADD alone; the kernel's input load still waits behind the weight
+prefetch DMAs.
 
 `MUSE_GLIMMER_PREFILL_BUCKETS=128,512` (opt-in) adds prefill graphs below the chunk, so a short prompt does not run
 padded to the chunk's graph: text first token 0.099 -> 0.053 s at one stream. The answers stay correct but are no

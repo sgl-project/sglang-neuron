@@ -78,6 +78,14 @@ MLP_SPLIT = os.environ.get("MUSE_GLIMMER_MLP_SPLIT", "0") == "1"
 # 131.9 -> 134.8 tok/s, but the 6-row graph lost 4-7% (text 567 -> 548 tok/s in all) and the 13-row one gained only
 # for text, so the graphs of more rows keep the graph's norms.
 NORM_ADD = os.environ.get("MUSE_GLIMMER_NORM_ADD", "0") == "1"
+# MUSE_GLIMMER_NORM_ATTN=1 (with MUSE_GLIMMER_NORM_ADD and MUSE_GLIMMER_TKG_SB_OUT, one-row decode): the norm kernel
+# after each MLP all-reduce and the next layer's attention kernel as one kernel; the normed row stays in SBUF as the
+# attention's input, and the attention's QKV weight load can start while the norms wait for the all-reduced row.
+NORM_ATTN = os.environ.get("MUSE_GLIMMER_NORM_ATTN", "0") == "1"
+# with MUSE_GLIMMER_TKG_FUSED_NORM, each norm also holds its kernel gamma as an fp32 [1, H] parameter made at load
+# (1 + w for a centered norm, w for the final one): the same values the decode otherwise computes on the device every
+# step and stores to HBM for the kernels (five 26 KB stores a layer, on the queue of the store before each all-reduce)
+GAMMA_F32 = TKG_ATTN and TKG_FUSED_NORM
 # the decoder's prefix in the multimodal checkpoint (HF MuseGlimmerForConditionalGeneration)
 SRC = "model.language_model"
 
@@ -95,9 +103,17 @@ class CenteredRMSNorm(nn.Module):
         super().__init__()
         self.weight = nn.Parameter(torch.zeros(size, dtype=DTYPE))
         self.eps = eps
+        if GAMMA_F32:
+            self.gamma = nn.Parameter(torch.zeros(1, size, dtype=torch.float32))
+            set_weight_loader(self.gamma, SafetensorsWeightLoader(
+                transform=lambda slices, rank: (1.0 + slices[0][:].float()).view(1, -1)))
 
     def forward(self, x):
         return (_rms(x, self.eps) * (1.0 + self.weight.float())).to(x.dtype)
+
+    def decode(self, x):
+        """forward with the load-time fp32 gamma (GAMMA_F32): the same values, without the per-step 1 + w."""
+        return (_rms(x, self.eps) * self.gamma).to(x.dtype) if GAMMA_F32 else self(x)
 
 
 class RMSNorm(nn.Module):
@@ -107,9 +123,17 @@ class RMSNorm(nn.Module):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(size, dtype=DTYPE))
         self.eps = eps
+        if GAMMA_F32:
+            self.gamma = nn.Parameter(torch.ones(1, size, dtype=torch.float32))
+            set_weight_loader(self.gamma, SafetensorsWeightLoader(
+                transform=lambda slices, rank: slices[0][:].float().view(1, -1)))
 
     def forward(self, x):
         return (_rms(x, self.eps) * self.weight.float()).to(x.dtype)
+
+    def decode(self, x):
+        """forward with the load-time fp32 gamma (GAMMA_F32): the same values, without the per-step 1 + w."""
+        return (_rms(x, self.eps) * self.gamma).to(x.dtype) if GAMMA_F32 else self(x)
 
 
 def column_rows_loader(rows: int) -> SafetensorsWeightLoader:
@@ -158,19 +182,31 @@ class Attention(nn.Module):
         from sglang_neuron.backend.stack import wrap_nki
         from sglang_neuron.utils.hardware_config import get_logical_nc_config
 
-        nq, D = self.num_heads, self.head_dim
-        B = x.shape[0]
-        ones = torch.ones(1, D, dtype=DTYPE, device=x.device)
-        rope = self.use_rope
-        args = (self.qkv_weight, ones, ones, self.eps, cos_half if rope else None, sin_half if rope else None,
-                inputs.table.view(B, -1), self.k_cache, self.v_cache, inputs.active_mask, inputs.update_idx,
-                inputs.pos_ids, inputs.max_context, float(self.q_scale),
-                swa_start if self.sliding_window is not None else None)
-        if residual is None:
+        args = self.tkg_args(x, cos_half, sin_half, inputs, swa_start)
+        if residual is None and TKG_SB_OUT:
+            # x already normed (MUSE_GLIMMER_NORM_ADD's kernel made it): the SBUF-output kernel without its input norm
+            out, _, _ = wrap_nki(_tkg_attention_norm_sb)[get_logical_nc_config()](x.unsqueeze(1), None, 0.0, *args)
+        elif residual is None:
             out, _, _ = wrap_nki(_tkg_attention)[get_logical_nc_config()](x.unsqueeze(1), *args)
         else:
             fn = _tkg_attention_norm_sb if TKG_SB_OUT else _tkg_attention_norm
             out, _, _ = wrap_nki(fn)[get_logical_nc_config()](residual.unsqueeze(1), gamma, float(self.x_eps), *args)
+        return self.tkg_out(out, x)
+
+    def tkg_args(self, x, cos_half, sin_half, inputs, swa_start):
+        """The attention_block_tkg arguments after X (and the input norm's gamma and eps) of a decode step."""
+        D = self.head_dim
+        ones = torch.ones(1, D, dtype=DTYPE, device=x.device)
+        rope = self.use_rope
+        return (self.qkv_weight, ones, ones, self.eps, cos_half if rope else None, sin_half if rope else None,
+                inputs.table.view(x.shape[0], -1), self.k_cache, self.v_cache, inputs.active_mask, inputs.update_idx,
+                inputs.pos_ids, inputs.max_context, float(self.q_scale),
+                swa_start if self.sliding_window is not None else None)
+
+    def tkg_out(self, out, x):
+        """The output gate, o_proj and all-reduce after the kernel; ``out`` the kernel's attention rows."""
+        B = x.shape[0]
+        nq, D = self.num_heads, self.head_dim
         attn = out.reshape(B, nq, D).reshape(B, nq * D).to(DTYPE)  # [B, q_heads, d_head, 1] -> [B, nq * D]
         out = (attn * torch.sigmoid(x @ self.gate_weight)) @ self.o_weight
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
@@ -330,22 +366,24 @@ def _tkg_attention_impl(X, W_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blo
 def _tkg_attention_norm_impl(X, gamma_X, eps_X, W_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table, K_cache,
                              V_cache, attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale,
                              swa_start_pos_ids, out_in_sb=False):
-    """_tkg_attention_impl with the input RMSNorm in the kernel (MUSE_GLIMMER_TKG_FUSED_NORM)."""
+    """_tkg_attention_impl with the input RMSNorm in the kernel (MUSE_GLIMMER_TKG_FUSED_NORM); none when gamma_X is
+    None (X already normed)."""
     from nkilib.core.utils.common_types import QuantizationType
     from nkilib.experimental.transformer.attention_block_tkg import attention_block_tkg
 
+    norm = gamma_X is not None
     return attention_block_tkg(
-        X=X, X_hidden_dim_actual=None, rmsnorm_X_enabled=True, rmsnorm_X_eps=eps_X, rmsnorm_X_gamma=gamma_X,
-        W_qkv=W_qkv, bias_qkv=None, quantization_type_qkv=QuantizationType.NONE, weight_dequant_scale_qkv=None,
-        input_dequant_scale_qkv=None, rmsnorm_QK_pre_rope_enabled=True, rmsnorm_QK_pre_rope_eps=norm_eps,
-        rmsnorm_QK_pre_rope_W_Q=q_norm, rmsnorm_QK_pre_rope_W_K=k_norm, cos=cos, sin=sin, rope_contiguous_layout=True,
-        rmsnorm_QK_post_rope_enabled=False, rmsnorm_QK_post_rope_eps=0.0, rmsnorm_QK_post_rope_W_Q=None,
-        rmsnorm_QK_post_rope_W_K=None, K_cache_transposed=False, active_blocks_table=active_blocks_table,
-        K_cache=K_cache, V_cache=V_cache, attention_mask=attention_mask, sink=None, update_cache=True,
-        kv_cache_update_idx=kv_cache_update_idx, W_out=None, bias_out=None, quantization_type_out=QuantizationType.NONE,
-        weight_dequant_scale_out=None, input_dequant_scale_out=None, transposed_out=False, out_in_sb=out_in_sb,
-        softmax_scale=softmax_scale, pos_ids=pos_ids, swa_start_pos_ids=swa_start_pos_ids,
-        max_context_len=max_context_len)
+        X=X, X_hidden_dim_actual=None, rmsnorm_X_enabled=norm, rmsnorm_X_eps=eps_X if norm else None,
+        rmsnorm_X_gamma=gamma_X, W_qkv=W_qkv, bias_qkv=None, quantization_type_qkv=QuantizationType.NONE,
+        weight_dequant_scale_qkv=None, input_dequant_scale_qkv=None, rmsnorm_QK_pre_rope_enabled=True,
+        rmsnorm_QK_pre_rope_eps=norm_eps, rmsnorm_QK_pre_rope_W_Q=q_norm, rmsnorm_QK_pre_rope_W_K=k_norm, cos=cos,
+        sin=sin, rope_contiguous_layout=True, rmsnorm_QK_post_rope_enabled=False, rmsnorm_QK_post_rope_eps=0.0,
+        rmsnorm_QK_post_rope_W_Q=None, rmsnorm_QK_post_rope_W_K=None, K_cache_transposed=False,
+        active_blocks_table=active_blocks_table, K_cache=K_cache, V_cache=V_cache, attention_mask=attention_mask,
+        sink=None, update_cache=True, kv_cache_update_idx=kv_cache_update_idx, W_out=None, bias_out=None,
+        quantization_type_out=QuantizationType.NONE, weight_dequant_scale_out=None, input_dequant_scale_out=None,
+        transposed_out=False, out_in_sb=out_in_sb, softmax_scale=softmax_scale, pos_ids=pos_ids,
+        swa_start_pos_ids=swa_start_pos_ids, max_context_len=max_context_len)
 
 
 def _tkg_attention_norm_sb_impl(X, gamma_X, eps_X, W_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table,
@@ -361,6 +399,16 @@ def _tkg_attention_norm_sb_impl(X, gamma_X, eps_X, W_qkv, q_norm, k_norm, norm_e
         X, gamma_X, eps_X, W_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table, K_cache, V_cache,
         attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale, swa_start_pos_ids,
         out_in_sb=True)
+    return _store_attn_rows(res), k_cache, v_cache
+
+
+def _store_attn_rows(res):
+    """The SBUF attention output [d_head, B * q_heads] as [B * q_heads, d_head] rows in HBM, by core 0 after a PE
+    transpose (one descriptor a row)."""
+    import nki.isa as nisa
+    import nki.language as nl
+    from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
+
     D, BH = res.shape
     out = nl.ndarray((BH, D), dtype=res.dtype, buffer=nl.shared_hbm, name="attn_rows")
     _, _, prg_id = get_verified_program_sharding_info("muse_tkg_sb_out", (0, 1), 2)
@@ -370,7 +418,90 @@ def _tkg_attention_norm_sb_impl(X, gamma_X, eps_X, W_qkv, q_norm, k_norm, norm_e
         rows = nl.ndarray((BH, D), dtype=res.dtype, buffer=nl.sbuf, name="attn_rows_sb")
         nisa.tensor_copy(rows, ps)
         nisa.dma_copy(out, rows)
-    return out, k_cache, v_cache
+    return out
+
+
+def _norm_add_sb(Y, R, gamma_a, gamma_b, eps_a, eps_b, n_prgs, prg_id, tag):
+    """_post_norm_add's math on every core, in attention_block_tkg's SBUF input layout: [128, B, H / 128] where column
+    c * Hs + j of partition p holds element c * 128 * Hs + p * Hs + j (Hs = H / 128 / n_prgs, c the core's shard).
+    Returns x (the normed sum, bf16, in SBUF); h and x are also stored to HBM, each core its own shard."""
+    import nki.isa as nisa
+    import nki.language as nl
+
+    B, H = Y.shape
+    P = nl.tile_size.pmax
+    F = H // P
+    Fs = F // n_prgs
+
+    def view(t):  # [B, H] in HBM as [P, B, n_prgs, Fs]
+        return t.reshape_dim(dim=1, shape=[n_prgs, P, Fs]).permute(dims=[2, 0, 1, 3])
+
+    def load(dst, src):
+        nisa.dma_copy(dst=dst.reshape((P, B, n_prgs, Fs)), src=view(src))
+
+    y = nl.ndarray((P, B, F), dtype=Y.dtype, buffer=nl.sbuf, name=f"{tag}_y")
+    r = nl.ndarray((P, B, F), dtype=Y.dtype, buffer=nl.sbuf, name=f"{tag}_r")
+    load(y, Y)
+    load(r, R)
+    gammas = []
+    for i, g in enumerate((gamma_a, gamma_b)):
+        gs = nl.ndarray((P, F), dtype=g.dtype, buffer=nl.sbuf, name=f"{tag}_g{i}")
+        nisa.dma_copy(dst=gs.reshape((P, n_prgs, Fs)),
+                      src=g.reshape_dim(dim=1, shape=[n_prgs, P, Fs]).permute(dims=[2, 0, 1, 3])
+                      .flatten_dims(start_dim=1, end_dim=2))
+        gammas.append(gs)
+    ones = nl.ndarray((P, P), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_ones")
+    nisa.memset(ones, value=1.0)
+
+    def norm(src, gs, eps, dst, k):
+        sq = nl.ndarray((P, B, F), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_sq{k}")
+        nisa.tensor_tensor(sq, src, src, nl.multiply, engine=nisa.vector_engine)
+        part = nl.ndarray((P, B), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_part{k}")
+        nisa.tensor_reduce(part, nl.add, sq, axis=2)
+        tot = nl.ndarray((P, B), dtype=nl.float32, buffer=nl.psum, name=f"{tag}_tot{k}")
+        nisa.nc_matmul(stationary=ones, moving=part, dst=tot)
+        ms = nl.ndarray((P, B), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_ms{k}")
+        nisa.tensor_scalar(ms, tot, op0=nl.multiply, operand0=1.0 / H, op1=nl.add, operand1=eps,
+                           engine=nisa.vector_engine)
+        rs = nl.ndarray((P, B), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_rs{k}")
+        nisa.tensor_scalar(rs, ms, op0=nl.rsqrt, operand0=None, engine=nisa.gpsimd_engine)
+        xs = nl.ndarray((P, B, F), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_xs{k}")
+        nisa.tensor_tensor(xs, src, rs.expand_dim(dim=2).broadcast(dim=2, size=F), nl.multiply)
+        nisa.tensor_tensor(dst, xs, gs.expand_dim(dim=1).broadcast(dim=1, size=B), nl.multiply)
+
+    def store(dst_hbm, src):
+        shard = src.reshape((P, B, n_prgs, Fs))[:, :, prg_id:prg_id + 1, :]
+        nisa.dma_copy(dst=view(dst_hbm).slice(dim=2, start=prg_id, end=prg_id + 1), src=shard)
+
+    h_out = nl.ndarray((B, H), dtype=Y.dtype, buffer=nl.shared_hbm, name=f"{tag}_h")
+    x_out = nl.ndarray((B, H), dtype=Y.dtype, buffer=nl.shared_hbm, name=f"{tag}_x")
+    ny = nl.ndarray((P, B, F), dtype=Y.dtype, buffer=nl.sbuf, name=f"{tag}_ny")
+    norm(y, gammas[0], eps_a, ny, "a")
+    h = nl.ndarray((P, B, F), dtype=Y.dtype, buffer=nl.sbuf, name=f"{tag}_hrow")
+    nisa.tensor_tensor(h, r, ny, nl.add)
+    store(h_out, h)
+    x = nl.ndarray((P, B, F), dtype=Y.dtype, buffer=nl.sbuf, name=f"{tag}_xrow")
+    norm(h, gammas[1], eps_b, x, "b")
+    store(x_out, x)
+    return x, h_out, x_out
+
+
+def _norm_add_attention_sb_impl(Y, R, gamma_a, gamma_b, eps_a, eps_b, W_qkv, q_norm, k_norm, norm_eps, cos, sin,
+                                active_blocks_table, K_cache, V_cache, attention_mask, kv_cache_update_idx, pos_ids,
+                                max_context_len, softmax_scale, swa_start_pos_ids):
+    """MUSE_GLIMMER_NORM_ATTN: _post_norm_add after the MLP all-reduce and the next layer's attention in one kernel.
+    The normed row stays in SBUF as the attention's input (no input norm in the kernel, no HBM round trip), and the
+    attention's own loads (its QKV weights first) can start while the norms wait for the all-reduced row. Returns h,
+    x (the normed row, for the output gate) and the attention rows as _tkg_attention_norm_sb_impl."""
+    from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
+
+    _, n_prgs, prg_id = get_verified_program_sharding_info("muse_norm_attn", (0, 1), 2)
+    x_sb, h_out, x_out = _norm_add_sb(Y, R, gamma_a, gamma_b, eps_a, eps_b, n_prgs, prg_id, "nat")
+    res, k_cache, v_cache = _tkg_attention_norm_impl(
+        x_sb, None, 0.0, W_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table, K_cache, V_cache,
+        attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale, swa_start_pos_ids,
+        out_in_sb=True)
+    return h_out, x_out, _store_attn_rows(res), k_cache, v_cache
 
 
 def _post_norm_add_impl(Y, R, gamma_a, gamma_b, eps_a, eps_b):
@@ -406,16 +537,19 @@ def _post_norm_add_impl(Y, R, gamma_a, gamma_b, eps_a, eps_b):
         nisa.memset(ones, value=1.0)
 
         def norm(src, gs, eps, dst, tag):
+            # no activation-engine function here: its rsqrt reloaded the engine's function table (1.3 us, once a
+            # kernel, on the chain), so the square is a vector multiply and the rsqrt runs on GpSimd
             sq = nl.ndarray((P, B, F), dtype=nl.float32, buffer=nl.sbuf, name=f"pna_sq{tag}")
-            nisa.activation(sq, op=nl.square, data=src)
+            nisa.tensor_tensor(sq, src, src, nl.multiply, engine=nisa.vector_engine)
             part = nl.ndarray((P, B), dtype=nl.float32, buffer=nl.sbuf, name=f"pna_part{tag}")
             nisa.tensor_reduce(part, nl.add, sq, axis=2)
             tot = nl.ndarray((P, B), dtype=nl.float32, buffer=nl.psum, name=f"pna_tot{tag}")
             nisa.nc_matmul(stationary=ones, moving=part, dst=tot)
-            e = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf, name=f"pna_eps{tag}")
-            nisa.memset(e, value=eps)
+            ms = nl.ndarray((P, B), dtype=nl.float32, buffer=nl.sbuf, name=f"pna_ms{tag}")
+            nisa.tensor_scalar(ms, tot, op0=nl.multiply, operand0=1.0 / H, op1=nl.add, operand1=eps,
+                              engine=nisa.vector_engine)
             rs = nl.ndarray((P, B), dtype=nl.float32, buffer=nl.sbuf, name=f"pna_rs{tag}")
-            nisa.activation(rs, op=nl.rsqrt, data=tot, scale=1.0 / H, bias=e)
+            nisa.tensor_scalar(rs, ms, op0=nl.rsqrt, operand0=None, engine=nisa.gpsimd_engine)
             xs = nl.ndarray((P, B, F), dtype=nl.float32, buffer=nl.sbuf, name=f"pna_xs{tag}")
             nisa.tensor_tensor(xs, src, rs.expand_dim(dim=2).broadcast(dim=2, size=F), nl.multiply)
             nisa.tensor_tensor(dst, xs, gs.expand_dim(dim=1).broadcast(dim=1, size=B), nl.multiply)
@@ -435,6 +569,7 @@ _post_norm_add = _nki.jit(_post_norm_add_impl) if _nki is not None else None
 _tkg_attention = _nki.jit(_tkg_attention_impl) if _nki is not None else None
 _tkg_attention_norm = _nki.jit(_tkg_attention_norm_impl) if _nki is not None else None
 _tkg_attention_norm_sb = _nki.jit(_tkg_attention_norm_sb_impl) if _nki is not None else None
+_norm_add_attention_sb = _nki.jit(_norm_add_attention_sb_impl) if _nki is not None else None
 
 
 def _rope(x, cos, sin):
@@ -561,15 +696,15 @@ class MuseGlimmerGraph(nn.Module):
                 a = layer.self_attn
                 if TKG_FUSED_NORM:
                     norm = layer.input_layernorm
-                    gamma = (1.0 + norm.weight.float()).view(1, -1)
+                    gamma = norm.gamma if GAMMA_F32 else (1.0 + norm.weight.float()).view(1, -1)
                     a.x_eps = norm.eps
-                    attn = a.tkg(norm(h), cos_h, sin_h, inputs, swa_start, residual=h, gamma=gamma)
+                    attn = a.tkg(norm.decode(h), cos_h, sin_h, inputs, swa_start, residual=h, gamma=gamma)
                 else:
                     attn = a.tkg(layer.input_layernorm(h), cos_h, sin_h, inputs, swa_start)
-                h = h + layer.post_attention_layernorm(attn)
+                h = h + layer.post_attention_layernorm.decode(attn)
                 mlp = layer.mlp.forward_split if MLP_SPLIT else layer.mlp
-                h = h + layer.post_feedforward_layernorm(mlp(layer.pre_feedforward_layernorm(h)))
-            h = self.norm(h.index_select(0, sampling_positions))
+                h = h + layer.post_feedforward_layernorm.decode(mlp(layer.pre_feedforward_layernorm.decode(h)))
+            h = self.norm.decode(h.index_select(0, sampling_positions))
             logits = self.lm_head(h)
             cap = self.config.logit_cap
             return (torch.tanh(logits.float() * (self.config.output_multiplier / cap)) * cap).to(logits.dtype)
@@ -587,22 +722,34 @@ class MuseGlimmerGraph(nn.Module):
         from sglang_neuron.utils.hardware_config import get_logical_nc_config
 
         pna = wrap_nki(_post_norm_add)[get_logical_nc_config()]
-        centered = lambda n: (1.0 + n.weight.float()).view(1, -1)
+        centered = lambda n: n.gamma
         layers = self.layers
-        x = layers[0].input_layernorm(h)
+        x = layers[0].input_layernorm.decode(h)
+        pending = None
         for i, layer in enumerate(layers):
-            a = layer.self_attn
-            norm = layer.input_layernorm
-            a.x_eps = norm.eps
-            attn = a.tkg(x, cos_h, sin_h, inputs, swa_start, residual=h, gamma=centered(norm))
+            # x is this layer's normed input (the previous kernel's second norm), so the attention kernel skips its own
+            if pending is None:
+                attn = layer.self_attn.tkg(x, cos_h, sin_h, inputs, swa_start)
+            else:  # NORM_ATTN: the attention already ran inside the previous layer's norm kernel
+                attn = pending[0].tkg_out(pending[1], x)
+                pending = None
             h, x = pna(attn, h, centered(layer.post_attention_layernorm), centered(layer.pre_feedforward_layernorm),
                        float(layer.post_attention_layernorm.eps), float(layer.pre_feedforward_layernorm.eps))
             m = layer.mlp.forward_split(x) if MLP_SPLIT else layer.mlp(x)
+            if i + 1 < len(layers) and NORM_ATTN and TKG_SB_OUT:
+                # this MLP's norm-add and the next layer's attention kernel in one; its output gate etc. after it
+                nxt, a = layers[i + 1].input_layernorm, layers[i + 1].self_attn
+                h, x, rows, _, _ = wrap_nki(_norm_add_attention_sb)[get_logical_nc_config()](
+                    m, h, centered(layer.post_feedforward_layernorm), centered(nxt),
+                    float(layer.post_feedforward_layernorm.eps), float(nxt.eps),
+                    *a.tkg_args(x, cos_h, sin_h, inputs, swa_start))
+                pending = (a, rows)
+                continue
             if i + 1 < len(layers):
                 nxt = layers[i + 1].input_layernorm
                 gamma_b, eps_b = centered(nxt), float(nxt.eps)
             else:  # the final norm (x * w), row by row, so the sampled rows can be picked after it
-                gamma_b, eps_b = self.norm.weight.float().view(1, -1), float(self.norm.eps)
+                gamma_b, eps_b = self.norm.gamma, float(self.norm.eps)
             h, x = pna(m, h, centered(layer.post_feedforward_layernorm), gamma_b,
                        float(layer.post_feedforward_layernorm.eps), eps_b)
         logits = self.lm_head(x.index_select(0, sampling_positions))
@@ -631,6 +778,8 @@ class MuseGlimmerGraph(nn.Module):
     def hf_weight_mappings(self) -> dict:
         m = {"embed_tokens.weight": f"{SRC}.embed_tokens.weight", "norm.weight": f"{SRC}.norm.weight",
              "lm_head.weight": "lm_head.weight"}
+        if GAMMA_F32:
+            m["norm.gamma"] = f"{SRC}.norm.weight"
         for i in range(len(self.layers)):
             s, d = f"{SRC}.layers.{i}", f"layers.{i}"
             m[f"{d}.self_attn.qkv_weight"] = [f"{s}.self_attn.{n}_proj.weight" for n in "qkv"]
@@ -639,6 +788,8 @@ class MuseGlimmerGraph(nn.Module):
             for n in ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm",
                       "post_feedforward_layernorm"):
                 m[f"{d}.{n}.weight"] = f"{s}.{n}.weight"
+                if GAMMA_F32:
+                    m[f"{d}.{n}.gamma"] = f"{s}.{n}.weight"
             m[f"{d}.mlp.gate_up_weight"] = [f"{s}.mlp.gate_proj.weight", f"{s}.mlp.up_proj.weight"]
             m[f"{d}.mlp.down_weight"] = f"{s}.mlp.down_proj.weight"
         return m
@@ -649,7 +800,7 @@ class MuseGlimmerGraph(nn.Module):
         state = checkpoint.load_sharded_pipelined(self.tp_group.rank_in_group, self.tp_group.world_size, self,
                                                   self.hf_weight_mappings(), device).state_dict
         for k, t in state.items():
-            if t.dtype != DTYPE:
+            if t.dtype != DTYPE and not k.endswith(".gamma"):
                 state[k] = t.to(DTYPE)
         missing = sorted(set(dict(self.named_parameters())) - set(state))
         if missing:
