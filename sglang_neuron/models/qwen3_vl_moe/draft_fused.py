@@ -71,14 +71,12 @@ def _rms(x_sb, w_sb, R, H, eps):
 
 
 def _transpose(x_sb, R, K):
-    """[R, K * 128] bf16 SBUF -> [128, K, R] (column k * 128 + p on partition p): K PE transposes into one PSUM tile,
-    one copy out (K * R <= 1024)."""
-    kernel_assert(K * R <= 1024, "the transposes share one PSUM bank: K * R <= 1024")
-    tp = nl.ndarray((P, K, R), dtype=nl.bfloat16, buffer=nl.psum)
-    for k in range(K):
-        nisa.nc_transpose(dst=tp[0:P, k, 0:R], data=x_sb[0:R, k * P:(k + 1) * P])
+    """[R, K * 128] bf16 SBUF -> [128, K, R] (column k * 128 + p on partition p): K PE transposes, each copied out."""
     xT = nl.ndarray((P, K, R), dtype=nl.bfloat16, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=xT, src=tp, engine=nisa.engine.vector)
+    for k in range(K):
+        tp = nl.ndarray((P, R), dtype=nl.bfloat16, buffer=nl.psum)
+        nisa.nc_transpose(dst=tp, data=x_sb[:, k * P:(k + 1) * P])
+        nisa.tensor_copy(dst=xT[:, k, :], src=tp, engine=nisa.engine.vector if k % 2 == 0 else nisa.engine.scalar)
     return xT
 
 
@@ -183,14 +181,12 @@ def draft_mlp(a, hid, w_post, w_gu, w_down, sel=None, eps=1e-6):
     act = nl.ndarray((P, KI * P), dtype=nl.bfloat16, buffer=nl.sbuf)[:R]
     nisa.tensor_tensor(dst=act[0:R, 0:I], data1=sg, data2=gu[0:R, I:I2], op=nl.multiply, engine=nisa.engine.vector)
     # act^T [128, KI, R]; the last tile holds I - (KI - 1) * 128 rows
-    tp = nl.ndarray((P, KI, R), dtype=nl.bfloat16, buffer=nl.psum)
-    for j in range(KI):
-        rows = min(P, I - j * P)
-        nisa.nc_transpose(dst=tp[0:rows, j, 0:R], data=act[0:R, j * P:j * P + rows])
     aT = nl.ndarray((P, KI, R), dtype=nl.bfloat16, buffer=nl.sbuf)
     for j in range(KI):
         rows = min(P, I - j * P)
-        nisa.tensor_copy(dst=aT[0:rows, j, 0:R], src=tp[0:rows, j, 0:R], engine=nisa.engine.vector)
+        tp = nl.ndarray((P, R), dtype=nl.bfloat16, buffer=nl.psum)[:rows]
+        nisa.nc_transpose(dst=tp, data=act[:, j * P:j * P + rows])
+        nisa.tensor_copy(dst=aT[0:rows, j, :], src=tp, engine=nisa.engine.vector)
     nb = -(-Hc // BANK)
     ps = nl.ndarray((R, nb, BANK), dtype=nl.float32, buffer=nl.psum)
     for j, (w_sb, rows) in enumerate(wdn):
