@@ -8,7 +8,12 @@ block's embedding, then its three deepstack features, the layout SGLang's Qwen3-
 
 One compiled graph serves one image grid, so the server serves one size, ``VISION_GRID`` (t, h, w in 16-pixel patches;
 default 1 x 30 x 52, an 832x480 image, 390 image tokens). The graph's output carries one zero row after the image's
-rows: a text token's index points at it, so the prefill graph splices nothing and adds no deepstack at text rows."""
+rows: a text token's index points at it, so the prefill graph splices nothing and adds no deepstack at text rows.
+
+Video input (QWEN3_VL_VIDEO=1): one more graph of the same tower for one video grid, the clip lbw-web sends (12 frames,
+16 fps, 352x208; sglang_patches/qwen3_vl_video.py). Its patches attend within their temporal group only (HF's
+cu_seqlens: h*w patches per group, t groups), and its rows are the groups' rows in order. Both graphs emit the same
+row count (the larger of the two grids', zero rows after a grid's own), so the prefill graph takes either."""
 
 import logging
 import os
@@ -38,6 +43,19 @@ SP_ENV = "QWEN3_VL_VISION_SP"
 # still run the same programs in the same order. The rows stay cached for the prefill (EARLY_CACHE_ENTRIES images).
 EARLY_ENV = "QWEN3_VL_VISION_EARLY"
 EARLY_CACHE_ENTRIES = 32
+# QWEN3_VL_VIDEO=1: serve video input too (one more tower graph, VIDEO_GRID_ENV; the prefill graph's row count becomes
+# the larger of the image and video grids')
+VIDEO_ENV = "QWEN3_VL_VIDEO"
+# t,h,w of the one video grid served, in patches; default derived from the checkpoint's video processor (video_grid)
+VIDEO_GRID_ENV = "QWEN3_VL_VIDEO_GRID"
+# the one video input served: what lbw-web's /api/describe sends (an H.264 mp4 of its newest 12 frames at 16 fps,
+# downscaled to 352 px wide)
+VIDEO_FRAMES = 12
+VIDEO_FPS = 16.0
+VIDEO_SIZE = (352, 208)  # width, height
+# QWEN3_VL_VIDEO_DIGEST=1: the tokenizer logs the sha256 of each video request's fp32 patches (the gate compares them
+# with the CPU reference's; sglang_patches/qwen3_vl_video.py)
+VIDEO_DIGEST_ENV = "QWEN3_VL_VIDEO_DIGEST"
 # the image processor's normalization (Qwen3-VL's preprocessor_config: image_mean = image_std = 0.5 per channel), for
 # uint8 features (sglang_patches/qwen3_vl_image_size.py, QWEN3_VL_PIXELS_U8)
 U8_NORM = (0.5, 0.5)
@@ -53,21 +71,75 @@ def served_grid() -> tuple:
     return grid
 
 
+def video_enabled() -> bool:
+    return os.environ.get(VIDEO_ENV, "0") == "1"
+
+
+def video_grid(model_dir=None) -> tuple:
+    """t, h, w in patches of the served video (VIDEO_FRAMES frames of VIDEO_SIZE): QWEN3_VL_VIDEO_GRID, else what the
+    checkpoint's HF video processor gives it (its smart_resize to multiples of patch x merge within its pixel bounds,
+    t = frames / temporal patch)."""
+    raw = os.environ.get(VIDEO_GRID_ENV)
+    if raw:
+        grid = tuple(int(x) for x in raw.replace("x", ",").split(","))
+        if len(grid) != 3:
+            raise ValueError(f"{VIDEO_GRID_ENV}={raw!r}: give t,h,w in patches, e.g. 6,12,22")
+        return grid
+    import json
+    import math
+
+    from transformers.models.qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoProcessor, smart_resize
+
+    cfg = {}
+    path = os.path.join(model_dir or "", "video_preprocessor_config.json")
+    if model_dir and os.path.isfile(path):
+        with open(path) as f:
+            cfg = json.load(f)
+    size = cfg.get("size") or Qwen3VLVideoProcessor.size
+    patch = int(cfg.get("patch_size", Qwen3VLVideoProcessor.patch_size))
+    merge = int(cfg.get("merge_size", Qwen3VLVideoProcessor.merge_size))
+    tps = int(cfg.get("temporal_patch_size", Qwen3VLVideoProcessor.temporal_patch_size))
+    w, h = VIDEO_SIZE
+    rh, rw = smart_resize(num_frames=VIDEO_FRAMES, height=h, width=w, temporal_factor=tps, factor=patch * merge,
+                          min_pixels=size["shortest_edge"], max_pixels=size["longest_edge"])
+    grid = (math.ceil(VIDEO_FRAMES / tps), rh // patch, rw // patch)
+    logger.info("Qwen3-VL video: %d frames of %dx%d -> the processor's %dx%d (multiples of %d), grid %s (t, h, w "
+                "patches; pixel bounds %s)", VIDEO_FRAMES, w, h, rw, rh, patch * merge, grid, size)
+    return grid
+
+
+def modality_name(item) -> str:
+    modality = getattr(item, "modality", None)
+    return str(getattr(modality, "name", modality or "")).upper()
+
+
 class VisionEncoder:
     """The tower on this rank's device, compiled for ``served_grid()``. ``rows_for(item)`` returns the image's
-    ``[rows + 1, out_hidden * 4]`` device tensor (the last row zeros), cached by the item's hash."""
+    ``[rows + 1, out_hidden * 4]`` device tensor (the last row zeros), cached by the item's hash. With video on
+    (QWEN3_VL_VIDEO=1), ``self.video`` is a second encoder over the same weights for the video grid; ``rows`` is then
+    the larger grid's row count, both graphs' output rows."""
 
-    def __init__(self, hf_config, tp_group, dtype=torch.bfloat16):
+    def __init__(self, hf_config, tp_group, dtype=torch.bfloat16, grid=None, video=False, shared=None):
         from sglang_neuron.diffusion.models.minimax_h3.encoders import NeuronQwen3VLVisionModel
 
+        self.hf_config = hf_config
         self.vision_config = vc = hf_config.vision_config
-        self.grid = served_grid()
+        self.is_video = video
+        self.grid = tuple(grid) if grid is not None else served_grid()
         t, h, w = self.grid
         merge = vc.spatial_merge_size
         if h % merge or w % merge:
-            raise ValueError(f"{GRID_ENV}: the grid {self.grid} does not merge by {merge}")
+            raise ValueError(f"{VIDEO_GRID_ENV if video else GRID_ENV}: the grid {self.grid} does not merge by {merge}")
+        if not video and t != 1:
+            raise ValueError(f"{GRID_ENV}: an image grid has t = 1, not {t}")
         self.patches = t * h * w
-        self.rows = self.patches // merge ** 2
+        # the grid's own rows (merged 2x2 blocks), and the graph's output rows before its zero row (``rows``: the
+        # larger of the image and video grids' when video is on)
+        self.grid_rows = self.patches // merge ** 2
+        self.rows = self.grid_rows
+        # attention segments: HF's cu_seqlens repeat h*w per temporal group, so a video's patches attend within
+        # their own group (an image is one segment)
+        self.segments = t if video else 1
         self.width = vc.out_hidden_size * (1 + len(vc.deepstack_visual_indexes))
         self.patch_width = vc.in_channels * vc.temporal_patch_size * vc.patch_size ** 2
         self.dtype = dtype
@@ -82,15 +154,29 @@ class VisionEncoder:
             step = merge ** 2
             # the rank's rows: the patches split into equal blocks of whole 2x2 merges, the last block padded
             self.sp_rows = -(-self.patches // (self.sp_size * step)) * step
-            # every rank creates every one-rank group, in the same order; the tower's layers take this rank's own
-            mine = None
-            for r in ranks:
-                pg = dist.new_group(ranks=[r])
-                if r == dist.get_rank():
-                    mine = pg
-            tp_group = mine
-        self.module_group = tp_group
-        self.module = NeuronQwen3VLVisionModel(vc, dtype=dtype, tp_group=tp_group)
+            if shared is None:
+                # every rank creates every one-rank group, in the same order; the tower's layers take this rank's own
+                mine = None
+                for r in ranks:
+                    pg = dist.new_group(ranks=[r])
+                    if r == dist.get_rank():
+                        mine = pg
+                tp_group = mine
+        if shared is not None:
+            # the video graph: the image encoder's tower module (its weights, its groups)
+            self.module_group, self.module = shared.module_group, shared.module
+        else:
+            self.module_group = tp_group
+            self.module = NeuronQwen3VLVisionModel(vc, dtype=dtype, tp_group=tp_group)
+        self.video = None
+        if shared is None and video_enabled():
+            self.video = VisionEncoder(hf_config, self.tp_group, dtype, grid=video_grid(hf_config._name_or_path),
+                                       video=True, shared=self)
+            self.rows = self.video.rows = max(self.grid_rows, self.video.grid_rows)
+            logger.info("Qwen3-VL vision: video on (%s=1), video grid %s (%d patches, %d tokens in %d groups of %d), "
+                        "image grid %s (%d tokens); both tower graphs emit %d rows", VIDEO_ENV, self.video.grid,
+                        self.video.patches, self.video.grid_rows, self.video.segments,
+                        self.video.grid_rows // self.video.segments, self.grid, self.grid_rows, self.rows)
         self.compiled = None
         self.device = None
         self._host_inputs = None
@@ -103,6 +189,8 @@ class VisionEncoder:
         n = load_checkpoint(self.module, checkpoint_path, prefix="model.visual.", tp_group=self.module_group)
         self.module.to(device)
         self.device = device
+        if self.video is not None:
+            self.video.device = device
         logger.info("Qwen3-VL vision tower: %d tensors loaded onto %s, grid %s (%d patches, %d image tokens)", n,
                     device, self.grid, self.patches, self.rows)
         return n
@@ -129,6 +217,13 @@ class VisionEncoder:
                 cos = self._rows(inputs[2], lo, n, dim=0, fill=1.0)
                 sin = self._rows(inputs[3], lo, n, dim=0)
                 inputs = [idx, wts, cos, sin]
+                if self.segments > 1:
+                    # each query row's and each key's temporal group (the padded query rows read the last group's
+                    # keys, so their softmax has terms; their rows are dropped)
+                    seg = self.patches // self.segments
+                    q_seg = (torch.arange(lo, lo + n) // seg).clamp(max=self.segments - 1).to(torch.int32)
+                    k_seg = (torch.arange(self.patches) // seg).to(torch.int32)
+                    inputs += [q_seg, k_seg]
             self._host_inputs = [x.to(self.device) for x in inputs]
         return self._host_inputs
 
@@ -142,7 +237,7 @@ class VisionEncoder:
         shape[dim] = n - part.shape[dim]
         return torch.cat([part, torch.full(shape, fill, dtype=x.dtype)], dim=dim)
 
-    def _sp_attention(self, attn, x, cos, sin):
+    def _sp_attention(self, attn, x, cos, sin, seg=None):
         import torch.distributed._functional_collectives as funcol
         from transformers.models.qwen3_vl.modeling_qwen3_vl import apply_rotary_pos_emb_vision
 
@@ -154,11 +249,15 @@ class VisionEncoder:
         kv = funcol.all_gather_tensor(kv, 0, self.tp_group)[:self.patches].view(self.patches, heads, 2 * dim)
         k, v = kv[..., :dim], kv[..., dim:]
         scores = torch.einsum("shd,nhd->hsn", q.to(x.dtype), k).float() * attn.scale
+        if seg is not None:
+            # a video: each patch attends to its own temporal group's patches only
+            same = seg[0].unsqueeze(1) == seg[1].unsqueeze(0)
+            scores = scores.masked_fill(~same.unsqueeze(0), float("-inf"))
         probs = torch.softmax(scores, dim=-1).to(x.dtype)
         out = torch.einsum("hsn,nhd->shd", probs, v).reshape(rows, heads * dim)
         return torch.matmul(out, attn.proj.weight) + attn.proj.bias
 
-    def _sp_forward(self, pixel_values, pos_indices, pos_weights, cos, sin):
+    def _sp_forward(self, pixel_values, pos_indices, pos_weights, cos, sin, seg=None):
         import torch.distributed._functional_collectives as funcol
 
         m = self.module
@@ -167,20 +266,60 @@ class VisionEncoder:
         hidden = hidden + pos.to(hidden.dtype)
         features = []
         for layer_idx, block in enumerate(m.blocks):
-            hidden = hidden + self._sp_attention(block.attn, block.norm1(hidden), cos, sin)
+            hidden = hidden + self._sp_attention(block.attn, block.norm1(hidden), cos, sin, seg)
             hidden = hidden + block.mlp(block.norm2(hidden))
             if layer_idx in m.deepstack_visual_indexes:
                 features.append(m.deepstack_merger_list[m.deepstack_visual_indexes.index(layer_idx)](hidden))
         local = torch.cat([m.merger(hidden)] + features, dim=-1).contiguous()
-        return funcol.all_gather_tensor(local, 0, self.tp_group)[:self.rows]
+        return funcol.all_gather_tensor(local, 0, self.tp_group)[:self.grid_rows]
 
-    def _forward(self, pixel_values, pos_indices, pos_weights, cos, sin):
+    def _segment_attention(self, attn, x, cos, sin):
+        """NeuronQwen3VLVisionAttention's forward with each temporal group its own attention segment: the groups are
+        contiguous and equal (h*w patches), so they fold into the flash attention's batch next to the heads."""
+        import torch.distributed as dist
+        from transformers.models.qwen3_vl.modeling_qwen3_vl import apply_rotary_pos_emb_vision
+
+        import sglang_neuron.diffusion.vn.functional as NF
+        from sglang_neuron.diffusion.vn.functional.attention.attention_cte import flash_attention
+        from sglang_neuron.diffusion.vn.functional.attention.o_proj import o_proj
+
+        S, t = x.shape[0], self.segments
+        heads, dim = attn.num_heads, attn.head_dim
+        qkv = NF.qkv_proj(hidden=x.unsqueeze(0), qkv_weights=attn.qkv.weight, bias=attn.qkv.bias.unsqueeze(0)).squeeze(0)
+        q, k, v = qkv.view(S, 3, heads, dim).unbind(1)
+        q, k = apply_rotary_pos_emb_vision(q, k, cos, sin)
+        q, k, v = (y.transpose(0, 1).reshape(heads * t, S // t, dim) for y in (q, k, v))
+        out = flash_attention(q, k, v, scale=attn.scale, causal_mask=False, tp_q=True, tp_k=True)
+        out = out.reshape(heads, S, dim)
+        output = o_proj(out.transpose(1, 2).unsqueeze(0), attn.proj.weight).squeeze(0)
+        if attn.tp_size > 1:
+            dist.all_reduce(output, group=attn.tp_group)
+        return output + attn.proj.bias
+
+    def _segment_forward(self, pixel_values, pos_indices, pos_weights, cos, sin):
+        """NeuronQwen3VLVisionModel's forward over a video's temporal groups (``_segment_attention``)."""
+        m = self.module
+        hidden = m.patch_embed(pixel_values)
+        pos = (m.pos_embed(pos_indices.long()) * pos_weights[..., None]).sum(0)
+        hidden = hidden + pos.to(hidden.dtype)
+        features = []
+        for layer_idx, block in enumerate(m.blocks):
+            hidden = hidden + self._segment_attention(block.attn, block.norm1(hidden), cos, sin)
+            hidden = hidden + block.mlp(block.norm2(hidden))
+            if layer_idx in m.deepstack_visual_indexes:
+                features.append(m.deepstack_merger_list[m.deepstack_visual_indexes.index(layer_idx)](hidden))
+        return torch.cat([m.merger(hidden)] + features, dim=-1)
+
+    def _forward(self, pixel_values, pos_indices, pos_weights, cos, sin, *seg):
         if self.sp:
-            out = self._sp_forward(pixel_values, pos_indices, pos_weights, cos, sin)
-            return torch.cat([out, out.new_zeros(1, out.shape[-1])], dim=0)
-        out = self.module(pixel_values, pos_indices, pos_weights, cos, sin)[0]
-        # the row a text token's index reads: zeros, so the splice keeps its text embedding and adds no deepstack
-        return torch.cat([out, out.new_zeros(1, out.shape[-1])], dim=0)
+            out = self._sp_forward(pixel_values, pos_indices, pos_weights, cos, sin, tuple(seg) if seg else None)
+        elif self.segments > 1:
+            out = self._segment_forward(pixel_values, pos_indices, pos_weights, cos, sin)
+        else:
+            out = self.module(pixel_values, pos_indices, pos_weights, cos, sin)[0]
+        # the row a text token's index reads: zeros, so the splice keeps its text embedding and adds no deepstack;
+        # rows past the grid's own (the other grid is larger) are zeros too, and no index reads them
+        return torch.cat([out, out.new_zeros(self.rows + 1 - out.shape[0], out.shape[-1])], dim=0)
 
     def compile(self, compiler_args) -> None:
         """Compile and run the tower once on a zero image, under the prefill family's compiler arguments."""
@@ -188,6 +327,8 @@ class VisionEncoder:
         from sglang_neuron.model_executor import program_fence
         from sglang_neuron.model_executor.graph_runner import _NO_EAGER_FALLBACK
 
+        if self.video is not None:
+            self.video.compile(compiler_args)
         if self.compiled is not None:
             return
         compiled = torch.compile(self._forward, backend=stack.compile_backend_name(), fullgraph=True, dynamic=False,
@@ -200,8 +341,8 @@ class VisionEncoder:
         with stack.compile_scope(compiler_args):
             out = self.run(torch.zeros(self.patches, self.patch_width))
             out.cpu()
-        logger.info("Qwen3-VL vision tower compiled and warmed in %.1fs: output %s", time.time() - t0,
-                    tuple(out.shape))
+        logger.info("Qwen3-VL %s tower compiled and warmed in %.1fs: grid %s, output %s",
+                    "video" if self.is_video else "vision", time.time() - t0, self.grid, tuple(out.shape))
 
     def _u8_rows(self, pixels: torch.Tensor) -> torch.Tensor:
         """The tower's input rows of uint8 patches ``[patches, C, P, P]`` (QWEN3_VL_PIXELS_U8): this rank's rows only
@@ -220,12 +361,12 @@ class VisionEncoder:
 
     def run(self, pixel_values: torch.Tensor) -> torch.Tensor:
         vc = self.vision_config
-        if pixel_values.dtype == torch.uint8 and tuple(pixel_values.shape) == (
+        if not self.is_video and pixel_values.dtype == torch.uint8 and tuple(pixel_values.shape) == (
                 self.patches, vc.in_channels, vc.patch_size, vc.patch_size):
             return self._run(pixel_values, u8=True)
         if tuple(pixel_values.shape) != (self.patches, self.patch_width):
-            raise ValueError(f"pixel_values {tuple(pixel_values.shape)}: the vision graph takes one image of "
-                             f"{(self.patches, self.patch_width)} patches")
+            raise ValueError(f"pixel_values {tuple(pixel_values.shape)}: the {'video' if self.is_video else 'vision'} "
+                             f"graph takes {(self.patches, self.patch_width)} patches (grid {self.grid})")
         return self._run(pixel_values, u8=False)
 
     def _run(self, pixel_values: torch.Tensor, u8: bool) -> torch.Tensor:
@@ -261,7 +402,8 @@ class VisionEncoder:
         if os.environ.get(TIMING_ENV, "0") == "1":
             # waits for the tower on the device: the time from the pixels on the host to the rows on the device
             out[-1, :1].cpu()
-            logger.info("[neuron] Qwen3-VL vision tower: %.2f ms (upload + graph)", (time.perf_counter() - t0) * 1e3)
+            logger.info("[neuron] Qwen3-VL %s tower: %.2f ms (upload + graph)", "video" if self.is_video else "vision",
+                        (time.perf_counter() - t0) * 1e3)
         return out
 
     def run_waiting(self, scheduler) -> None:
@@ -271,7 +413,7 @@ class VisionEncoder:
             if mm is None or getattr(req, "_neuron_vision_early", False):
                 continue
             req._neuron_vision_early = True
-            for item in image_items(mm):
+            for item in vision_items(mm):
                 if getattr(item, "feature", None) is not None and getattr(item, "hash", None) is not None:
                     self.rows_for(item)
 
@@ -295,6 +437,14 @@ class VisionEncoder:
         Scheduler.process_input_requests = process_input_requests
         logger.info("Qwen3-VL vision tower: new images run at request intake (%s=1)", EARLY_ENV)
 
+    def item_encoder(self, item) -> "VisionEncoder":
+        """The encoder of an item's modality (an image's: this one; a video's: ``self.video``)."""
+        if modality_name(item) != "VIDEO":
+            return self
+        if self.video is None:
+            raise ValueError(f"video input is off on this server: launch with {VIDEO_ENV}=1")
+        return self.video
+
     def zeros(self) -> torch.Tensor:
         """A text-only prefill's rows: every index points at a zero row."""
         if self._zeros is None:
@@ -306,18 +456,21 @@ class VisionEncoder:
         if key is not None and key in self._cache:
             self._cache.move_to_end(key)
             return self._cache[key]
-        thw = getattr(item, "image_grid_thw", None)
-        if thw is None:
-            thw = (getattr(item, "model_specific_data", None) or {}).get("image_grid_thw")
-        grid = tuple(int(x) for x in torch.as_tensor(thw).reshape(-1).tolist())
-        if grid != self.grid:
+        enc = self.item_encoder(item)
+        name = "video_grid_thw" if enc.is_video else "image_grid_thw"
+        thw = (getattr(item, "model_specific_data", None) or {}).get(name)
+        grid = None if thw is None else tuple(int(x) for x in torch.as_tensor(thw).reshape(-1).tolist())
+        if grid != enc.grid:
+            if enc.is_video:
+                raise ValueError(f"a video of grid {grid} (t, h, w patches): this server's video graph serves "
+                                 f"{enc.grid} only ({VIDEO_FRAMES} frames of {VIDEO_SIZE[0]}x{VIDEO_SIZE[1]})")
             raise ValueError(f"an image of grid {grid} (t, h, w patches): this server's vision graph serves "
                              f"{self.grid} only ({GRID_ENV}); resize images to {self.grid[2] * 16}x{self.grid[1] * 16}")
         # the serve profile window over vision tower runs (SGLANG_NEURON_PROFILE_SERVE_PHASE=vision; the runtime sets it)
         capture = getattr(self, "serving_capture", None)
         if capture is not None:
             capture.before()
-        out = self.run(item.feature)
+        out = enc.run(item.feature)
         if capture is not None:
             capture.after(out)
         if key is not None:
@@ -327,41 +480,53 @@ class VisionEncoder:
         return out
 
 
-def image_items(mm_input) -> list:
+def vision_items(mm_input) -> list:
+    """A request's image and video items (anything else is refused)."""
     if mm_input is None:
         return []
     items = [item for item in getattr(mm_input, "mm_items", None) or [] if item.feature is not None or
              getattr(item, "precomputed_embeddings", None) is not None]
     for item in items:
-        modality = getattr(getattr(item, "modality", None), "name", str(getattr(item, "modality", "")))
-        if modality.upper() != "IMAGE":
-            raise ValueError(f"Qwen3-VL-MoE on Neuron serves image input only, not {modality}")
+        modality = modality_name(item)
+        if modality not in ("IMAGE", "VIDEO"):
+            raise ValueError(f"Qwen3-VL-MoE on Neuron serves image and video input only, not {modality}")
     return items
 
 
 def chunk_vision_inputs(encoder: VisionEncoder, mm_input, positions: torch.Tensor):
-    """``(rows, index)`` for one prefill chunk: the image's tower output and, per chunk token at absolute prompt
-    position ``positions[j]``, its row (the image token's place in the image) or the zero row ``encoder.rows``."""
-    items = image_items(mm_input)
+    """``(rows, index)`` for one prefill chunk: the item's tower output and, per chunk token at absolute prompt
+    position ``positions[j]``, its row or the zero row ``encoder.rows``. An image is one token run; a video is one run
+    per temporal group (SGLang's Qwen3-VL prompt puts a timestamp and the vision start/end tokens between them), run k
+    taking the tower rows of group k."""
+    items = vision_items(mm_input)
     index = torch.full((positions.shape[0],), encoder.rows, dtype=torch.int32)
     if not items:
         return encoder.zeros(), index
     hit = []
     for item in items:
-        offsets = list(item.offsets or [])
-        if len(offsets) != 1:
-            raise ValueError(f"an image item with {len(offsets)} token runs; one run per image is served")
-        start, end = (int(x) for x in offsets[0])
-        if end - start + 1 != encoder.rows:
-            raise ValueError(f"an image of {end - start + 1} tokens; the vision graph emits {encoder.rows}")
-        inside = (positions >= start) & (positions <= end)
-        if bool(inside.any()):
-            hit.append((item, start, inside))
+        enc = encoder.item_encoder(item)
+        offsets = [tuple(int(x) for x in run) for run in item.offsets or []]
+        if len(offsets) != enc.segments:
+            kind = "a video" if enc.is_video else "an image"
+            raise ValueError(f"{kind} item with {len(offsets)} token runs; {enc.segments} served (grid {enc.grid})")
+        per_run = enc.grid_rows // enc.segments
+        mask = torch.zeros(positions.shape[0], dtype=torch.bool)
+        local = torch.zeros(positions.shape[0], dtype=torch.int32)
+        for k, (start, end) in enumerate(offsets):
+            if end - start + 1 != per_run:
+                raise ValueError(f"a token run of {end - start + 1} tokens; the "
+                                 f"{'video' if enc.is_video else 'vision'} graph emits {per_run} per run")
+            inside = (positions >= start) & (positions <= end)
+            if bool(inside.any()):
+                mask |= inside
+                local[inside] = (positions[inside] - start + k * per_run).to(torch.int32)
+        if bool(mask.any()):
+            hit.append((item, mask, local))
     if not hit:
         return encoder.zeros(), index
     if len(hit) > 1:
-        raise ValueError("a prefill chunk spans two images; the prefill graph splices one image per chunk (lower "
-                         "--chunked-prefill-size or send one image per request)")
-    item, start, inside = hit[0]
-    index[inside] = (positions[inside] - start).to(torch.int32)
+        raise ValueError("a prefill chunk spans two images or videos; the prefill graph splices one per chunk (lower "
+                         "--chunked-prefill-size or send one per request)")
+    item, mask, local = hit[0]
+    index[mask] = local[mask]
     return encoder.rows_for(item), index

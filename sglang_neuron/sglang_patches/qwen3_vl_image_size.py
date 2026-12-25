@@ -7,7 +7,10 @@ each image in its tokenizer-side IO pool, through the class method ``_load_singl
 path, ``decode_media_snapshot``. For a Qwen3-VL-MoE checkpoint served with images, the processor here is a subclass
 whose two decoders resize each image to the grid's pixel size (16-pixel patches; 832x480 by default), bicubic, before
 the HF image processor patches it. An image already at that size passes through unchanged. Other models' processors
-are untouched."""
+are untouched.
+
+Video (QWEN3_VL_VIDEO=1): the same subclass loads a request's video as the one clip shape served, every frame
+(qwen3_vl_video.py); the HF video processor resizes and patches it. Without the flag a video request is refused."""
 
 import logging
 import os
@@ -170,6 +173,10 @@ def _resizing_subclass(base):
         # preprocessed-image cache, which SGLang's own startup warm-up image takes)
         @classmethod
         def _load_single_item(cls, data, modality, *args, **kwargs):
+            if getattr(modality, "name", "") == "VIDEO" and not cls._is_preprocessed_input(data):
+                from sglang_neuron.sglang_patches import qwen3_vl_video
+
+                return qwen3_vl_video.load(data)
             if (os.environ.get(FAST_PNG_ENV, "0") in ("1", "2") and getattr(modality, "name", "") == "IMAGE"
                     and isinstance(data, str) and data.startswith(_PNG_PREFIX)):
                 image = _fast_png(data)
@@ -188,11 +195,19 @@ def _resizing_subclass(base):
 
         async def process_mm_data_async(self, *args, **kwargs):
             text = kwargs.get("input_text")
+            request = kwargs.get("request_obj", args[2] if len(args) > 2 else None)
+            video = bool(getattr(request, "video_data", None))
             if isinstance(text, str) and os.environ.get(PROMPT_IDS_ENV, "0") == "1":
                 ids = _take_prompt_ids(text)
-                if ids is not None:
+                # a video request keeps its text: the HF processor expands the video placeholder into timestamps
+                if ids is not None and not video:
                     kwargs["input_text"] = list(ids)
-            return await super().process_mm_data_async(*args, **kwargs)
+            out = await super().process_mm_data_async(*args, **kwargs)
+            if video:
+                from sglang_neuron.sglang_patches import qwen3_vl_video
+
+                qwen3_vl_video.check_output(out, getattr(self.hf_config, "_name_or_path", None))
+            return out
 
         def decode_media_snapshot(self, snapshot, modality):
             if getattr(modality, "name", "") == "IMAGE" and os.environ.get(PREFETCH_ENV, "0") == "1":
@@ -326,6 +341,9 @@ def register() -> None:
 
     __init__._neuron_fixed_size = True
     cls.__init__ = __init__
+    from sglang_neuron.sglang_patches import qwen3_vl_video
+
+    qwen3_vl_video.register()
     if os.environ.get(PREFETCH_ENV, "0") == "1" or os.environ.get(PROMPT_IDS_ENV, "0") == "1":
         _chat_hooks()
     if os.environ.get(PIXELS_U8_ENV, "0") == "1" and os.environ.get(U8_INLINE_ENV, "0") == "1":
