@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import os
 import socket
+import sys
 import time
 
 import numpy as np
@@ -49,17 +50,25 @@ class SharedGrammarRows:
         self.rank, self.size, self.max_rows, self.words = rank, size, max_rows, words
         header = 8 * size
         nbytes = header + 2 * 4 * max_rows * words
+        # Every rank maps the segment untracked: the ranks share one resource tracker, so the attach-time
+        # register / unregister pairs raced in it (KeyError tracebacks) and dropped the creator's entry, which left the
+        # segment in /dev/shm after exit. Rank 0 instead unlinks the name once every rank has mapped it; each mapping
+        # outlives the name, and Linux frees the memory with the last mapping.
+        track = {"track": False} if sys.version_info >= (3, 13) else {}
         if rank == 0:
-            self.shm = shared_memory.SharedMemory(name=tag[0], create=True, size=nbytes)
+            self.shm = shared_memory.SharedMemory(name=tag[0], create=True, size=nbytes, **track)
             np.ndarray((size,), dtype=np.int64, buffer=self.shm.buf)[:] = 0
         dist.barrier(group=cpu_group)
         if rank != 0:
-            self.shm = shared_memory.SharedMemory(name=tag[0])
-            try:  # only the creator unlinks it at exit
-                resource_tracker.unregister(self.shm._name, "shared_memory")
-            except Exception:  # noqa: BLE001
-                pass
+            self.shm = shared_memory.SharedMemory(name=tag[0], **track)
+            if not track:  # only the creator unlinks it at exit
+                try:
+                    resource_tracker.unregister(self.shm._name, "shared_memory")
+                except Exception:  # noqa: BLE001
+                    pass
         dist.barrier(group=cpu_group)
+        if rank == 0 and track:
+            self.shm.unlink()
         self.slots = np.ndarray((size,), dtype=np.int64, buffer=self.shm.buf, offset=0)
         flat = torch.frombuffer(self.shm.buf, dtype=torch.int32, offset=header, count=2 * max_rows * words)
         self.buffers = flat.view(2, max_rows, words)
