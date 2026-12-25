@@ -61,7 +61,10 @@ clips of 856 tokens). The decode step does not depend on the KV pool size: one s
 `MUSE_GLIMMER_LM_HEAD_IN_OUT=1` (opt-in) holds the LM head shard as [H, V / tp]. Off, the compiler transposes the
 whole shard on the PE every step: the decode graph's tail falls from 487 to 291 us, and one stream decodes 119.3
 tok/s instead of 117.4. `MUSE_GLIMMER_TKG_FUSED_NORM=1` (opt-in, with the TKG attention) applies each layer's input
-RMSNorm inside the decode attention kernel: 120.6 tok/s with both.
+RMSNorm inside the decode attention kernel: 120.6 tok/s with both. `MUSE_GLIMMER_TKG_SB_OUT=1` (opt-in, with
+`MUSE_GLIMMER_TKG_FUSED_NORM`) keeps the kernel's attention output in SBUF and stores it as whole rows, instead of
+one 4-byte DMA descriptor per element (about 11.5 us a layer): the device step goes from 8.27 to 7.76 ms, and one
+stream decodes 128.3 tok/s with all three.
 
 `MUSE_GLIMMER_PREFILL_BUCKETS=128,512` (opt-in) adds prefill graphs below the chunk, so a short prompt does not run
 padded to the chunk's graph: text first token 0.099 -> 0.053 s at one stream. The answers stay correct but are no

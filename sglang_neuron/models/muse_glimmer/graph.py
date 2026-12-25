@@ -60,6 +60,11 @@ LM_HEAD_IN_OUT = os.environ.get("MUSE_GLIMMER_LM_HEAD_IN_OUT", "0") == "1"
 # (gamma 1 + w in fp32), so it starts from the residual stream; the output gate's normed input is computed in torch
 # beside it. Off: the norm in torch before the kernel.
 TKG_FUSED_NORM = os.environ.get("MUSE_GLIMMER_TKG_FUSED_NORM", "0") == "1"
+# MUSE_GLIMMER_TKG_SB_OUT=1 (with MUSE_GLIMMER_TKG_FUSED_NORM): the decode kernel keeps its attention output in SBUF
+# ([d_head, B * q_heads]) and the wrapper stores it as [B * q_heads, d_head] rows after a PE transpose: one descriptor
+# a row. Off: nkilib stores [d_head, B * q_heads] into [B, q_heads, d_head, 1] element by element (one 4-byte
+# descriptor per element with two query heads a rank; profile: ~11.5 us a layer). Same values.
+TKG_SB_OUT = os.environ.get("MUSE_GLIMMER_TKG_SB_OUT", "0") == "1"
 # the decoder's prefix in the multimodal checkpoint (HF MuseGlimmerForConditionalGeneration)
 SRC = "model.language_model"
 
@@ -151,8 +156,8 @@ class Attention(nn.Module):
         if residual is None:
             out, _, _ = wrap_nki(_tkg_attention)[get_logical_nc_config()](x.unsqueeze(1), *args)
         else:
-            out, _, _ = wrap_nki(_tkg_attention_norm)[get_logical_nc_config()](residual.unsqueeze(1), gamma,
-                                                                             float(self.x_eps), *args)
+            fn = _tkg_attention_norm_sb if TKG_SB_OUT else _tkg_attention_norm
+            out, _, _ = wrap_nki(fn)[get_logical_nc_config()](residual.unsqueeze(1), gamma, float(self.x_eps), *args)
         attn = out.reshape(B, nq, D).reshape(B, nq * D).to(DTYPE)  # [B, q_heads, d_head, 1] -> [B, nq * D]
         out = (attn * torch.sigmoid(x @ self.gate_weight)) @ self.o_weight
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
@@ -311,7 +316,7 @@ def _tkg_attention_impl(X, W_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blo
 
 def _tkg_attention_norm_impl(X, gamma_X, eps_X, W_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table, K_cache,
                              V_cache, attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale,
-                             swa_start_pos_ids):
+                             swa_start_pos_ids, out_in_sb=False):
     """_tkg_attention_impl with the input RMSNorm in the kernel (MUSE_GLIMMER_TKG_FUSED_NORM)."""
     from nkilib.core.utils.common_types import QuantizationType
     from nkilib.experimental.transformer.attention_block_tkg import attention_block_tkg
@@ -325,13 +330,39 @@ def _tkg_attention_norm_impl(X, gamma_X, eps_X, W_qkv, q_norm, k_norm, norm_eps,
         rmsnorm_QK_post_rope_W_K=None, K_cache_transposed=False, active_blocks_table=active_blocks_table,
         K_cache=K_cache, V_cache=V_cache, attention_mask=attention_mask, sink=None, update_cache=True,
         kv_cache_update_idx=kv_cache_update_idx, W_out=None, bias_out=None, quantization_type_out=QuantizationType.NONE,
-        weight_dequant_scale_out=None, input_dequant_scale_out=None, transposed_out=False, out_in_sb=False,
+        weight_dequant_scale_out=None, input_dequant_scale_out=None, transposed_out=False, out_in_sb=out_in_sb,
         softmax_scale=softmax_scale, pos_ids=pos_ids, swa_start_pos_ids=swa_start_pos_ids,
         max_context_len=max_context_len)
 
 
+def _tkg_attention_norm_sb_impl(X, gamma_X, eps_X, W_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table,
+                                K_cache, V_cache, attention_mask, kv_cache_update_idx, pos_ids, max_context_len,
+                                softmax_scale, swa_start_pos_ids):
+    """MUSE_GLIMMER_TKG_SB_OUT: _tkg_attention_norm_impl with the attention output kept in SBUF, [d_head, B * q_heads]
+    (both cores hold it), stored by core 0 as [B * q_heads, d_head] rows after a PE transpose."""
+    import nki.isa as nisa
+    import nki.language as nl
+    from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
+
+    res, k_cache, v_cache = _tkg_attention_norm_impl(
+        X, gamma_X, eps_X, W_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table, K_cache, V_cache,
+        attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale, swa_start_pos_ids,
+        out_in_sb=True)
+    D, BH = res.shape
+    out = nl.ndarray((BH, D), dtype=res.dtype, buffer=nl.shared_hbm, name="attn_rows")
+    _, _, prg_id = get_verified_program_sharding_info("muse_tkg_sb_out", (0, 1), 2)
+    if prg_id == 0:
+        ps = nl.ndarray((BH, D), dtype=res.dtype, buffer=nl.psum, name="attn_rows_psum")
+        nisa.nc_transpose(ps, res)
+        rows = nl.ndarray((BH, D), dtype=res.dtype, buffer=nl.sbuf, name="attn_rows_sb")
+        nisa.tensor_copy(rows, ps)
+        nisa.dma_copy(out, rows)
+    return out, k_cache, v_cache
+
+
 _tkg_attention = _nki.jit(_tkg_attention_impl) if _nki is not None else None
 _tkg_attention_norm = _nki.jit(_tkg_attention_norm_impl) if _nki is not None else None
+_tkg_attention_norm_sb = _nki.jit(_tkg_attention_norm_sb_impl) if _nki is not None else None
 
 
 def _rope(x, cos, sin):
