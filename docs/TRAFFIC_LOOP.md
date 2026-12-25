@@ -5195,3 +5195,8 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - QWEN3_VL_MOE_ATTN_KGAT_AFTER_X=1 (K gathers after the x load, schedule-only): bench -2.0 us/layer, byte-exact; serving 13 streams 9.63 vs 9.80 ms (-0.17, under the 0.2 line); the scheduler moved the V gather ahead, so QK waits on K. Value 2 (V also after K): 10.05 vs 9.80, worse. Both refuted, not merged.
 - Largest attention gap left: the K gather rate itself (software DGE at ~28% of HBM rate).
 - The NRT 1006 crash also hit this pod on node 22 (both arms, control included), so it is not node 72.
+
+### 2026-12-25: LOWC_TRIM alone, serving step (plugin 8e29419, node 22, unprofiled, 2 runs per arm)
+- Step median 1 / 6 / 13 streams (ms): control 5.187 / 8.604 / 10.034 and 5.188 / 8.603 / 10.032; TRIM 5.191 / 8.440 / 9.979 and 5.189 / 8.439 / 9.981; TRIM+C2BD 5.192 / 8.439 / 9.785.
+- TRIM alone: 13 streams -0.053 ms (-0.5%, control spread 0.002), 6 streams -0.16 ms (-1.9%), 1 stream flat. Most of the 13-stream gain of the pair is C2BD, which stays off for accuracy.
+- Gate: 13/13 constrained answers identical one at a time in all five runs. Kept behind QWEN3_VL_LOWC_TRIM (exact), recommended on.
