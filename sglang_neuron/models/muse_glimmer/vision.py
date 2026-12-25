@@ -35,6 +35,10 @@ TIMING_ENV = "MUSE_GLIMMER_VISION_TIMING"
 # not when its prefill launches (every rank takes the same requests at the same point of its loop)
 EARLY_ENV = "MUSE_GLIMMER_VISION_EARLY"
 EARLY_CACHE_ENTRIES = 32
+# MUSE_GLIMMER_VISION_TP=1: the tower's attention heads and MLP sharded over the attention TP group (an all-reduce after
+# each, two a layer); the patch embedding, norms, adapter and projection stay whole on every rank. Off: every rank runs
+# the whole tower (the vLLM port's form)
+TP_ENV = "MUSE_GLIMMER_VISION_TP"
 META_KEYS = ("cu_seqlens", "window_index", "cu_window_seqlens", "position_ids", "interp_indices", "interp_weights",
              "pixel_shuffle_index")
 PREFIXES = ("vision_tower.", "vision_adapter.", "vision_projection.")
@@ -102,6 +106,91 @@ class VisionModule(nn.Module):
         return torch.cat([emb, emb.new_zeros(self.rows + 1 - emb.shape[0], emb.shape[1])], dim=0)
 
 
+class TPLayer(nn.Module):
+    """One HF MuseGlimmerVisionEncoderLayer with this rank's heads and MLP columns (Megatron split): fused QKV and fc1
+    by output columns, proj and fc2 by input rows, an all-reduce after each, their biases added once after it."""
+
+    def __init__(self, layer, rank: int, size: int, group):
+        super().__init__()
+        attn = layer.attn
+        heads, d = attn.num_heads, attn.head_dim
+        if heads % size:
+            raise ValueError(f"{heads} vision heads do not shard over {size} ranks")
+        nh = heads // size
+        lo, hi = rank * nh * d, (rank + 1) * nh * d
+        self.norm1, self.norm2 = layer.norm1, layer.norm2
+        self.nh, self.d, self.scaling, self.group = nh, d, attn.scaling, group
+        w = torch.cat([attn.q_proj.weight[lo:hi], attn.k_proj.weight[lo:hi], attn.v_proj.weight[lo:hi]], 0)
+        b = torch.cat([attn.q_proj.bias[lo:hi], attn.k_proj.bias[lo:hi], attn.v_proj.bias[lo:hi]], 0)
+        self.qkv_w = nn.Parameter(w.t().contiguous(), requires_grad=False)
+        self.qkv_b = nn.Parameter(b.contiguous(), requires_grad=False)
+        self.proj_w = nn.Parameter(attn.proj.weight[:, lo:hi].t().contiguous(), requires_grad=False)
+        self.proj_b = nn.Parameter(attn.proj.bias.detach().clone(), requires_grad=False)
+        inter = layer.mlp.fc1.weight.shape[0]
+        if inter % size:
+            raise ValueError(f"a vision MLP of {inter} does not shard over {size} ranks")
+        m = inter // size
+        self.fc1_w = nn.Parameter(layer.mlp.fc1.weight[rank * m:(rank + 1) * m].t().contiguous(), requires_grad=False)
+        self.fc1_b = nn.Parameter(layer.mlp.fc1.bias[rank * m:(rank + 1) * m].contiguous(), requires_grad=False)
+        self.fc2_w = nn.Parameter(layer.mlp.fc2.weight[:, rank * m:(rank + 1) * m].t().contiguous(),
+                                  requires_grad=False)
+        self.fc2_b = nn.Parameter(layer.mlp.fc2.bias.detach().clone(), requires_grad=False)
+
+    def forward(self, h, cos, sin, mask):
+        from transformers.models.muse_glimmer import modeling_muse_glimmer as mg
+
+        from sglang_neuron.parallel import collectives
+
+        S = h.shape[0]
+        x = self.norm1(h)
+        q, k, v = (x @ self.qkv_w + self.qkv_b).view(1, S, 3, self.nh, self.d).unbind(2)
+        q, k = mg.apply_rotary_pos_emb_vision(q, k, cos, sin)
+        q, k, v = (t.transpose(2, 1) for t in (q, k, v))
+        o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=self.scaling)
+        o = o.transpose(1, 2).reshape(S, self.nh * self.d)
+        h = h + (collectives.all_reduce(self.group, o @ self.proj_w) + self.proj_b)
+        y = F.gelu(self.norm2(h) @ self.fc1_w + self.fc1_b)
+        return h + (collectives.all_reduce(self.group, y @ self.fc2_w) + self.fc2_b)
+
+
+class TPVisionModule(nn.Module):
+    """VisionModule with the tower's layers sharded (MUSE_GLIMMER_VISION_TP): the HF tower's own forward unrolled
+    (patch embedding + interpolated position table, ln_pre, window order, axial RoPE, the layers, the inverse order,
+    ln_post, pixel shuffle), then the whole adapter, projection and perception norm."""
+
+    def __init__(self, full: VisionModule, rank: int, size: int, group):
+        super().__init__()
+        t = full.vision_tower
+        self.patch_embedding = t.patch_embedder.patch_embedding
+        self.position_embedding_table = t.patch_embedder.position_embedding_table
+        self.rotary_emb, self.ln_pre, self.ln_post = t.rotary_emb, t.ln_pre, t.ln_post
+        self.layer_full = [lt == "full_attention" for lt in t.config.layer_types]
+        self.layers = nn.ModuleList([TPLayer(layer, rank, size, group) for layer in t.layers])
+        self.merge = t.merge_size
+        self.vision_adapter, self.vision_projection = full.vision_adapter, full.vision_projection
+        self.perception_emb_norm, self.rows = full.perception_emb_norm, full.rows
+
+    def forward(self, pixel_values, grid_thw, cu_seqlens, window_index, cu_window_seqlens, position_ids,
+                interp_indices, interp_weights, pixel_shuffle_index):
+        h = self.patch_embedding(pixel_values)
+        pos = (self.position_embedding_table(interp_indices) * interp_weights[:, :, None]).sum(1)
+        h = self.ln_pre(h + pos.to(h.dtype))
+        h = h[window_index, :]
+        pid = (position_ids.flip(-1) + 1)[window_index, :]
+        cos, sin = self.rotary_emb(h, pid)
+        S = h.shape[0]
+        full = _block_diag_mask(cu_seqlens, S, h.device)
+        window = _block_diag_mask(cu_window_seqlens, S, h.device)
+        for is_full, layer in zip(self.layer_full, self.layers):
+            h = layer(h, cos, sin, full if is_full else window)
+        h = h[torch.argsort(window_index), :]
+        h = self.ln_post(h)
+        f, dim = self.merge, h.shape[-1]
+        h = h[pixel_shuffle_index].view(-1, f * f, dim).permute(0, 2, 1).reshape(-1, dim * f * f)
+        emb = self.perception_emb_norm(self.vision_projection(self.vision_adapter(h)))
+        return torch.cat([emb, emb.new_zeros(self.rows + 1 - emb.shape[0], emb.shape[1])], dim=0)
+
+
 def precompute(tower, grid) -> dict:
     """The grid's host-side tower inputs (muse_compile.precompute_vision_kwargs)."""
     from transformers.models.muse_glimmer import modeling_muse_glimmer as mg
@@ -162,8 +251,9 @@ class VisionEncoder:
     """The vision graphs on this rank's device. ``rows_for(item)`` returns the item's ``[R + 1, hidden]`` device
     tensor, cached by the item's hash."""
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, tp_group=None):
         self.config = hf_config(path)
+        self.tp_group = tp_group if os.environ.get(TP_ENV, "0") == "1" else None
         self.grids = media.served_grids()  # patches -> grid
         self.rows = media.max_tokens()
         self.hidden = self.config.text_config.hidden_size
@@ -181,9 +271,14 @@ class VisionEncoder:
     def load(self, device) -> int:
         t0 = time.time()
         n = load_vision_state(self.module, self.path)
+        tower = self.module.vision_tower
+        if self.tp_group is not None:
+            g = self.tp_group
+            with torch.no_grad():
+                self.module = TPVisionModule(self.module, g.rank_in_group, g.world_size, g)
+            logger.info("Muse-Glimmer vision: tower layers sharded over %d ranks (%s=1)", g.world_size, TP_ENV)
         self.module.to(device)
         self.device = device
-        tower = self.module.vision_tower
         for patches, grid in self.grids.items():
             meta = precompute(tower, grid)
             self._meta[patches] = [torch.tensor([grid]).to(device)] + [meta[k].to(device) for k in META_KEYS]

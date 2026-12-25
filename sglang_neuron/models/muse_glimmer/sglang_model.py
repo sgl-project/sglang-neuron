@@ -49,7 +49,9 @@ class MuseGlimmerForConditionalGeneration(ModelHost):
         if self.serves_media:
             from sglang_neuron.models.muse_glimmer.vision import VisionEncoder
 
-            self.vision = VisionEncoder(self.hf_config._name_or_path)
+            from sglang_neuron.parallel import groups
+
+            self.vision = VisionEncoder(self.hf_config._name_or_path, groups.get_neuron_attn_tp_group())
 
     @property
     def runtime_class(self):
@@ -121,9 +123,11 @@ class MuseGlimmerRuntime(NeuronModelRuntime):
         from sglang_neuron.backend.device_io import upload_many
         from sglang_neuron.model_executor.runtime_init import neuron_device
 
-        # a media token's id is SGLang's hash pad value, past the vocabulary: embed id 0 (the graph replaces its row)
-        vocab = self.sgl_model.model_graph.config.vocab_size
-        token_ids = torch.where((token_ids < 0) | (token_ids >= vocab), torch.zeros_like(token_ids), token_ids)
+        # a media token's id is SGLang's hash pad value, past the vocabulary: embed id 0 (the graph replaces its row).
+        # Prefill only: a decode's ids are sampled ones, and an eager op on them costs a device round trip a step.
+        if md.is_prefill:
+            vocab = self.sgl_model.model_graph.config.vocab_size
+            token_ids = torch.where((token_ids < 0) | (token_ids >= vocab), torch.zeros_like(token_ids), token_ids)
         out = super().build_model_inputs(md, token_ids, bucket, temperatures, token_plan, seeds, filters,
                                          context=context)
         if md.is_prefill:
