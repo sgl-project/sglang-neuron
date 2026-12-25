@@ -5281,3 +5281,14 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - Refuted: a 14-row decode bucket with 14 requests allowed. Moderation beside 13 chat p50 128 / 159 ms against
   115 / 116, chat beside it 205-210 against 218-222 tok/s (5-7% worse). Gate identical. Nothing merged.
 - Logs: /tmp/trf/joblogs/q3vl-modq-logs.
+
+## Decode graph sizes at the customer load (2026-12-25, plugin d275cd0, node 22)
+- Graphs 1 2 3 4 6 7 13 (the job yaml's LONG_DECODE_BS) with EAGLE-3 K=2: crashed in decode warmup (sequencer bad
+  opcode, NRT 1004 class, all 16 cores) at a 32k graph after a 6-row graph; "1 6 13" crashed the same way at the
+  13-row 32k graph, which warms clean without the 6-row graph. The job yaml now says to use 1 8 13 with EAGLE-3.
+- Control "1 8 16" builds graphs 1, 8 and 13 (16 is capped at max running 13). Two same-graph servers, 4 replays at
+  3.44 req/s: chat p50 203-210 tok/s (spread ~3%), image 196-209, tool calls 158-160, first token chat 72-73 ms,
+  moderation p50 106-115 ms. 13 streams: chat 213-223, image 215-225, tool calls 140. Gate identical, 0 errors.
+- Steps at the customer load by requests in flight: mean 5.13; 2-7 requests are 83% of steps and all pad to the
+  8 graph (10.97 ms) against 5.27 ms for one request; 37% of the computed rows are padding. Next: graphs 1 2 4 8 13
+  (no 6-row graph), node 59.
