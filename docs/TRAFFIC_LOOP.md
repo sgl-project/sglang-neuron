@@ -5323,3 +5323,7 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
   stopped early: the GRPO runs took every trn3 node): chat p50 199.5 control vs 199.7, no gain. Step ms by graph:
   1 5.28, 2 6.57, 3 7.08, 4 10.08, 6 11.29, 7 12.44, 13 12.87; control 1 5.28, 8 10.98, 13 12.82. The 6- and 7-row
   32k graphs are slower than the 8-row graph, and 8-12 requests now pad to 13. 1 2 4 8 13 stays the better set.
+- Uncapped batched tool answers, graphs 1 2 4 8 13 vs control (node 59, groups of 4, max_tokens 1024, one run per arm,
+  ledger ea13230ae4ac639c, inconclusive: the second run was lost to the GRPO node request): valid with the right
+  tool 196 vs 197 of 200; cut at 1024 4 vs 3, all token loops; mean 368.5 vs 357.3 tokens. The 400-cap gap (68 vs 44
+  cut) mostly closes once answers may finish. One more run per arm decides it.
