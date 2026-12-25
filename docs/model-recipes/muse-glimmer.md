@@ -53,9 +53,14 @@ python3 -m sglang.launch_server --model-path /models/Muse-Glimmer-30B --served-m
 
 `SGLANG_NEURON_MUSE_GLIMMER_TKG_ATTN` is accepted as another name for `MUSE_GLIMMER_TKG_ATTN`.
 
-For 13 concurrent requests, add `--max-running-requests 13 --cuda-graph-bs-decode 1 6 13`. Keep
-`--max-total-tokens` as small as the load allows (16384 holds 13 clips of 856 tokens): the decode step grows with
-the KV pool, 117.5 tok/s at one stream with 16384 tokens against 72.4 with 32768.
+For 13 concurrent requests, add `--max-running-requests 13 --cuda-graph-bs-decode 1 6 13` (16384 tokens hold 13
+clips of 856 tokens). The decode step does not depend on the KV pool size: one stream decodes 117.5 tok/s with
+16384 tokens and with 32768, and the decode graph's device time is 8.61 / 8.48 ms on both. An earlier 72.4 tok/s at
+32768 did not reproduce.
+
+`MUSE_GLIMMER_LM_HEAD_IN_OUT=1` (opt-in) holds the LM head shard as [H, V / tp]. Off, the compiler transposes the
+whole shard on the PE every step: the decode graph's tail falls from 487 to 291 us, and one stream decodes 119.3
+tok/s instead of 117.4.
 
 `MUSE_GLIMMER_PREFILL_BUCKETS=128,512` (opt-in) adds prefill graphs below the chunk, so a short prompt does not run
 padded to the chunk's graph: text first token 0.099 -> 0.053 s at one stream. The answers stay correct but are no

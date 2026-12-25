@@ -52,6 +52,10 @@ DENSE_DECODE = os.environ.get("MUSE_GLIMMER_DENSE_DECODE", "0") == "1"
 # SGLANG_NEURON_MUSE_GLIMMER_TKG_ATTN=1 is the same switch (the recipe's name).
 TKG_ATTN = (os.environ.get("MUSE_GLIMMER_TKG_ATTN", "0") == "1"
             or os.environ.get("SGLANG_NEURON_MUSE_GLIMMER_TKG_ATTN", "0") == "1")
+# MUSE_GLIMMER_LM_HEAD_IN_OUT=1: hold the LM head shard as [H, V / tp] and compute x @ W. Off: the [V / tp, H] shard
+# through F.linear, which the compiler serves by transposing the whole shard on the PE every step (decode profile,
+# TP16: 368 us of the 8.6 ms step, 86% of the step's PE FLOPs; the shard's read alone is 143 us).
+LM_HEAD_IN_OUT = os.environ.get("MUSE_GLIMMER_LM_HEAD_IN_OUT", "0") == "1"
 # the decoder's prefix in the multimodal checkpoint (HF MuseGlimmerForConditionalGeneration)
 SRC = "model.language_model"
 
@@ -363,11 +367,14 @@ class MuseGlimmerGraph(nn.Module):
             layer.self_attn.tkg_decode = TKG_ATTN and phase == "decode"
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.lm_head = ColumnParallelLinear(config.hidden_size, config.vocab_size, dtype=DTYPE, gather_output=True,
-                                            tp_group=group.device_group)
+                                            tp_group=group.device_group,
+                                            weight_layout="in_out" if LM_HEAD_IN_OUT else "out_in")
         set_weight_loader(self.embed_tokens.weight,
                           weights.vocab_rows_loader(self.embed_tokens.vocab_size_per_rank, config.hidden_size))
-        set_weight_loader(self.lm_head.weight,
-                          weights.vocab_rows_loader(self.lm_head.out_features_per_rank, config.hidden_size))
+        rows = weights.vocab_rows_loader(self.lm_head.out_features_per_rank, config.hidden_size)
+        if LM_HEAD_IN_OUT:
+            rows = SafetensorsWeightLoader(transform=lambda slices, rank, f=rows.transform: f(slices, rank).t())
+        set_weight_loader(self.lm_head.weight, rows)
         inv_freq = 1.0 / (config.rope_theta ** (torch.arange(0, config.head_dim, 2, dtype=torch.float)
                                                 / config.head_dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
