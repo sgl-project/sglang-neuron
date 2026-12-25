@@ -1352,8 +1352,11 @@ class Qwen3VLRuntime(NeuronModelRuntime):
                                              context=context, **drawn)
             md.grammar_placeholder = False
             placeholder = kwargs["sampling_vocab_mask"]
+            # a row the host has no carry of (prefilled since the last step: the prefill wrote its carry) takes the
+            # usual path: a late-mask redo restores each row's carry from the last decode step that held it, which
+            # for such a row is an earlier request's (or none), so the redo's draft would read a stale feature
             late = (self._late_mask_ring(bucket, placeholder.device)
-                    if known is not None and eagle3.grammar_late_mask() else None)
+                    if known is not None and all(known) and eagle3.grammar_late_mask() else None)
             if late is not None:
                 # QWEN3_VL_SPEC_GRAMMAR_LATE_MASK=1: launch on the poisoned buffer, then the barrier and the fill, and
                 # the mask written into the buffer while the step runs
