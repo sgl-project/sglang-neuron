@@ -447,7 +447,25 @@ def _pool_topk(values, k):
 
     if values.device.type != "cpu" and select_topk_method(values, k, -1) is None:
         return _exact_topk(values, k, dim=-1)
+    if device_grammar() and values.device.type != "cpu":
+        return _masked_pool_topk(values, k, select_topk)
     return select_topk(values, k, dim=-1, gather_dim=-1)
+
+
+def _masked_pool_topk(values, k, select_topk):
+    """SGLANG_NEURON_DEVICE_GRAMMAR: _pool_topk on rows a grammar mask set to -inf. The NKI top-k kernel returns NaN
+    values for a row holding -inf, and on a row with fewer than k entries above a tie (an all-masked shard row, a
+    pool of a few allowed tokens) indices past the row: the pool gather in _filtered_pick then read out of bounds
+    (NRT 1006, sampling.py's ``pool_tokens`` gather). Here the kernel sees masked entries (-inf, NaN) as the dtype's
+    lowest finite value, and an entry it returns near that value (the kernel rounds it to about -3.39e38) or outside
+    the row comes back as (-inf, index 0): no token of the pool, as the masked token it stands for. Rows without a
+    masked entry are unchanged."""
+    floor = torch.finfo(values.dtype).min
+    vals, ids = select_topk(torch.where(values > floor, values, torch.full_like(values, floor)), k, dim=-1,
+                            gather_dim=-1)
+    ids = ids.to(torch.int64)
+    ok = (ids >= 0) & (ids < values.shape[-1]) & (vals > floor / 2)
+    return torch.where(ok, vals, torch.full_like(vals, float("-inf"))), torch.where(ok, ids, torch.zeros_like(ids))
 
 
 def sample_filtered_sharded_logits(logits, group, rank, vocabulary_size, temperatures, row_keys, filters,

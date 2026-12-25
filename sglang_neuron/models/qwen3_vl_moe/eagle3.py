@@ -294,6 +294,16 @@ def scratch_row() -> int:
     return CARRY_ROWS - 1
 
 
+def fused_draft(x) -> bool:
+    """QWEN3_VL_SPEC_DRAFT_FUSE=1 (default 0) on the device: draft_fused.py's kernels for the head's norms, MLP and LM
+    head (the first draft step then runs its MLP and LM head on the accepted rows only)."""
+    from sglang_neuron.utils.neuron_utils import can_run_kernel
+
+    from . import draft_fused
+
+    return draft_fused.enabled() and can_run_kernel(x)
+
+
 def _rms(x, w, eps):
     x32 = x.float()
     return (w * (x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + eps)).to(x.dtype))
@@ -483,10 +493,13 @@ class Eagle3Draft(nn.Module):
         del nc
         return out.reshape(B * S, self.q * d) @ self.w_o
 
-    def layer(self, emb, hid, cos, sin, table, slots, positions, S, rank):
-        """One head step over B x S rows: (pre-norm output h2 [R, H], draft token in the target's ids [R])."""
+    def layer(self, emb, hid, cos, sin, table, slots, positions, S, rank, sel=None, want_h2=True):
+        """One head step over B x S rows: (pre-norm output h2 [R, H], draft token in the target's ids [R]).
+        ``sel`` [n, 1] int32 (QWEN3_VL_SPEC_DRAFT_FUSE only): after the attention, only those rows (R = n)."""
         from sglang_neuron.parallel import collectives as nc
 
+        if fused_draft(emb):
+            return self._fused_layer(emb, hid, cos, sin, table, slots, positions, S, rank, sel, want_h2)
         x = self.inputs(emb, hid)
         h = nc.all_reduce(self.group, self.attend(x, cos, sin, table, slots, positions, S)) + hid
         m = _rms(h, self.post_norm, self.eps)
@@ -494,6 +507,33 @@ class Eagle3Draft(nn.Module):
         h2 = nc.all_reduce(self.group, (F.silu(gate) * up) @ self.w_down) + h
         logits = (_rms(h2, self.norm, self.eps) @ self.lm).float()                                   # [R, Vd / tp]
         return h2, self.argmax(logits, rank)
+
+    def _fused_layer(self, emb, hid, cos, sin, table, slots, positions, S, rank, sel, want_h2):
+        """QWEN3_VL_SPEC_DRAFT_FUSE: the head step with the input norms, the MLP and the LM head with its shard argmax
+        as NKI kernels (draft_fused.py); the attention kernel and the collectives as before."""
+        from sglang_neuron.backend.stack import wrap_nki
+        from sglang_neuron.parallel import collectives as nc
+        from sglang_neuron.utils.hardware_config import get_logical_nc_config
+
+        from . import draft_fused as dfz
+
+        lnc = get_logical_nc_config()
+        H = self.H
+        x = wrap_nki(dfz.draft_in)[lnc](emb.to(DTYPE), hid.to(DTYPE), self.in_norm.view(1, H),
+                                        self.hid_norm.view(1, H), eps=self.eps)
+        a = nc.all_reduce(self.group, self.attend(x, cos, sin, table, slots, positions, S))
+        mlp = wrap_nki(dfz.draft_mlp)[lnc]
+        if sel is None:
+            h, part = mlp(a.to(DTYPE), hid.to(DTYPE), self.post_norm.view(1, H), self.w_gu, self.w_down,
+                          eps=self.eps)
+        else:
+            h, part = mlp(a.to(DTYPE), hid.to(DTYPE), self.post_norm.view(1, H), self.w_gu, self.w_down,
+                          sel=sel.to(torch.int32), eps=self.eps)
+        p = nc.all_reduce(self.group, part)
+        voff = (rank.to(torch.float32).reshape(1, 1) * float(self.lm.shape[1]))
+        h2, cand = wrap_nki(dfz.draft_lm)[lnc](p, h, self.norm.view(1, H), self.lm, voff, eps=self.eps,
+                                               want_h2=want_h2)
+        return h2, self.pick(cand)
 
     def argmax(self, logits, rank):
         """The global draft argmax of each row's vocabulary shard (ties: the smallest id), mapped to target ids."""
@@ -503,6 +543,13 @@ class Eagle3Draft(nn.Module):
         m, i = logits.max(-1)
         gid = i.to(torch.int64) + rank.to(torch.int64).reshape(1) * width
         both = torch.stack([m, gid.float()], -1)                                                     # [R, 2]
+        return self.pick(both)
+
+    def pick(self, both):
+        """Every rank's (max logit, its draft id) [R, 2] -> the global draft argmax in target ids [R] (equal maxima:
+        the lower rank, so the smaller id)."""
+        from sglang_neuron.parallel import collectives as nc
+
         allg = nc.all_gather(self.group, both.unsqueeze(0), dim=0)                                   # [tp, R, 2]
         best = allg[..., 0].argmax(0)                                                                 # [R]
         tok = allg[..., 1].gather(0, best.unsqueeze(0))[0].to(torch.int64)
@@ -632,10 +679,16 @@ class Eagle3Execution(nn.Module):
             rope_positions.dtype)).clamp(min=0)
         dcos, dsin = g.rotary_emb(drope.reshape(-1))
         dslots = verify_slots(table, dpos, page).reshape(-1)
-        h2, tok = dr.layer(emb, hid, dcos, dsin, table, dslots, dpos.reshape(-1), Q + 1, rank)
-        sel = (acc + 1).view(B, 1)
-        d = tok.view(B, Q + 1).gather(1, sel).view(B)
-        h = h2.view(B, Q + 1, H).gather(1, sel.view(B, 1, 1).expand(B, 1, H)).view(B, H)
+        if fused_draft(emb):
+            # QWEN3_VL_SPEC_DRAFT_FUSE: the MLP and LM head of the accepted rows only (row b * (Q + 1) + acc + 1)
+            rsel = (torch.arange(B, device=acc.device, dtype=torch.int64) * (Q + 1) + acc + 1).view(B, 1)
+            h, d = dr.layer(emb, hid, dcos, dsin, table, dslots, dpos.reshape(-1), Q + 1, rank, sel=rsel,
+                            want_h2=k > 1)
+        else:
+            h2, tok = dr.layer(emb, hid, dcos, dsin, table, dslots, dpos.reshape(-1), Q + 1, rank)
+            sel = (acc + 1).view(B, 1)
+            d = tok.view(B, Q + 1).gather(1, sel).view(B)
+            h = h2.view(B, Q + 1, H).gather(1, sel.view(B, 1, 1).expand(B, 1, H)).view(B, H)
         # the carry: the last accepted row's feature (the next step's pending row)
         carried = feat.gather(1, acc.view(B, 1, 1).expand(B, 1, H)).view(B, H)
         dr.carry.index_copy_(0, rows, carried)
@@ -646,7 +699,7 @@ class Eagle3Execution(nn.Module):
             ccos, csin = g.rotary_emb(crope)
             cslots = verify_slots(table, cp.view(B, 1), page).reshape(-1)
             h, d = dr.layer(g.embed_tokens(d, scatter_tokens=False, rank=rank), h, ccos, csin, table, cslots, cp, 1,
-                            rank)
+                            rank, want_h2=i < k - 1)
             out.append(d)
         nxt = torch.stack(out, 1)
         pad = torch.full((B, width - Q), -1, dtype=torch.int64, device=t.device)

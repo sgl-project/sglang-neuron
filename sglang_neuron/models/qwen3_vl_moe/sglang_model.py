@@ -926,6 +926,8 @@ class Qwen3VLRuntime(NeuronModelRuntime):
                     traverse_tree(nxt[j], sibling[j], tokens[j], reqs[j].grammar, part, vocab_size=si.vocab_size)
 
             md.grammar_bitmask = shared.fill_groups(n * Q, Q, write)
+        if eagle3.grammar_late_mask_check():
+            self._spec_late_chains = [list(c) for c in chains]  # (test) the poison dump of the next step reads them
             if eagle3.grammar_row_split_check():
                 # (test) SGLang's own fill of the same rows beside the split one: the bitmasks must be equal
                 ref, _ = generate_token_bitmask(reqs, nxt, sibling, tokens, si.vocab_size)
@@ -963,7 +965,7 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             dbg = device_io.readback(pending.outputs["spec_debug"], pending.launch_event)
             cols = min(k, prev_k)
             if eagle3.grammar_late_mask():
-                self._late_mask_note(dbg[:len(prev_rows), 1, 1].tolist())
+                self._late_mask_note(dbg[:len(prev_rows), 1, 1].tolist(), dbg[:len(prev_rows)])
             if glog:
                 # (test) QWEN3_VL_SPEC_GRAMMAR_LOG: each request's state (L, last token) after the last step
                 states = dbg[:len(prev_rows), 1, :eagle3.STATE_COLUMNS].tolist()
@@ -994,6 +996,8 @@ class Qwen3VLRuntime(NeuronModelRuntime):
                     logged.append((j, taken))
 
         md.grammar_bitmask = shared.fill_groups(n * Q, Q, write)
+        if eagle3.grammar_late_mask_check():
+            self._spec_late_chains = [list(c) for c in chains]  # (test) the poison dump of the next step reads them
         if logged is not None:
             self._spec_grammar_log(glog, req_rows, prev_rows, states, chains, logged)
         if eagle3.grammar_row_split_check():
@@ -1098,6 +1102,8 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             time.sleep(delay / 1e3)
         ring.write(host)
         if eagle3.grammar_late_mask_check():
+            # (test) what the poison dump of the next step compares: the host's mask, its buffer and the fill's chains
+            self._spec_late_dump = (host.clone(), ring, ring.current, getattr(self, "_spec_late_chains", None))
             # (test) the buffer holds the host's mask; no live grammar request's first row allows the poison
             seen = self.__dict__.setdefault("_spec_late_check", [0, 0, 0])
             seen[0] += 1
@@ -1131,7 +1137,7 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             start = max(start, t)
             time.sleep(5e-5)
 
-    def _late_mask_redo_needed(self, bucket: int, t_start: float, marks) -> bool:
+    def _late_mask_redo_needed(self, bucket: int, n: int, t_start: float, marks) -> bool:
         """QWEN3_VL_SPEC_GRAMMAR_LATE_MASK: whether any rank's mask write may have landed after its graph read the
         mask: its write ended more than the bucket's safe offset (eagle3.late_mask_safe_ms) after the step could have
         started. Every rank takes the answer of all (one all-reduce): a late rank's poisoned shard changes every
@@ -1141,7 +1147,19 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         from sglang_neuron.models.qwen3_vl_moe import eagle3
 
         offset = (marks[-1] - t_start) * 1e3
-        self._spec_late_offset = (bucket, offset)  # (test) the poison check of the next step logs it
+        # (test) the poison check of the next step logs it, with the write's end and the previous graph's observed
+        # end after this rank's launch start
+        self._spec_late_offset = (bucket, n, offset, (marks[-1] - marks[0]) * 1e3, (t_start - marks[0]) * 1e3)
+        if eagle3.grammar_late_mask_check():
+            # (test) every rank's start bound and write end (perf_counter: CLOCK_MONOTONIC, one clock for the host's
+            # ranks): the start skew and the latest write after the earliest start, which the poison check logs
+            mine = torch.tensor([t_start, marks[-1], marks[0]], dtype=torch.float64)
+            every = [torch.zeros_like(mine) for _ in range(self.tp_size)]
+            dist.all_gather(every, mine, group=self.tp_group.cpu_group)
+            every = torch.stack(every)
+            self._spec_late_skew = (float(every[:, 0].max() - every[:, 0].min()) * 1e3,
+                                    float(every[:, 1].max() - every[:, 0].min()) * 1e3,
+                                    float(every[:, 2].max() - every[:, 2].min()) * 1e3)
         safe = eagle3.late_mask_safe_ms(bucket)
         flag = torch.tensor([1 if offset > safe else 0], dtype=torch.int32)
         dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=self.tp_group.cpu_group)
@@ -1157,8 +1175,9 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             gcs = [f"gen{g} {(a - t_pre) * 1e3:.2f}+{(b - a) * 1e3:.2f}ms" for a, b, g in eagle3.gc_passes()
                    if b >= t_pre and a <= t_written]
             logging.getLogger(__name__).warning(
-                "[eagle3] late mask: redo (rank late) bucket %d offset %.2f ms > safe %.2f: launch %.2f, previous graph "
-                "done %.2f after launch start (seen %.2f), barrier %.2f, fill %.2f, write %.2f; gc %s", bucket, offset,
+                "[eagle3] late mask: redo (rank late) bucket %d requests %d offset %.2f ms > safe %.2f: launch %.2f, "
+                "previous graph done %.2f after launch start (seen %.2f), barrier %.2f, fill %.2f, write %.2f; gc %s",
+                bucket, n, offset,
                 safe, (t_launched - t_pre) * 1e3, (t_start - t_pre) * 1e3, (t_seen - t_pre) * 1e3,
                 (t_barrier - t_seen) * 1e3, (t_fill - t_barrier) * 1e3, (t_written - t_fill) * 1e3,
                 ", ".join(gcs) or "none")
@@ -1218,7 +1237,7 @@ class Qwen3VLRuntime(NeuronModelRuntime):
                                              "restored", seen[0], restored, int(fresh.sum()))
         return self._run(kw, n_real=n, phase="decode")
 
-    def _late_mask_note(self, last_tokens) -> None:
+    def _late_mask_note(self, last_tokens, dbg=None) -> None:
         """QWEN3_VL_SPEC_GRAMMAR_LATE_MASK: the last step's state readback; a request whose last token is the poison
         token sampled a row the mask write reached too late."""
         from sglang_neuron.models.qwen3_vl_moe import eagle3
@@ -1230,8 +1249,14 @@ class Qwen3VLRuntime(NeuronModelRuntime):
             # (test) every step's write offset on this rank and whether it read the poison: the delay scans' read point
             last = getattr(self, "_spec_late_offset", None)
             if last is not None:
-                logging.getLogger(__name__).info("[eagle3] late mask offset: bucket %d offset %.3f poison %d", last[0],
-                                                 last[1], bad)
+                skew = getattr(self, "_spec_late_skew", (-1.0, -1.0, -1.0))
+                logging.getLogger(__name__).info("[eagle3] late mask offset: bucket %d requests %d offset %.3f poison %d "
+                                                 "start skew %.3f latest write after earliest start %.3f launch skew "
+                                                 "%.3f write after launch start %.3f previous done after launch "
+                                                 "start %.3f", last[0], last[1], last[2], bad, skew[0], skew[1],
+                                                 skew[2], last[3], last[4])
+        if bad and dbg is not None and eagle3.grammar_late_mask_check():
+            self._late_mask_dump(dbg)
         if bad:
             seen[1] += 1
             if seen[1] <= 20 or seen[1] % 100 == 0 or eagle3.grammar_late_mask_check():
@@ -1240,6 +1265,28 @@ class Qwen3VLRuntime(NeuronModelRuntime):
                                                     seen[0], bad, seen[1])
         if seen[0] % 2000 == 0 and self.tp_rank == 0:
             logging.getLogger(__name__).info("[eagle3] late mask: %d late of %d steps", seen[1], seen[0])
+
+    def _late_mask_dump(self, dbg) -> None:
+        """(test) QWEN3_VL_SPEC_GRAMMAR_LATE_MASK=check, a step that sampled the poison: this rank's view of it (the
+        step's state in and out, the drafts its mask fill assumed, its mask rows' allowed counts and poison bit, and
+        whether its buffer still holds the host's mask once the step has finished)."""
+        from sglang_neuron.models.qwen3_vl_moe import eagle3
+
+        got = getattr(self, "_spec_late_dump", None)
+        log = logging.getLogger(__name__)
+        if got is None:
+            log.warning("[eagle3] late mask dump: no late write recorded")
+            return
+        host, ring, slot, chains = got
+        now = torch.empty_like(host)
+        ring._io(ring.slots[slot], now, write=False)
+        width = host.shape[1]
+        at = eagle3.LATE_MASK_POISON - self.model_tp_rank * width
+        rows = [(int(host[r].sum()), int(host[r, at]) if 0 <= at < width else -1) for r in range(min(6, host.shape[0]))]
+        log.warning("[eagle3] late mask dump: model rank %d (poison column %d), slot %d now equals host %s (rows "
+                    "differing %s); state in %s out %s; chains %s; host rows (allowed, poison) %s", self.model_tp_rank,
+                    at, slot, bool(torch.equal(now, host)), (now != host).any(1).nonzero().flatten().tolist()[:8],
+                    dbg[:, 0].tolist(), dbg[:, 1].tolist(), chains, rows)
 
     def run_spec_step(self, req_rows, lengths, rope_deltas, req_to_token, alloc_lens, sampling_info=None,
                       no_drafts=None, grammar_barrier=None, seeds=None):
@@ -1309,8 +1356,11 @@ class Qwen3VLRuntime(NeuronModelRuntime):
                                              context=context, **drawn)
             md.grammar_placeholder = False
             placeholder = kwargs["sampling_vocab_mask"]
+            # a row the host has no carry of (prefilled since the last step: the prefill wrote its carry) takes the
+            # usual path: a late-mask redo restores each row's carry from the last decode step that held it, which
+            # for such a row is an earlier request's (or none), so the redo's draft would read a stale feature
             late = (self._late_mask_ring(bucket, placeholder.device)
-                    if known is not None and eagle3.grammar_late_mask() else None)
+                    if known is not None and all(known) and eagle3.grammar_late_mask() else None)
             if late is not None:
                 # QWEN3_VL_SPEC_GRAMMAR_LATE_MASK=1: launch on the poisoned buffer, then the barrier and the fill, and
                 # the mask written into the buffer while the step runs
@@ -1320,21 +1370,24 @@ class Qwen3VLRuntime(NeuronModelRuntime):
 
                 ring, poison = late
                 kwargs["sampling_vocab_mask"] = ring.reserve(poison)
-                # the graph before this one: this step starts on the device only after it finished
+                # the step is launched only once the graph before it is seen finished, so it cannot start on the device
+                # before its launch: the launch's start is the bound the write offset counts from. Counting from the
+                # last time that graph was seen unfinished was not a bound: under host CPU contention its completion
+                # shows on the host late, and steps read the poison with the offset within the safe one
                 before = device_io.last_launch_event()
+                self._late_mask_start(before, 0.0)
                 t_pre = time.perf_counter()
                 res = self._run(kwargs, n_real=n, phase="decode")
                 ring.used()
                 t_launched = time.perf_counter()
-                t_start = self._late_mask_start(before, t_pre)
-                t_seen = time.perf_counter()
+                t_start = t_seen = t_pre
                 grammar_barrier()
                 t_barrier = time.perf_counter()
                 self._note_spec_grammar(fb, md, req_rows, known, ctrl, k)
                 t_fill = time.perf_counter()
                 self._late_mask_write(ring, md, bucket, n, k)
                 t_written = time.perf_counter()
-                if self._late_mask_redo_needed(bucket, t_start, (t_pre, t_launched, t_seen, t_barrier, t_fill,
+                if self._late_mask_redo_needed(bucket, n, t_start, (t_pre, t_launched, t_seen, t_barrier, t_fill,
                                                                  t_written)):
                     res = self._late_mask_redo(res, kwargs, md, bucket, n, k, ctrl, req_rows, placeholder.device)
             else:
