@@ -5319,3 +5319,7 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - Verdict as written: REFUTED on validity at groups of 4 (cap hits). The model-closeness gate passes; the loss is
   answers crossing the bench's 400-token cap. Not recommended in the job yaml; the full ladder with SKIPQ is being
   measured end to end (node 22).
+- Full ladder 1 2 3 4 6 7 13 with QWEN3_VL_LOWC_SKIPQ=p, first replay pair at 3.44 req/s (node 22, q3vl-ladder3,
+  stopped early: the GRPO runs took every trn3 node): chat p50 199.5 control vs 199.7, no gain. Step ms by graph:
+  1 5.28, 2 6.57, 3 7.08, 4 10.08, 6 11.29, 7 12.44, 13 12.87; control 1 5.28, 8 10.98, 13 12.82. The 6- and 7-row
+  32k graphs are slower than the 8-row graph, and 8-12 requests now pad to 13. 1 2 4 8 13 stays the better set.
