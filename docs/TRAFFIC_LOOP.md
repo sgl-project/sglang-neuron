@@ -5308,3 +5308,14 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
   1 2 3 4 6 7 13 ladder (21 graphs) warms and serves, exact (kernel bit-identical at 3-39 rows), gate identical,
   step unchanged (1 row 5.26 ms, 13 rows 10.0 chat / 13.1 tool calls; 6-row graph 8.40 ms vs 8.50 on the 8 graph).
   QWEN3_VL_LOWC_NOSKIP=1 (diagnostic) also fixes it but is ~9% slower at 6 rows.
+- Batched tool-answer check of graphs 1 2 4 8 13 (node 59, q3vl-batchgate, ledger cd4868b9b0b9414d): ~200 forced tool
+  calls, greedy, in groups of 2 and 4, two runs per arm. Groups of 4: valid JSON with the right tool 162 / 172 vs
+  control 182 / 175, 400-cap hits 39 / 29 vs 19 / 25 (pooled p 0.02), mean 348 vs 340 tokens. Groups of 2: equal
+  (valid 177 / 182 vs 182 / 182, cap hits 23 / 18 vs 19 / 19). One at a time both arms identical (valid 169, 32 cap
+  hits). Every invalid answer in both arms is cut at the 400 cap; no other JSON errors or loops. Teacher-forced
+  agreement against the plain server: top-1 never worse (4-groups 0.9699 / 0.9694 vs 0.9690 / 0.9691), CE inside
+  control's spread except one run +0.0011. Batched answers leave the one-at-a-time answer near token 70 in both arms
+  at near-tie wordings; the candidate's summaries run a few tokens longer, so more pass 400.
+- Verdict as written: REFUTED on validity at groups of 4 (cap hits). The model-closeness gate passes; the loss is
+  answers crossing the bench's 400-token cap. Not recommended in the job yaml; the full ladder with SKIPQ is being
+  measured end to end (node 22).
