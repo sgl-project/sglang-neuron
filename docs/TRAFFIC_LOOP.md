@@ -5300,3 +5300,11 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - Not shipped yet (MIXED): under load the candidate's tool answers are ~6% longer (mean 354-358 vs 333-336 tokens)
   and hit the 400 cap more often (46-53 vs 17-34 of 201). The one-at-a-time gate runs on the 1-row graph in both arms,
   so a batched answer check (validity, length, teacher-forced agreement at 2 and 4 requests) is running, node 59.
+- Warmup crash cause and fix (fork vision 0ac550d, from q3vl-ladfix 850584f; logs q3vl-ladfix-logs): the decode MoE
+  kernel (moe_lowc_bf16) loads expert weights by runtime index, and unused slots carry an out-of-range id so their
+  loads are skipped. Skipped loads on the Sync hardware DMA queue leave the next program's first run hanging on a
+  sequencer BAD_OPCODE, depending on which programs ran before (why 1 8 13 is clean). Launch-blocking puts the hung
+  core at that load in layer 0. QWEN3_VL_LOWC_SKIPQ=p issues only the skippable loads on GpSimd: the full
+  1 2 3 4 6 7 13 ladder (21 graphs) warms and serves, exact (kernel bit-identical at 3-39 rows), gate identical,
+  step unchanged (1 row 5.26 ms, 13 rows 10.0 chat / 13.1 tool calls; 6-row graph 8.40 ms vs 8.50 on the 8 graph).
+  QWEN3_VL_LOWC_NOSKIP=1 (diagnostic) also fixes it but is ~9% slower at 6 rows.
