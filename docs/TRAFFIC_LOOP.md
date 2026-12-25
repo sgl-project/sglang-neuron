@@ -5173,3 +5173,11 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - The late-off failures (91-94 of 107 requests at 13 streams) were on 54c2f4d and do not reproduce on b3c7849, which also has the newer MoE commits. Cause unknown (the MoE change, or a timing-dependent kernel fault); next run: the debug build on 54c2f4d. db72bd8 stays as a guard.
 - Latent: with NaN logits, other rows can pick forbidden tokens in both sampler paths (microbench only; never seen in serving).
 - Repeat numbers, fused on: late on 13 streams step 10.23 ms, ~180 tok/s; 6 streams 8.66 ms; late off 13 streams 13.52 ms, ~137 tok/s.
+
+### 2026-12-24: expert layer entry/exit measured (TRIM + C2BD on, one-layer bench, 39 rows): refuted
+
+- Control 76.7 us a layer. Entry ~17 us from the previous store to the first weight DMA: x load 2.9, x transposes 1.9, router 2.4, top-8 to expert ids ~7, first weight DMA start ~1; ~2.7 us of it is the id chain waiting behind normed-x (1.7) and affinity ops (~1) on the Vector engine. Exit 5.7 us after the last down matmul (send-buffer copy 0.6, cross-core exchange 2.5 for 256 KB fp32, two adds 1.1, stores 1.5 on one queue); ceiling ~3 us.
+- Fixed-expert prefetch, upper bound (first 8 slots fixed and loaded at kernel start, timing only): 72.8 us, at most -3.9 us a layer (~0.19 ms a step) before counting wasted loads. Refuted.
+- Exact variants, all hash-equal at 1/4/8 layers, branch q3vl-expio f77d74a (not merged): QWEN3_VL_LOWC_IDFIRST (ids on Scalar) 74.0-76.1 us; exit add on GpSimd + stores on two queues 76.3-76.5; both 73.7-77.4 (mean -1.1 us, ~0.05 ms a step); QWEN3_VL_LOWC_NXTOK (normed x per token on GpSimd) 94.7 us. All refuted under the 0.2 ms line.
+- Exchange trim to the rows the other core reads: at most ~1 of its 2.5 us. Closed by estimate.
+- The remaining expert lever is tensor-engine work on empty slots: busy 55.6 us against a ~39 us used-slots floor.
