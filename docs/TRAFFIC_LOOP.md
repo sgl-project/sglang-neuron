@@ -5207,3 +5207,10 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - Fix: _masked_pool_topk: the kernel sees masked entries as the dtype's lowest finite value; entries returned at about that value or outside the row come back as (-inf, index 0). Rows without a mask are unchanged; flag-off path unchanged.
 - Gate: full crashing order (warm-up, 13 constrained answers one at a time, 3 timed 13-stream chat passes) three times: no out-of-bounds read, no NRT error; 13/13 answers and token ids identical to pre-fix in two runs. The third (two servers on one node, host stalls 20-40 ms) had one HTTP 500 from the late mask's poison token reaching the grammar; a pre-fix shared-node run showed the same, so that is a separate late-mask timing hole under host load (open).
 - Earlier entries that called this profiler-only or node 72 were wrong. Ledger: 10 rows (q3vl-oobbisect). Logs: q3vl-oobbisect-logs.
+
+### 2026-12-25: EAGLE-3 draft head fine-tuned on served tool-call and chat outputs: refuted (tools fork q3vl-drafttune 8f8a0c7)
+- Data: 2459 of 4300 served prompts (1.82M tokens; tool calls with 20 document tools and glaive tools, chat), target hidden states on CPU at ~400 tok/s; 2 passes from the AngelSlim head, same shape (serving graphs unchanged).
+- Offline first-draft acceptance on 300 held-out prompts, old -> new: argument text 0.567 -> 0.603, keys 0.56 -> 0.76, structure 0.79 -> 0.91, closing quotes 0.66 -> 0.79, literals 0.82 -> 0.88, chat 0.551 -> 0.580.
+- Serving tool calls, tokens a step (tok/s): 1 stream 1.83 -> 1.88 (331 -> 344), 6 streams 1.81 -> 1.88 (214 -> 222), 13 streams 1.81 -> 1.88 (185 -> 192, +4%). Chat 13 streams 2.19 -> 2.13 (225 -> 218, inside noise, wrong way).
+- Kill line +0.1 tokens a step at 13 streams: +0.072, refuted. Gate: each head self-consistent 13/13; old vs new 1/13, every split at near-tie wordings (accepted-length changes alter verify shapes and bf16 rounding). No flag added.
+- Lever left: prompts closer to the customer's report traffic; more of the same data is not expected to reach +0.1 (gains flattened by the second pass). Ledger dfd3bc25d1fc7529.
