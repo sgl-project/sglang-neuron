@@ -5214,3 +5214,8 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - Serving tool calls, tokens a step (tok/s): 1 stream 1.83 -> 1.88 (331 -> 344), 6 streams 1.81 -> 1.88 (214 -> 222), 13 streams 1.81 -> 1.88 (185 -> 192, +4%). Chat 13 streams 2.19 -> 2.13 (225 -> 218, inside noise, wrong way).
 - Kill line +0.1 tokens a step at 13 streams: +0.072, refuted. Gate: each head self-consistent 13/13; old vs new 1/13, every split at near-tie wordings (accepted-length changes alter verify shapes and bf16 rounding). No flag added.
 - Lever left: prompts closer to the customer's report traffic; more of the same data is not expected to reach +0.1 (gains flattened by the second pass). Ledger dfd3bc25d1fc7529.
+
+### 2026-12-25: grammar shared-memory KeyError explained (row split only; fix on fork q3vl-gshm f32123d, not merged)
+- Fires once per server run at the first grammar request, when ranks 1-15 attach to the row-split bitmask segment: all 16 ranks share one resource tracker, and grammar_rows.py:59 unregisters the name per rank, so all but the first hit a missing name (resource_tracker.py:453, 9-11 tracebacks).
+- Effect: no mask is dropped; the segment (~2.4 MB) is left in /dev/shm after every server exit (leak).
+- Fix: ranks map untracked and rank 0 unlinks once all ranks have mapped (as node_shm_min.py does). Local 8-process check: no KeyError, no leftover segment, identical masks. Needs one short server run to confirm; low priority since QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT is refuted and off.
