@@ -96,6 +96,16 @@ TKG_HEADSPLIT = os.environ.get("MUSE_GLIMMER_TKG_HEADSPLIT", "0") == "1"
 # kernel returns the rank's [1, H] o_proj row for the all-reduce. Removes the wait between the kernel's end and the
 # graph's gate and o_proj (the other core's attention rows, the activation-table reload, the store behind weight DMAs).
 HS_OPROJ = os.environ.get("MUSE_GLIMMER_HS_OPROJ", "0") == "1"
+# MUSE_GLIMMER_MLP_KERN=1 (with MUSE_GLIMMER_NORM_ADD and MUSE_GLIMMER_MLP_SPLIT, one-row decode): the norm-add after the
+# attention all-reduce and the whole MLP in one NKI kernel. Each physical core does the whole norm-add (no cross-core
+# sums), then gate, up, silu(gate) * up and down over its own half of the rank's intermediate columns (the weights in
+# their graph layout), and the two cores add their fp32 down partials in the kernel (each sends the other the half of
+# the columns the other stores, SBUF to SBUF on GpSimd). The kernel returns the rank's [1, H] MLP row for the
+# all-reduce. Removes the normed row's HBM round trip before the MLP and the graph's cross-core sum of the down
+# partials (a spill and reload behind the weight DMAs, ~8 us a layer). The gate and up weights load in 13 chunk groups
+# (4 groups: 0.12 ms slower a step, 26: 0.16 ms slower). Under this flag the norm-add kernels also load the norm scales
+# and the residual before the all-reduced row (in-order DMA queues).
+MLP_KERN = os.environ.get("MUSE_GLIMMER_MLP_KERN", "0") == "1"
 # with MUSE_GLIMMER_TKG_FUSED_NORM, each norm also holds its kernel gamma as an fp32 [1, H] parameter made at load
 # (1 + w for a centered norm, w for the final one): the same values the decode otherwise computes on the device every
 # step and stores to HBM for the kernels (five 26 KB stores a layer, on the queue of the store before each all-reduce)
@@ -479,7 +489,7 @@ def _store_attn_rows(res):
     return out
 
 
-def _norm_add_sb(Y, R, gamma_a, gamma_b, eps_a, eps_b, n_prgs, prg_id, tag, part=None):
+def _norm_add_sb(Y, R, gamma_a, gamma_b, eps_a, eps_b, n_prgs, prg_id, tag, part=None, store_x=True):
     """_post_norm_add's math on every core, in attention_block_tkg's SBUF input layout: [128, B, H / 128] where column
     c * Hs + j of partition p holds element c * 128 * Hs + p * Hs + j (Hs = H / 128 / n_prgs, c the core's shard).
     Returns x (the normed sum, bf16, in SBUF); h and x are also stored to HBM, each core its own shard. With ``part``
@@ -501,8 +511,9 @@ def _norm_add_sb(Y, R, gamma_a, gamma_b, eps_a, eps_b, n_prgs, prg_id, tag, part
 
     y = nl.ndarray((P, B, F), dtype=Y.dtype, buffer=nl.sbuf, name=f"{tag}_y")
     r = nl.ndarray((P, B, F), dtype=Y.dtype, buffer=nl.sbuf, name=f"{tag}_r")
-    load(y, Y)
-    load(r, R)
+    if not MLP_KERN:
+        load(y, Y)
+        load(r, R)
     gammas = []
     for i, g in enumerate((gamma_a, gamma_b)):
         gs = nl.ndarray((P, F), dtype=g.dtype, buffer=nl.sbuf, name=f"{tag}_g{i}")
@@ -510,6 +521,9 @@ def _norm_add_sb(Y, R, gamma_a, gamma_b, eps_a, eps_b, n_prgs, prg_id, tag, part
                       src=g.reshape_dim(dim=1, shape=[n_prgs, P, Fs]).permute(dims=[2, 0, 1, 3])
                       .flatten_dims(start_dim=1, end_dim=2))
         gammas.append(gs)
+    if MLP_KERN:  # in-order DMA queues: what does not wait for the all-reduce goes first
+        load(r, R)
+        load(y, Y)
     ones = nl.ndarray((P, P), dtype=nl.float32, buffer=nl.sbuf, name=f"{tag}_ones")
     nisa.memset(ones, value=1.0)
 
@@ -548,7 +562,8 @@ def _norm_add_sb(Y, R, gamma_a, gamma_b, eps_a, eps_b, n_prgs, prg_id, tag, part
     store(h_out, h)
     x = nl.ndarray((P, B, F), dtype=Y.dtype, buffer=nl.sbuf, name=f"{tag}_xrow")
     norm(h, gammas[1], eps_b, x, "b")
-    store(x_out, x)
+    if store_x:
+        store(x_out, x)
     return x, h_out, x_out
 
 
@@ -737,6 +752,95 @@ def _hs_norm_add_attention_op_impl(Y, R, gamma_a, gamma_b, eps_a, eps_b, W_a, W_
     return h_out, x_out, out, K_cache, V_cache
 
 
+
+def _norm_add_mlp_impl(Y, R, gamma_a, gamma_b, eps_a, eps_b, GU, Dn):
+    """MUSE_GLIMMER_MLP_KERN: h = R + norm_a(Y), x = norm_b(h) on each core (_norm_add_sb), then the MLP of core s's
+    half of the rank's intermediate columns: GU [H, 2 I] (gate columns, then up), Dn [I, H] in HBM. One row (B 1).
+    x_sb holds element p * F + j at [p, 0, j], so chunk j of the contraction is rows p * F + j of GU (contiguous per
+    partition in GU viewed as [128, F, 2 I]). The intermediate tile m holds element m * 128 + p at partition p, the down
+    output tile t columns t * 128 .. t * 128 + 127. Returns h [1, H] and the rank's MLP row [1, H] (both cores' fp32
+    partials summed, then bf16)."""
+    import nki.isa as nisa
+    import nki.language as nl
+    from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
+
+    _, n_prgs, s = get_verified_program_sharding_info("muse_norm_mlp", (0, 1), 2)
+    B, H = Y.shape
+    P = nl.tile_size.pmax
+    F = H // P
+    I = Dn.shape[0]
+    Ic = I // 2  # this core's intermediate columns
+    M = (Ic + P - 1) // P
+    msz = [min(P, Ic - m * P) for m in range(M)]
+    NT = H // P
+    x_sb, h_out, _ = _norm_add_sb(Y, R, gamma_a, gamma_b, eps_a, eps_b, 1, 0, "nmlp", part=(s, n_prgs),
+                                  store_x=False)
+    # weights: gate and up in 13 chunk groups of the contraction (so the first matmuls need only the first group),
+    # down by its intermediate tiles
+    GUv = GU.reshape((P, F, 2 * I))
+    groups = 13
+    jg = [(g * F // groups, (g + 1) * F // groups) for g in range(groups)]
+    wg, wu = [], []
+    for g, (j0, j1) in enumerate(jg):
+        a = nl.ndarray((P, j1 - j0, Ic), dtype=GU.dtype, buffer=nl.sbuf, name=f"mk_wg{g}")
+        nisa.dma_copy(dst=a, src=GUv.slice(dim=1, start=j0, end=j1).slice(dim=2, start=s * Ic, end=(s + 1) * Ic))
+        b = nl.ndarray((P, j1 - j0, Ic), dtype=GU.dtype, buffer=nl.sbuf, name=f"mk_wu{g}")
+        nisa.dma_copy(dst=b, src=GUv.slice(dim=1, start=j0, end=j1)
+                      .slice(dim=2, start=I + s * Ic, end=I + (s + 1) * Ic))
+        wg.append(a)
+        wu.append(b)
+    wd = []
+    for m in range(M):
+        r0 = s * Ic + m * P
+        t = nl.ndarray((msz[m], H), dtype=Dn.dtype, buffer=nl.sbuf, name=f"mk_wd{m}")
+        nisa.dma_copy(dst=t, src=Dn.slice(dim=0, start=r0, end=r0 + msz[m]))
+        wd.append(t)
+    # gate and up: column m of gp (gate) / M + m (up) accumulates tile m over the F chunks
+    gp = nl.ndarray((P, 2 * M), dtype=nl.float32, buffer=nl.psum, name="mk_gp")
+    for g, (j0, j1) in enumerate(jg):
+        for j in range(j0, j1):
+            for m in range(M):
+                c0 = m * P
+                nisa.nc_matmul(gp[0:msz[m], m:m + 1], wg[g][:, j - j0, c0:c0 + msz[m]], x_sb[:, :, j],
+                               accumulate=j > 0)
+                nisa.nc_matmul(gp[0:msz[m], M + m:M + m + 1], wu[g][:, j - j0, c0:c0 + msz[m]], x_sb[:, :, j],
+                               accumulate=j > 0)
+    # as the graph rounds: gate and up to bf16, silu(gate) to bf16, the product to bf16
+    gu = nl.ndarray((P, 2 * M), dtype=Y.dtype, buffer=nl.sbuf, name="mk_gu")
+    act = nl.ndarray((P, M), dtype=Y.dtype, buffer=nl.sbuf, name="mk_act")
+    sg = nl.ndarray((P, M), dtype=Y.dtype, buffer=nl.sbuf, name="mk_silu")
+    for m in range(M):
+        n = msz[m]
+        nisa.tensor_copy(dst=gu[0:n, m:m + 1], src=gp[0:n, m:m + 1], engine=nisa.vector_engine)
+        nisa.tensor_copy(dst=gu[0:n, M + m:M + m + 1], src=gp[0:n, M + m:M + m + 1], engine=nisa.vector_engine)
+        nisa.activation(dst=sg[0:n, m:m + 1], op=nl.silu, data=gu[0:n, m:m + 1])
+        nisa.tensor_tensor(act[0:n, m:m + 1], sg[0:n, m:m + 1], gu[0:n, M + m:M + m + 1], nl.multiply)
+    # down: output tile t (columns t * 128 ..) at column t of op, summed over the intermediate tiles
+    op = nl.ndarray((P, NT), dtype=nl.float32, buffer=nl.psum, name="mk_op")
+    for m in range(M):
+        n = msz[m]
+        for t in range(NT):
+            nisa.nc_matmul(op[:, t:t + 1], wd[m][0:n, t * P:(t + 1) * P], act[0:n, m:m + 1], accumulate=m > 0)
+    # core s stores output tiles [s * NT / 2, (s + 1) * NT / 2): it sends the other core the other half of its partial
+    # and adds the half it receives (fp32, then bf16 once); a PE transpose makes each tile one contiguous row
+    Th = NT // 2
+    mine = nl.ndarray((P, NT), dtype=nl.float32, buffer=nl.sbuf, name="mk_mine")
+    nisa.tensor_copy(dst=mine, src=op, engine=nisa.vector_engine)
+    got = nl.ndarray((P, Th), dtype=nl.float32, buffer=nl.sbuf, name="mk_got")
+    o = 1 - s
+    nisa.sendrecv(src=mine[:, o * Th:(o + 1) * Th], dst=got, send_to_rank=o, recv_from_rank=o, pipe_id=1,
+                  dma_engine=nisa.dma_engine.gpsimd_dma)
+    y = nl.ndarray((P, Th), dtype=Y.dtype, buffer=nl.sbuf, name="mk_y")
+    nisa.tensor_tensor(y, mine[:, s * Th:(s + 1) * Th], got, nl.add)
+    yt = nl.ndarray((Th, P), dtype=Y.dtype, buffer=nl.psum, name="mk_yt")
+    nisa.nc_transpose(yt, y)
+    rows = nl.ndarray((Th, P), dtype=Y.dtype, buffer=nl.sbuf, name="mk_rows")
+    nisa.tensor_copy(rows, yt)
+    out = nl.ndarray((B, H), dtype=Y.dtype, buffer=nl.shared_hbm, name="mk_row")
+    nisa.dma_copy(dst=out.reshape((NT, P)).slice(dim=0, start=s * Th, end=(s + 1) * Th), src=rows)
+    return h_out, out
+
+
 def _post_norm_add_impl(Y, R, gamma_a, gamma_b, eps_a, eps_b):
     """MUSE_GLIMMER_NORM_ADD: h = R + bf16(rms(Y) * gamma_a), x = bf16(rms(h) * gamma_b), on physical core 0.
     Y, R [B, H] bf16; gamma_a, gamma_b [1, H] fp32 (1 + w for a centered norm). The row lives as [128, B, H / 128]
@@ -807,6 +911,7 @@ _hs_attention_sb = _nki.jit(_hs_attention_sb_impl) if _nki is not None else None
 _hs_norm_add_attention_sb = _nki.jit(_hs_norm_add_attention_sb_impl) if _nki is not None else None
 _hs_attention_op = _nki.jit(_hs_attention_op_impl) if _nki is not None else None
 _hs_norm_add_attention_op = _nki.jit(_hs_norm_add_attention_op_impl) if _nki is not None else None
+_norm_add_mlp = _nki.jit(_norm_add_mlp_impl) if _nki is not None else None
 
 
 def _rope(x, cos, sin):
@@ -973,9 +1078,18 @@ class MuseGlimmerGraph(nn.Module):
             else:  # NORM_ATTN: the attention already ran inside the previous layer's norm kernel
                 attn = pending[0].tkg_out(pending[1], x)
                 pending = None
-            h, x = pna(attn, h, centered(layer.post_attention_layernorm), centered(layer.pre_feedforward_layernorm),
-                       float(layer.post_attention_layernorm.eps), float(layer.pre_feedforward_layernorm.eps))
-            m = layer.mlp.forward_split(x) if MLP_SPLIT else layer.mlp(x)
+            if MLP_KERN and MLP_SPLIT:
+                # the norm-add and the MLP in one kernel; x (the MLP's normed input) stays in SBUF
+                h, row = wrap_nki(_norm_add_mlp)[get_logical_nc_config()](
+                    attn, h, centered(layer.post_attention_layernorm), centered(layer.pre_feedforward_layernorm),
+                    float(layer.post_attention_layernorm.eps), float(layer.pre_feedforward_layernorm.eps),
+                    layer.mlp.gate_up_weight, layer.mlp.down_weight)
+                m = neuron_collectives.all_reduce(layer.mlp.attn_tp_group, row)
+            else:
+                h, x = pna(attn, h, centered(layer.post_attention_layernorm),
+                           centered(layer.pre_feedforward_layernorm), float(layer.post_attention_layernorm.eps),
+                           float(layer.pre_feedforward_layernorm.eps))
+                m = layer.mlp.forward_split(x) if MLP_SPLIT else layer.mlp(x)
             if i + 1 < len(layers) and NORM_ATTN and TKG_SB_OUT:
                 # this MLP's norm-add and the next layer's attention kernel in one; its output gate etc. after it
                 nxt, a = layers[i + 1].input_layernorm, layers[i + 1].self_attn
