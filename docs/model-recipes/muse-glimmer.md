@@ -80,6 +80,15 @@ load, and the attention kernel takes the already-normed row.
 runs the norm-add after each MLP all-reduce and the next layer's attention as one NKI kernel. One stream: text 135.3,
 image 131.4, clip 131.4 tok/s, within 1% of NORM_ADD alone; the kernel's input load still waits behind the weight
 prefetch DMAs.
+`MUSE_GLIMMER_TKG_HEADSPLIT=1` (opt-in, with `MUSE_GLIMMER_TKG_SB_OUT`; LNC2 with 2 query heads and 1 KV head a rank,
+as at TP16) splits the decode attention kernel between the two physical cores by query head instead of by the prior:
+each core runs attention_block_tkg as a one-core program on its head and the shared KV head, with its own QKV columns
+over the whole hidden size (two load-time [H, 3 d] parameters a layer, ~0.5 GB a rank), so the cores no longer
+exchange QKV partial sums or softmax halves. With `MUSE_GLIMMER_NORM_ATTN` each core also does the whole norm-add. Every
+decode graph uses it. Device step 7.41 -> 7.26 ms (layer 133 -> 126 us). 13-sequence server with all the flags above,
+per stream / total (without it in brackets): text 1 stream 137.4 (135.1), 6 streams 102.1 / 594 (97.3 / 567),
+13 streams 86.8 / 1073 (84.7 / 1048); image 136.0 (134.1), 93.4 / 505 (92.1 / 498), 75.6 / 836 (74.9 / 829); clip
+135.2 (133.7), 87.7 / 447 (87.7 / 445), 68.7 / 703 (68.2 / 699).
 
 `MUSE_GLIMMER_PREFILL_BUCKETS=128,512` (opt-in) adds prefill graphs below the chunk, so a short prompt does not run
 padded to the chunk's graph: text first token 0.099 -> 0.053 s at one stream. The answers stay correct but are no

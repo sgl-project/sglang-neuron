@@ -82,6 +82,13 @@ NORM_ADD = os.environ.get("MUSE_GLIMMER_NORM_ADD", "0") == "1"
 # after each MLP all-reduce and the next layer's attention kernel as one kernel; the normed row stays in SBUF as the
 # attention's input, and the attention's QKV weight load can start while the norms wait for the all-reduced row.
 NORM_ATTN = os.environ.get("MUSE_GLIMMER_NORM_ATTN", "0") == "1"
+# MUSE_GLIMMER_TKG_HEADSPLIT=1 (with MUSE_GLIMMER_TKG_SB_OUT; LNC2, 2 query heads and 1 KV head a rank): the two
+# physical cores split the decode attention kernel by query head instead of by the prior. Core s runs
+# attention_block_tkg as a one-core program on query head s and the shared KV head: its own QKV over the whole H (no
+# exchange of QKV partial sums), attention over the whole prior (no exchange of softmax halves), and stores its head's
+# rows; both cores write the same new K / V. Each core's QKV columns [H, 3 d] are their own parameters. Under
+# MUSE_GLIMMER_NORM_ATTN each core also does the whole norm-add before it (no cross-core sums).
+TKG_HEADSPLIT = os.environ.get("MUSE_GLIMMER_TKG_HEADSPLIT", "0") == "1"
 # with MUSE_GLIMMER_TKG_FUSED_NORM, each norm also holds its kernel gamma as an fp32 [1, H] parameter made at load
 # (1 + w for a centered norm, w for the final one): the same values the decode otherwise computes on the device every
 # step and stores to HBM for the kernels (five 26 KB stores a layer, on the queue of the store before each all-reduce)
@@ -166,6 +173,19 @@ class Attention(nn.Module):
         set_weight_loader(self.qkv_weight, weights.fused_qkv_weight_loader(tp, q, kvw, kv))
         set_weight_loader(self.gate_weight, column_rows_loader(q))
         set_weight_loader(self.o_weight, weights.row_parallel_loader(q))
+        # MUSE_GLIMMER_TKG_HEADSPLIT: core c's QKV columns (its query head, K, V), declared by both graphs
+        self.headsplit = TKG_HEADSPLIT and TKG_ATTN and TKG_SB_OUT and self.num_heads == 2 and self.num_kv_heads == 1
+        if self.headsplit:
+            fused = weights.fused_qkv_weight_loader(tp, q, kvw, kv).transform
+
+            def head_columns(slices, rank, c):
+                f = fused(slices, rank)  # [H, q0 | q1 | k | v]
+                return torch.cat([f[:, c * d:(c + 1) * d], f[:, 2 * d:4 * d]], dim=1).contiguous()
+
+            for c in range(2):
+                w = nn.Parameter(torch.empty(config.hidden_size, 3 * d, dtype=DTYPE))
+                set_weight_loader(w, SafetensorsWeightLoader(transform=lambda sl, rank, c=c: head_columns(sl, rank, c)))
+                setattr(self, f"qkv_h{c}", w)
         # the decode graph's attention over the whole pool (MUSE_GLIMMER_DENSE_DECODE; set by the graph)
         self.dense_decode = False
         # the decode graph's nkilib attention (MUSE_GLIMMER_TKG_ATTN; set by the graph)
@@ -183,6 +203,13 @@ class Attention(nn.Module):
         from sglang_neuron.utils.hardware_config import get_logical_nc_config
 
         args = self.tkg_args(x, cos_half, sin_half, inputs, swa_start)
+        if self.headsplit:
+            k = wrap_nki(_hs_attention_sb)[get_logical_nc_config()]
+            if residual is None:
+                res = k(x.unsqueeze(1), None, 0.0, *self.hs_args(args))
+            else:
+                res = k(residual.unsqueeze(1), gamma, float(self.x_eps), *self.hs_args(args))
+            return self.tkg_out(res[0], x)
         if residual is None and TKG_SB_OUT:
             # x already normed (MUSE_GLIMMER_NORM_ADD's kernel made it): the SBUF-output kernel without its input norm
             out, _, _ = wrap_nki(_tkg_attention_norm_sb)[get_logical_nc_config()](x.unsqueeze(1), None, 0.0, *args)
@@ -202,6 +229,13 @@ class Attention(nn.Module):
                 inputs.table.view(x.shape[0], -1), self.k_cache, self.v_cache, inputs.active_mask, inputs.update_idx,
                 inputs.pos_ids, inputs.max_context, float(self.q_scale),
                 swa_start if self.sliding_window is not None else None)
+
+    def hs_args(self, args):
+        """MUSE_GLIMMER_TKG_HEADSPLIT: tkg_args with W_qkv replaced by core 0's and core 1's QKV columns, and the active
+        mask of one query head (each core's one-core kernel sees one)."""
+        rest = list(args[1:])
+        rest[8] = rest[8][:, :, :1].contiguous()
+        return (self.qkv_h0, self.qkv_h1, *rest)
 
     def tkg_out(self, out, x):
         """The output gate, o_proj and all-reduce after the kernel; ``out`` the kernel's attention rows."""
@@ -421,10 +455,12 @@ def _store_attn_rows(res):
     return out
 
 
-def _norm_add_sb(Y, R, gamma_a, gamma_b, eps_a, eps_b, n_prgs, prg_id, tag):
+def _norm_add_sb(Y, R, gamma_a, gamma_b, eps_a, eps_b, n_prgs, prg_id, tag, part=None):
     """_post_norm_add's math on every core, in attention_block_tkg's SBUF input layout: [128, B, H / 128] where column
     c * Hs + j of partition p holds element c * 128 * Hs + p * Hs + j (Hs = H / 128 / n_prgs, c the core's shard).
-    Returns x (the normed sum, bf16, in SBUF); h and x are also stored to HBM, each core its own shard."""
+    Returns x (the normed sum, bf16, in SBUF); h and x are also stored to HBM, each core its own shard. With ``part``
+    (core, cores) and n_prgs 1 (MUSE_GLIMMER_TKG_HEADSPLIT's one-core layout), each core stores its share of the
+    partitions instead."""
     import nki.isa as nisa
     import nki.language as nl
 
@@ -470,6 +506,12 @@ def _norm_add_sb(Y, R, gamma_a, gamma_b, eps_a, eps_b, n_prgs, prg_id, tag):
         nisa.tensor_tensor(dst, xs, gs.expand_dim(dim=1).broadcast(dim=1, size=B), nl.multiply)
 
     def store(dst_hbm, src):
+        if part is not None:
+            c, n = part
+            p0, p1 = c * P // n, (c + 1) * P // n
+            nisa.dma_copy(dst=view(dst_hbm).slice(dim=0, start=p0, end=p1),
+                          src=src.reshape((P, B, n_prgs, Fs))[p0:p1, :, :, :])
+            return
         shard = src.reshape((P, B, n_prgs, Fs))[:, :, prg_id:prg_id + 1, :]
         nisa.dma_copy(dst=view(dst_hbm).slice(dim=2, start=prg_id, end=prg_id + 1), src=shard)
 
@@ -502,6 +544,72 @@ def _norm_add_attention_sb_impl(Y, R, gamma_a, gamma_b, eps_a, eps_b, W_qkv, q_n
         attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale, swa_start_pos_ids,
         out_in_sb=True)
     return h_out, x_out, _store_attn_rows(res), k_cache, v_cache
+
+
+def _store_hs_rows(res, out, s):
+    """MUSE_GLIMMER_TKG_HEADSPLIT: core s's SBUF attention output [d_head, B] (its one query head) as rows b * 2 + s of
+    ``out`` [B * 2, d_head] in HBM, after a PE transpose (one descriptor a row)."""
+    import nki.isa as nisa
+    import nki.language as nl
+
+    D, B = res.shape
+    ps = nl.ndarray((B, D), dtype=res.dtype, buffer=nl.psum, name="hs_rows_psum")
+    nisa.nc_transpose(ps, res)
+    rows = nl.ndarray((B, D), dtype=res.dtype, buffer=nl.sbuf, name="hs_rows_sb")
+    nisa.tensor_copy(rows, ps)
+    nisa.dma_copy(dst=out.reshape((B, 2, D)).slice(dim=1, start=s, end=s + 1), src=rows.reshape((B, 1, D)))
+
+
+def _hs_attend(X, gamma_X, eps_X, W_a, W_b, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table, K_cache,
+               V_cache, attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale,
+               swa_start_pos_ids, s, B, dtype):
+    """MUSE_GLIMMER_TKG_HEADSPLIT: core s's one-core attention on its query head (W_a for core 0, W_b for core 1,
+    [H, 3 d] each), which also writes the new K / V (both cores the same values). Returns the attention rows
+    [B * 2, d] in shared HBM."""
+    import nki.language as nl
+
+    from sglang_neuron.ops.attention import attn_hwdge
+    from sglang_neuron.ops.attention.attention_decode_paged import _one_core_view
+
+    D = V_cache.shape[-1]
+    out = nl.ndarray((B * 2, D), dtype=dtype, buffer=nl.shared_hbm, name="hs_attn_rows")
+    # the platform's opt-in attention_block_tkg patches (QWEN3_VL_MOE_ATTN_*, ops/attention/attn_hwdge.py) apply here
+    with _one_core_view(), attn_hwdge.maybe():
+        res, _, _ = _tkg_attention_norm_impl(
+            X, gamma_X, eps_X, W_a if s == 0 else W_b, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table,
+            K_cache, V_cache, attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale,
+            swa_start_pos_ids, out_in_sb=True)
+    _store_hs_rows(res, out, s)
+    return out
+
+
+def _hs_attention_sb_impl(X, gamma_X, eps_X, W_a, W_b, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table,
+                          K_cache, V_cache, attention_mask, kv_cache_update_idx, pos_ids, max_context_len,
+                          softmax_scale, swa_start_pos_ids):
+    """MUSE_GLIMMER_TKG_HEADSPLIT: _tkg_attention_norm_sb_impl with the cores split by query head (_hs_attend).
+    Returns the attention rows [B * 2, d_head] as _store_attn_rows does, and the caches."""
+    from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
+
+    _, _, s = get_verified_program_sharding_info("muse_hs_attn", (0, 1), 2)
+    out = _hs_attend(X, gamma_X, eps_X, W_a, W_b, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table,
+                     K_cache, V_cache, attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale,
+                     swa_start_pos_ids, s, X.shape[0], X.dtype)
+    return out, K_cache, V_cache
+
+
+def _hs_norm_add_attention_sb_impl(Y, R, gamma_a, gamma_b, eps_a, eps_b, W_a, W_b, q_norm, k_norm, norm_eps, cos,
+                                   sin, active_blocks_table, K_cache, V_cache, attention_mask, kv_cache_update_idx,
+                                   pos_ids, max_context_len, softmax_scale, swa_start_pos_ids):
+    """MUSE_GLIMMER_NORM_ATTN with MUSE_GLIMMER_TKG_HEADSPLIT: each core does the whole norm-add (no cross-core sums;
+    each stores half the partitions of h and x), then its one-core attention on its query head."""
+    from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
+
+    _, n_prgs, s = get_verified_program_sharding_info("muse_hs_norm_attn", (0, 1), 2)
+    x_sb, h_out, x_out = _norm_add_sb(Y, R, gamma_a, gamma_b, eps_a, eps_b, 1, 0, "hna", part=(s, n_prgs))
+    out = _hs_attend(x_sb, None, 0.0, W_a, W_b, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table,
+                     K_cache, V_cache, attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale,
+                     swa_start_pos_ids, s, Y.shape[0], Y.dtype)
+    return h_out, x_out, out, K_cache, V_cache
 
 
 def _post_norm_add_impl(Y, R, gamma_a, gamma_b, eps_a, eps_b):
@@ -570,6 +678,8 @@ _tkg_attention = _nki.jit(_tkg_attention_impl) if _nki is not None else None
 _tkg_attention_norm = _nki.jit(_tkg_attention_norm_impl) if _nki is not None else None
 _tkg_attention_norm_sb = _nki.jit(_tkg_attention_norm_sb_impl) if _nki is not None else None
 _norm_add_attention_sb = _nki.jit(_norm_add_attention_sb_impl) if _nki is not None else None
+_hs_attention_sb = _nki.jit(_hs_attention_sb_impl) if _nki is not None else None
+_hs_norm_add_attention_sb = _nki.jit(_hs_norm_add_attention_sb_impl) if _nki is not None else None
 
 
 def _rope(x, cos, sin):
@@ -739,10 +849,15 @@ class MuseGlimmerGraph(nn.Module):
             if i + 1 < len(layers) and NORM_ATTN and TKG_SB_OUT:
                 # this MLP's norm-add and the next layer's attention kernel in one; its output gate etc. after it
                 nxt, a = layers[i + 1].input_layernorm, layers[i + 1].self_attn
-                h, x, rows, _, _ = wrap_nki(_norm_add_attention_sb)[get_logical_nc_config()](
+                args = a.tkg_args(x, cos_h, sin_h, inputs, swa_start)
+                if a.headsplit:
+                    kern, args = _hs_norm_add_attention_sb, a.hs_args(args)
+                else:
+                    kern = _norm_add_attention_sb
+                res = wrap_nki(kern)[get_logical_nc_config()](
                     m, h, centered(layer.post_feedforward_layernorm), centered(nxt),
-                    float(layer.post_feedforward_layernorm.eps), float(nxt.eps),
-                    *a.tkg_args(x, cos_h, sin_h, inputs, swa_start))
+                    float(layer.post_feedforward_layernorm.eps), float(nxt.eps), *args)
+                h, x, rows = res[:3]
                 pending = (a, rows)
                 continue
             if i + 1 < len(layers):
@@ -785,6 +900,9 @@ class MuseGlimmerGraph(nn.Module):
             m[f"{d}.self_attn.qkv_weight"] = [f"{s}.self_attn.{n}_proj.weight" for n in "qkv"]
             m[f"{d}.self_attn.gate_weight"] = f"{s}.self_attn.gate_proj.weight"
             m[f"{d}.self_attn.o_weight"] = f"{s}.self_attn.o_proj.weight"
+            if self.layers[i].self_attn.headsplit:
+                for c in range(2):
+                    m[f"{d}.self_attn.qkv_h{c}"] = [f"{s}.self_attn.{n}_proj.weight" for n in "qkv"]
             for n in ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm",
                       "post_feedforward_layernorm"):
                 m[f"{d}.{n}.weight"] = f"{s}.{n}.weight"
