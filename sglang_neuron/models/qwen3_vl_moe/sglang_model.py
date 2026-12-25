@@ -1370,14 +1370,17 @@ class Qwen3VLRuntime(NeuronModelRuntime):
 
                 ring, poison = late
                 kwargs["sampling_vocab_mask"] = ring.reserve(poison)
-                # the graph before this one: this step starts on the device only after it finished
+                # the step is launched only once the graph before it is seen finished, so it cannot start on the device
+                # before its launch: the launch's start is the bound the write offset counts from. Counting from the
+                # last time that graph was seen unfinished was not a bound: under host CPU contention its completion
+                # shows on the host late, and steps read the poison with the offset within the safe one
                 before = device_io.last_launch_event()
+                self._late_mask_start(before, 0.0)
                 t_pre = time.perf_counter()
                 res = self._run(kwargs, n_real=n, phase="decode")
                 ring.used()
                 t_launched = time.perf_counter()
-                t_start = self._late_mask_start(before, t_pre)
-                t_seen = time.perf_counter()
+                t_start = t_seen = t_pre
                 grammar_barrier()
                 t_barrier = time.perf_counter()
                 self._note_spec_grammar(fb, md, req_rows, known, ctrl, k)
