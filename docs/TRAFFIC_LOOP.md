@@ -5219,3 +5219,10 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - Fires once per server run at the first grammar request, when ranks 1-15 attach to the row-split bitmask segment: all 16 ranks share one resource tracker, and grammar_rows.py:59 unregisters the name per rank, so all but the first hit a missing name (resource_tracker.py:453, 9-11 tracebacks).
 - Effect: no mask is dropped; the segment (~2.4 MB) is left in /dev/shm after every server exit (leak).
 - Fix: ranks map untracked and rank 0 unlinks once all ranks have mapped (as node_shm_min.py does). Local 8-process check: no KeyError, no leftover segment, identical masks. Needs one short server run to confirm; low priority since QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT is refuted and off.
+
+### 2026-12-25: draft head fusion in serving (QWEN3_VL_SPEC_DRAFT_FUSE, vision 4cccb62, default off)
+- 13 streams, full stack (C2BD off), two runs per arm, node 9: control step 10.041-10.046 ms, fused 9.925-9.927 ms: -0.116 ms (-1.2%), control spread 0.005. Tokens a step 2.142 vs 2.128.
+- Gate: fused answers differ from control (2/13 identical, splits between tokens 88 and 357; deterministic across runs). Teacher-forced (control's unconstrained greedy): control 0.9634 / 0.9636, fused 0.9673 / 0.9673: no accuracy loss.
+- Missed the pre-set 0.15 ms line but is ~25x the noise and gated; kept as an opt-in, not recommended by default yet.
+- Profile (bucket-13 control step, no crash): the two draft steps take 643 us: 400 busy, 243 idle waiting on collectives. Busy: attention 135, untagged 150, draft glue 79; the fused pieces (LM head, norms, MLP, argmax) were 158 us, so at most ~40 us is left there. Next draft lever: the collective waits (243 us) and the draft attention.
+- Needs its own compile cache (kernel sources differ). Logs: q3vl-draftfuse2-logs.
