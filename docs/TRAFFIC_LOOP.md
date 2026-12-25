@@ -5252,3 +5252,13 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - Tested: QWEN3_VL_SPEC_GRAMMAR_LEAN_LOCAL (lean fill on plain ints on every rank): 13 streams 16.28/16.12 -> 14.63/14.76 ms, check mode 0/12,000 steps differ; confirmed but not merged, because QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT=1 (fill split across ranks) gives 12.59/12.54 ms: tool calls 13 streams 111 -> 144-146 tok/s (+29%), 1 stream 12.28 ms; gate 13/13 identical. Row split was refuted earlier only because the (unsafe) late mask hid the fill; it is now recommended.
 - Row split leaked its shared-memory segment (KeyError at first grammar request); fix merged: vision aa9a679 (ranks map untracked, rank 0 unlinks once all mapped).
 - Left after row split: ~2.5 ms a step: submit + launch ~1.1, late completion ~0.7, upload ~0.2, one request's fill ~0.5. Node 9 shared with another job (load 10-25), so host times may be slightly high.
+
+### 2026-12-25: end to end with the final settings (one replica, split prefill/decode, node 22; plugin e46f849, row-split arm a221cbd)
+- Final set: EAGLE-3 K=2, device grammar + topk_topp (89e200d fix), fused sampler, LOWC_TRIM, grammar drafts + lean; late mask, C2BD, draft fuse off. Tok/s per stream p50, shipping defaults -> final -> final + ROW_SPLIT:
+  - 3.44 req/s: chat 178-188 -> 191-196 -> 200-201; image 191-192 -> 187 -> 196-199; tool calls 147 -> 140-141 -> 158-160. First token p50 unchanged (chat 72-74, image 86-89, tool calls 83-85 ms). Moderation p50/p90 ~110-116 / 161-166 ms on all.
+  - 5.67 req/s: defaults queue (19 in flight, chat first token p50 593 ms, moderation 1418/3271 ms); final still queues (16 in flight, moderation 753/2367); final + row split keeps up (11 in flight; chat 181, image 183, tool calls 142; first token p50 76 ms; moderation 105/946).
+  - 13 streams: chat 195-199 -> 210 -> 220-223; image 184-191 -> 215-223 -> 207-223; tool calls 126 -> 96 -> 139-140 (tool step 11.9 -> 19.2 -> 13.1 ms). Moderation at 13 streams 383-398 / 443-450 ms on all.
+- Gate: 0 errors, 0 NRT 1006, 0 WRONG TOKENS, 0 HTTP 500; image answer identical; 13/13 repeat for final and row split; row split = final 13/13; 96/96 constrained answers valid JSON. Defaults 1/13 repeat (no early bind). Leak fix: 0 KeyError, /dev/shm clean (defaults without the fix: 21, 2 segments left).
+- Draft fuse in split serving: 13-stream step 10.01 vs 10.02 ms, refuted there.
+- Correction: the earlier 286 tok/s chat at 3.44 req/s depended on the unsafe late mask; the valid figure is ~200. Ledger 3a1a92315f1ae03a, c2b4f2782b6a4440, 6fa92dbafe4691b6. Logs: q3vl-e2efinal-logs.
+- Gaps to targets: chat 285 tok/s per stream (at ~200-223); moderation ~115 ms met at the customer's load, not at 13 streams.
