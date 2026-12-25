@@ -274,6 +274,10 @@ def _register_launch_hooks() -> None:
     from sglang_neuron.sglang_patches import qwen3_vl_image_size
 
     qwen3_vl_image_size.register()
+    # Muse-Glimmer's image and video input at the vision graphs' fixed shapes
+    from sglang_neuron.sglang_patches import muse_glimmer_media
+
+    muse_glimmer_media.register()
     from sglang_neuron.managers.logprob_errors import convert_logprob_style
     from sglang_neuron.sglang_patches import (bootstrap_listen_backlog, crash_diagnostics_platform,
                                               decode_radix_prefill_chunks, detokenizer_sender, gpt_oss_backend_check,

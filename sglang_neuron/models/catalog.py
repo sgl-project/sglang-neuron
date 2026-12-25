@@ -205,7 +205,8 @@ MODELS = {
     ),
     "Qwen3ForCausalLM": ModelSpec(package="sglang_neuron.models.qwen3", kv_cache_dtypes=("auto", "bf16", "bfloat16")),
     "Glm4ForCausalLM": ModelSpec(package="sglang_neuron.models.glm4", kv_cache_dtypes=("auto", "bf16", "bfloat16")),
-    # text only (--language-model-only); its sliding layers keep one KV pool with the full layers
+    # image and video input (models/muse_glimmer/vision.py), or text only with --language-model-only; its sliding
+    # layers keep one KV pool with the full layers
     "MuseGlimmerForConditionalGeneration": ModelSpec(package="sglang_neuron.models.muse_glimmer",
                                                      kv_cache_dtypes=("auto", "bf16", "bfloat16")),
     "Qwen3MoeForCausalLM": ModelSpec(package="sglang_neuron.models.qwen3_moe",

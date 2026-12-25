@@ -22,6 +22,8 @@ CONFIG, DEBUG, INTERNAL, BENCHMARK = "config", "debug", "internal", "benchmark"
 KNOBS: dict = {
     # the device sampler
     "SGLANG_NEURON_SAMPLER": CONFIG,
+    # Muse-Glimmer's decode attention through nkilib (models/muse_glimmer/graph.py; also MUSE_GLIMMER_TKG_ATTN)
+    "SGLANG_NEURON_MUSE_GLIMMER_TKG_ATTN": CONFIG,
     "SGLANG_NEURON_DEVICE_GRAMMAR": CONFIG,
     "SGLANG_NEURON_DEVICE_GRAMMAR_EARLY_INPUTS": CONFIG,
     "SGLANG_NEURON_DEVICE_GRAMMAR_ROW_SPLIT": CONFIG,

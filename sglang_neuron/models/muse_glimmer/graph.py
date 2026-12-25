@@ -49,7 +49,9 @@ DENSE_DECODE = os.environ.get("MUSE_GLIMMER_DENSE_DECODE", "0") == "1"
 # layers), attention over the row's pages masked by position (a sliding layer's window by swa_start_pos_ids) and the
 # K/V write in place, one call per layer. The output gate and o_proj stay here (W_out=None). Not bit-exact (the kernel's
 # own precision). Off: the plain-PyTorch decode. Prefill keeps its path.
-TKG_ATTN = os.environ.get("MUSE_GLIMMER_TKG_ATTN", "0") == "1"
+# SGLANG_NEURON_MUSE_GLIMMER_TKG_ATTN=1 is the same switch (the recipe's name).
+TKG_ATTN = (os.environ.get("MUSE_GLIMMER_TKG_ATTN", "0") == "1"
+            or os.environ.get("SGLANG_NEURON_MUSE_GLIMMER_TKG_ATTN", "0") == "1")
 # the decoder's prefix in the multimodal checkpoint (HF MuseGlimmerForConditionalGeneration)
 SRC = "model.language_model"
 
@@ -343,8 +345,10 @@ class DecoderLayer(nn.Module):
 class MuseGlimmerGraph(nn.Module):
     """One role graph: ``phase`` "prefill" or "decode"."""
 
-    def __init__(self, config: MuseGlimmerTextConfig, phase: str):
+    def __init__(self, config: MuseGlimmerTextConfig, phase: str, vision: bool = False):
         super().__init__()
+        # an image- and video-serving launch: the prefill takes the vision rows and each token's row index
+        self.vision = vision and phase == "prefill"
         if phase not in ("prefill", "decode"):
             raise ValueError(f"a role graph is a prefill or a decode, not {phase!r}")
         self.config = config
@@ -377,9 +381,15 @@ class MuseGlimmerGraph(nn.Module):
         return emb.cos().to(DTYPE), emb.sin().to(DTYPE)
 
     @torch.no_grad()
-    def forward(self, input_ids, positions, attn_metadata, sampling_positions, rank):
+    def forward(self, input_ids, positions, attn_metadata, sampling_positions, rank, vision_rows=None,
+                vision_index=None):
         h = self.embed_tokens(input_ids, scatter_tokens=False, rank=rank)
         h = _rms(h, self.config.rms_norm_eps).to(h.dtype)
+        if self.vision:
+            # each media token's embedding from the vision graph's rows (already normed: perception_emb_norm), as HF
+            # MuseGlimmerModel's masked_scatter; a text token's index points at the zero row past the last
+            rows = vision_rows.index_select(0, vision_index.to(torch.int64)).to(h.dtype)
+            h = torch.where((vision_index < vision_rows.shape[0] - 1).unsqueeze(-1), rows, h)
         cos, sin = self._rope_tables(positions)
         if self.phase == "decode" and TKG_ATTN:
             from sglang_neuron.ops.attention.attention_decode_paged import paged_decode_inputs

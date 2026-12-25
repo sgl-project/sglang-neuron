@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MuseGlimmerForConditionalGeneration: the host SGLang builds for a Muse-Glimmer checkpoint (models/host.py). Text
-only: it builds the decoder's graphs (models/muse_glimmer/graph.py) and reads none of the vision tower's weights, so a
-launch takes --language-model-only, which makes SGLang refuse image and video input instead of processing it."""
+"""MuseGlimmerForConditionalGeneration: the host SGLang builds for a Muse-Glimmer checkpoint (models/host.py).
+
+Without --language-model-only it serves image and video input: SGLang's Muse-Glimmer processor (patched in
+sglang_patches/muse_glimmer_media.py) resizes each input to a fixed shape and expands its placeholder; the vision graphs
+(vision.py) turn its patches into embedding rows, and the prefill graph takes them at the placeholder tokens in place
+of the token embeddings (1-D positions, as text). With --language-model-only the text graphs alone, as before."""
 
 import copy
 import logging
 
+import torch
 from torch import nn
 
+from sglang_neuron.model_executor.graph_runner import NeuronModelRuntime
 from sglang_neuron.models.host import ModelHost
 from sglang_neuron.models.muse_glimmer.config import ARCHITECTURE, text_config
 from sglang_neuron.models.muse_glimmer.graph import MuseGlimmerGraph
@@ -37,9 +42,34 @@ class MuseGlimmerForConditionalGeneration(ModelHost):
     prefill_ladder = False
 
     def __init__(self, config, quant_config=None, prefix: str = "", **kwargs):
-        if not getattr(config, "language_model_only", False):
-            raise ValueError(f"{ARCHITECTURE} on Neuron serves text only: launch with --language-model-only")
+        # --language-model-only: the text graphs alone; otherwise the vision graphs and the media-taking prefill too
+        self.serves_media = not getattr(config, "language_model_only", False)
         super().__init__(decoder_config(config), quant_config, prefix, **kwargs)
+        self.vision = None
+        if self.serves_media:
+            from sglang_neuron.models.muse_glimmer.vision import VisionEncoder
+
+            self.vision = VisionEncoder(self.hf_config._name_or_path)
+
+    @property
+    def runtime_class(self):
+        return MuseGlimmerRuntime if self.serves_media else None
+
+    def load_weights(self, weights):
+        super().load_weights(weights)
+        if self.vision is not None:
+            from sglang_neuron.model_executor.runtime_init import neuron_device
+
+            self.vision.load(neuron_device())
+
+    def pad_input_ids(self, input_ids, mm_inputs):
+        """SGLang's padding: each item's placeholder tokens become its hash pad values (the radix tree keys media by
+        content), which the runtime embeds as id 0 and the prefill graph replaces with the item's rows."""
+        from sglang.srt.managers.mm_utils import pad_mm_tokens
+
+        if mm_inputs and mm_inputs.mm_items and not self.serves_media:
+            raise ValueError(f"{ARCHITECTURE} was launched with --language-model-only and takes no image or video")
+        return pad_mm_tokens(input_ids, mm_inputs)
 
     def check_launch(self, config) -> None:
         check_bf16_launch(config, self.name)
@@ -65,7 +95,59 @@ class MuseGlimmerForConditionalGeneration(ModelHost):
         return args
 
     def build_graph(self, phase: str, config) -> nn.Module:
-        return MuseGlimmerGraph(text_config(config), phase)
+        return MuseGlimmerGraph(text_config(config), phase, vision=getattr(self, "serves_media", False))
+
+
+class MuseGlimmerRuntime(NeuronModelRuntime):
+    """The platform runtime of a media-serving launch: a prefill first runs the request's image or video through its
+    vision graph (once per item; a later chunk of the prompt reuses its rows) and adds the chunk's row index; a decode
+    is the text one."""
+
+    def run_prefill(self, fb, md, bucket=None, pp_proxy=None):
+        from sglang_neuron.models.muse_glimmer import vision
+
+        if md.batch_size > 1:
+            raise RuntimeError("Muse-Glimmer's media prefill runs one request a forward")
+        if not hasattr(self.sgl_model.vision, "serving_capture"):
+            self.sgl_model.vision.serving_capture = self._decode_serving_capture("vision")
+        n = int(md.num_tokens)
+        mm = (getattr(fb, "mm_inputs", None) or [None])[0]
+        md.vl_rows, md.vl_index = vision.chunk_vision_inputs(self.sgl_model.vision, mm,
+                                                             md.positions[:n].to("cpu", torch.long))
+        return super().run_prefill(fb, md, bucket, pp_proxy=pp_proxy)
+
+    def build_model_inputs(self, md, token_ids, bucket, temperatures=None, token_plan=None, seeds=None, filters=None,
+                           *, context=None) -> dict:
+        from sglang_neuron.backend.device_io import upload_many
+        from sglang_neuron.model_executor.runtime_init import neuron_device
+
+        # a media token's id is SGLang's hash pad value, past the vocabulary: embed id 0 (the graph replaces its row)
+        vocab = self.sgl_model.model_graph.config.vocab_size
+        token_ids = torch.where((token_ids < 0) | (token_ids >= vocab), torch.zeros_like(token_ids), token_ids)
+        out = super().build_model_inputs(md, token_ids, bucket, temperatures, token_plan, seeds, filters,
+                                         context=context)
+        if md.is_prefill:
+            encoder = self.sgl_model.vision
+            n = int(md.num_tokens)
+            index = torch.full((bucket,), encoder.rows, dtype=torch.int32)
+            chunk_index = getattr(md, "vl_index", None)
+            if chunk_index is not None:
+                index[:n] = chunk_index
+            rows = getattr(md, "vl_rows", None)
+            (index_d,) = upload_many([index], neuron_device())
+            out.update(vision_rows=encoder.zeros() if rows is None else rows, vision_index=index_d)
+        return out
+
+    def warmup_all(self):
+        super().warmup_all()
+        if self.graphs == "prefill":
+            import os
+
+            from sglang_neuron.models.muse_glimmer import vision
+
+            self.sgl_model.vision.compile(self.compiler_args)
+            if os.environ.get(vision.EARLY_ENV, "0") == "1":
+                self.sgl_model.vision.install_early()
 
 
 EntryClass = [MuseGlimmerForConditionalGeneration]
