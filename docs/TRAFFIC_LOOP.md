@@ -5262,3 +5262,9 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - Draft fuse in split serving: 13-stream step 10.01 vs 10.02 ms, refuted there.
 - Correction: the earlier 286 tok/s chat at 3.44 req/s depended on the unsafe late mask; the valid figure is ~200. Ledger 3a1a92315f1ae03a, c2b4f2782b6a4440, 6fa92dbafe4691b6. Logs: q3vl-e2efinal-logs.
 - Gaps to targets: chat 285 tok/s per stream (at ~200-223); moderation ~115 ms met at the customer's load, not at 13 streams.
+
+### 2026-12-25: tool-call step host path after row split: submit and completion split; lean submit refuted (fork q3vl-gsubmit 8fdd105)
+- Submit 0.73-0.81 ms: input list 0.07; torch-neuronx Python executor 0.31-0.33 (output allocation 0.10); torch-neuronx C++ enqueue 0.30 (converts and registers all 509 graph inputs under the GIL). Hand-off ~0.4 ms: waking the runtime thread, then the runtime schedule call 0.17-0.24 ms. Completion seen ~0.7 ms late: runtime sees the end after 0.12 (ceiling), then ~0.26 ms of two blocking thread wake-ups in torch-neuronx before the copy thread reads tokens; copy thread -> scheduler 0.05-0.07. Not GIL contention with the fill (fill starts after the wait).
+- SGLANG_NEURON_DIRECT_SUBMIT_LEAN=1 (only changing inputs, executor parts called directly): 13 streams 12.47-12.66 vs 12.50-12.66 ms control, 1 stream 12.16-12.26 vs 12.22-12.30; submit 0.73-0.78 -> 0.65-0.73. Refuted. SGLANG_NEURON_INLINE_RESULTS=1 stopped by estimate (removes 0.06 ms).
+- What is left (C++ enqueue, output allocation, runtime wake/schedule, completion wake-ups) is inside torch-neuronx; the one lever is queueing the step ahead, which the mask dependency blocks.
+- Experiment cost: the compile-cache source check covers every plugin file, so any host-only change forces an ~11-minute recompile.
