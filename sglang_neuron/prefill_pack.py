@@ -19,6 +19,9 @@ PACK_ENV = "SGLANG_NEURON_PREFILL_PACK"
 # a packed request's segment in tokens (default the chunk): a multiple of 512 up to the chunk, e.g. 1536 for ~1.2k-token
 # prompts (the attention reads its prior in 512-token tiles when the segment is not a tile itself)
 SEGMENT_ENV = "SGLANG_NEURON_PREFILL_PACK_SEGMENT"
+# a model's own admission rule beside the ones below, (adder, req) -> bool, set by its runtime (Muse-Glimmer's tight
+# packing, models/muse_glimmer/sglang_model.py, admits text first chunks up to its largest packed graph); None: none
+PACK_FILTER = None
 
 
 def pack_max() -> int:
@@ -67,7 +70,9 @@ def admits(adder, req) -> bool:
         return False
     if not 0 < _extend_len(req) <= s:
         return False
-    return all(0 < r.extend_len <= s for r in adder.can_run_list)
+    if not all(0 < r.extend_len <= s for r in adder.can_run_list):
+        return False
+    return PACK_FILTER is None or bool(PACK_FILTER(adder, req))
 
 
 def add_packed(original_fn, adder, req, has_chunked_req, *args, **kwargs):

@@ -297,6 +297,8 @@ class Attention(nn.Module):
             q, k = _rope(q, cos, sin), _rope(k, cos, sin)
 
         pages = self.k_cache.shape[0]
+        if md.get("pack_seg") is not None:
+            return self._packed_first_chunks(x, q, k, v, positions, md, pages, bs, T)
         if self.dense_decode and S == 1 and nkh == 1:
             return self._dense_decode(x, q, k, v, positions, md, pages, bs, B, nblk, T)
         # the cached K/V of each row: [B, nkh, nblk * bs, D]
@@ -353,6 +355,29 @@ class Attention(nn.Module):
         attn = attn.permute(0, 2, 1, 3).reshape(T, nq * D)
         out = (attn * torch.sigmoid(x @ self.gate_weight)) @ self.o_weight
 
+        self._write_kv(k, v, md, pages, bs, T)
+        return neuron_collectives.all_reduce(self.attn_tp_group, out)
+
+    def _packed_first_chunks(self, x, q, k, v, positions, md, pages, bs, T):
+        """MUSE_GLIMMER_PACK_BUCKETS: the first chunks of several requests back to back in one row of T tokens,
+        md["pack_seg"] [T] the request of each token (padding its own). Nothing is cached before a first chunk, so a
+        token attends to the earlier tokens of its own request only (block-diagonal causal), and no prior is read: the
+        same keys and values as each request's own prefill, whose prior slots are all masked."""
+        nq, nkh, D = self.num_heads, self.num_kv_heads, self.head_dim
+        seg = md["pack_seg"].view(T)
+        idx = torch.arange(T, device=x.device)
+        allowed = (seg.view(T, 1) == seg.view(1, T)) & (idx.view(1, T) <= idx.view(T, 1))
+        if self.sliding_window is not None:
+            pos = positions.view(T).to(torch.long)
+            allowed = allowed & (pos.view(1, T) > pos.view(T, 1) - self.sliding_window)
+        qb = q.view(T, nq, D).permute(1, 0, 2)
+        kb = k.view(T, nkh, D).permute(1, 0, 2).repeat_interleave(nq // nkh, dim=0)
+        vb = v.view(T, nkh, D).permute(1, 0, 2).repeat_interleave(nq // nkh, dim=0)
+        scores = torch.matmul(qb.float(), kb.float().transpose(-1, -2))  # [nq, T, T]
+        scores = scores.masked_fill(~allowed.view(1, T, T), float("-inf"))
+        attn = torch.matmul(torch.softmax(scores, dim=-1), vb.float()).to(DTYPE)  # [nq, T, D]
+        attn = attn.permute(1, 0, 2).reshape(T, nq * D)
+        out = (attn * torch.sigmoid(x @ self.gate_weight)) @ self.o_weight
         self._write_kv(k, v, md, pages, bs, T)
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
 
