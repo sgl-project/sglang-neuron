@@ -58,7 +58,8 @@ class MuseGlimmerForConditionalGeneration(ModelHost):
     def runtime_class(self):
         if self.serves_media:
             return MuseGlimmerRuntime
-        return MuseGlimmerTextRuntime if os.environ.get(PREFILL_BUCKETS_ENV, "").strip() else None
+        own = os.environ.get(PREFILL_BUCKETS_ENV, "").strip() or os.environ.get(PREFILL_FRESH_ENV, "0") == "1"
+        return MuseGlimmerTextRuntime if own else None
 
     def load_weights(self, weights):
         super().load_weights(weights)
@@ -109,6 +110,16 @@ class MuseGlimmerForConditionalGeneration(ModelHost):
 PREFILL_BUCKETS_ENV = "MUSE_GLIMMER_PREFILL_BUCKETS"
 
 
+# MUSE_GLIMMER_PREFILL_FRESH=1 (opt-in): each prefill bucket also has a graph for a first chunk (no cached prior: radix
+# cache off, or a miss), fed a one-page block table instead of the context's whole table. The prefill's attention
+# reads the prior through the table and masks every prior slot of a first chunk, so this graph's attention spans one
+# masked page plus the chunk instead of the whole context plus the chunk (at the 1024 bucket 1152 key columns instead
+# of 4096), and gathers one page a layer instead of the table's. A later chunk runs the chunk's whole-table graph (the
+# buckets below the chunk have no whole-table graph then).
+PREFILL_FRESH_ENV = "MUSE_GLIMMER_PREFILL_FRESH"
+FRESH_KIND = "prefill_fresh"
+
+
 def add_prefill_buckets(runtime) -> None:
     raw = os.environ.get(PREFILL_BUCKETS_ENV, "").strip()
     have = list(runtime.buckets.prefill_token_buckets)
@@ -124,12 +135,57 @@ def add_prefill_buckets(runtime) -> None:
 
 
 class MuseGlimmerTextRuntime(NeuronModelRuntime):
-    """The platform runtime of a text-only launch with MUSE_GLIMMER_PREFILL_BUCKETS: the text runtime with the extra
-    prefill graphs."""
+    """The platform runtime of a text-only launch with MUSE_GLIMMER_PREFILL_BUCKETS or MUSE_GLIMMER_PREFILL_FRESH: the
+    text runtime with the extra prefill graphs."""
 
     def __init__(self, model_runner, sgl_model, phase=None):
         super().__init__(model_runner, sgl_model, phase)
         add_prefill_buckets(self)
+        self._fresh_graphs = os.environ.get(PREFILL_FRESH_ENV, "0") == "1"
+        self._warming_full = False
+
+    def _warm_shapes(self) -> list:
+        shapes = super()._warm_shapes()
+        if self.graphs == "prefill" and self._fresh_graphs:
+            # a later chunk (a cached prefix) runs the chunk's whole-table graph only (run_prefill), so the buckets
+            # below the chunk have their first-chunk graph alone
+            chunk = self.buckets.prefill_token_buckets[-1]
+            shapes = [s for s in shapes if not (s[0] == "prefill" and s[1] < chunk and not self.is_pack_bucket(s[1]))]
+            shapes += [(FRESH_KIND, tb, None) for tb in self.buckets.prefill_token_buckets]
+        return shapes
+
+    def run_prefill(self, fb, md, bucket=None, pp_proxy=None):
+        if self._fresh_graphs and bucket is None and md.batch_size == 1 and int(md.cached_seq_len) != 0:
+            bucket = self.buckets.prefill_token_buckets[-1]
+        return super().run_prefill(fb, md, bucket, pp_proxy=pp_proxy)
+
+    def _synthetic_inputs(self, kind, bucket, context=None):
+        # the warm-up's prefill of each kind: "prefill" the whole table (a later chunk's graph), FRESH_KIND one page
+        self._warming_full = kind == "prefill"
+        try:
+            return super()._synthetic_inputs("prefill" if kind == FRESH_KIND else kind, bucket, context)
+        finally:
+            self._warming_full = False
+
+    def build_model_inputs(self, md, token_ids, bucket, temperatures=None, token_plan=None, seeds=None, filters=None,
+                           *, context=None) -> dict:
+        out = super().build_model_inputs(md, token_ids, bucket, temperatures, token_plan, seeds, filters,
+                                         context=context)
+        if (self._fresh_graphs and md.is_prefill and md.batch_size == 1 and int(md.cached_seq_len) == 0
+                and not self._warming_full):
+            # a first chunk reads no prior: its graph takes a one-page table, so the attention spans one masked page and
+            # the chunk instead of the context's whole table (every prior slot is masked either way)
+            from sglang_neuron.backend.device_io import upload_many
+            from sglang_neuron.model_executor.runtime_init import neuron_device
+
+            table = torch.full((1, 1), -1, dtype=torch.int32)
+            if md.block_table.shape[1]:
+                table[0, 0] = md.block_table[0, 0]
+            (table_d,) = upload_many([table], neuron_device())
+            for layer_md in {id(m): m for m in out["attn_metadata"].values()}.values():
+                layer_md["block_table_tensor"] = table_d
+                layer_md["max_blocks_per_seq"] = 1
+        return out
 
 
 class MuseGlimmerRuntime(MuseGlimmerTextRuntime):
