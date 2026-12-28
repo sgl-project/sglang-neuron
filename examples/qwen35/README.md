@@ -41,9 +41,10 @@ Run both in a third shell on the prefill node, the balancer's host: `run_client.
   then `python -m tools.qwen35.build_pack.pack`).
 - **Restart both servers together:** if only one restarts, the other keeps a stale transfer peer and its KV transfers
   fail.
-- **Prefix-cache hits across turns:** the balancer picks each request's prefill replica by load, so the turns of one
-  session reach different replicas and reuse little of the prefix cache. The recipe explains the replica affinity a
-  front end needs for that.
+- **Prefix-cache hits across turns:** give the requests of one session the same `x-session-id` header, and the balancer
+  keeps them on one prefill replica, whose prefix cache holds the earlier turns, unless that replica has over one
+  more prefill outstanding than the least loaded. Without the header it picks by load alone, and a session reuses little of the cache. The recipe explains the
+  [replica affinity](../../docs/model-recipes/qwen35-pd.md).
 
 [The Qwen3.5 PD recipe](../../docs/model-recipes/qwen35-pd.md) explains the layout, its settings and the limits
 of this layout.

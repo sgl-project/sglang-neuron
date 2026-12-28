@@ -4,8 +4,10 @@ users run and the one the disaggregated e2e tests put in front of their servers.
 
 Routing. Each request goes to the prefill DP replica with the fewest outstanding prefills (a prefill server dispatches
 to replica ``bootstrap_room % dp_size``, so the balancer picks the replica by choosing the room) and to the decode
-server with the fewest requests in flight. A client's ``routed_dp_rank`` names a decode DP rank over every decode
-server in order, which the determinism check uses to reach every rank.
+server with the fewest requests in flight. A request that names its session (SESSION_ID_HEADERS) prefers the session's
+own replica, whose prefix cache holds the earlier turns, while that has at most SESSION_SLACK more outstanding prefills
+than the least loaded one. A client's ``routed_dp_rank`` names a decode DP rank over every decode server in order, which
+the determinism check uses to reach every rank.
 
 Both halves are posted at once (SGLang's push protocol), and whichever fails first is the request's answer, so neither
 half waits out the other's bootstrap timeout. A streamed request does not wait for the prefill's answer: SGLang's chat
@@ -44,6 +46,7 @@ import argparse
 import asyncio
 import contextlib
 import gc
+import hashlib
 import ipaddress
 import json
 import logging
@@ -67,7 +70,12 @@ except ImportError:  # SGLang depends on it, so the image has it
     orjson = None
 
 ROOM_LIMIT = 2**63
-SESSION_HEADERS = ("x-session-id", "x-correlation-id", "x-dynamo-session-id")
+# forwarded to both halves; a trace line names the first one present, so those that pick a replica come first
+SESSION_HEADERS = ("x-session-id", "x-dynamo-session-id", "x-correlation-id")
+# the headers that pick a session's replica, the first present one; a correlation id may be new for every request
+SESSION_ID_HEADERS = ("x-session-id", "x-dynamo-session-id")
+# how many more outstanding prefills than the least-loaded replica a session's own replica may have and still be picked
+SESSION_SLACK = 1
 # the pauses before a half's second and third connection attempts (_post)
 CONNECT_PAUSES_S = (0.05, 0.15)
 GC_THRESHOLDS = (100_000, 50, 1000)
@@ -117,11 +125,16 @@ class Backends:
                     sizes.append(max(1, len(_json(f"{url}/server_info", body, 503).get("internal_states") or [None])))
             self.prefill_dp, self.decode_dp = sizes[:len(self.prefill)], sizes[len(self.prefill):]
 
-    def pick_prefill(self) -> Tuple[int, int, Tuple[int, int]]:
-        """(prefill server, bootstrap room, target) for the least-loaded (server, replica) target."""
+    def pick_prefill(self, session: Optional[str] = None) -> Tuple[int, int, Tuple[int, int]]:
+        """(prefill server, bootstrap room, target) for the least-loaded (server, replica) target, or, with a
+        ``session``, for the one the session ranks highest among those within SESSION_SLACK of it."""
         targets = [(p, r) for p, dp in enumerate(self.prefill_dp) for r in range(dp)]
         low = min(self.outstanding.get(t, 0) for t in targets)
-        target = random.choice([t for t in targets if self.outstanding.get(t, 0) == low])
+        if session is None:
+            target = random.choice([t for t in targets if self.outstanding.get(t, 0) == low])
+        else:
+            target = max((t for t in targets if self.outstanding.get(t, 0) <= low + SESSION_SLACK),
+                         key=lambda t: _session_rank(session, self.prefill[t[0]], t[1]))
         self.outstanding[target] = self.outstanding.get(target, 0) + 1
         server, replica = target
         dp = self.prefill_dp[server]
@@ -167,6 +180,12 @@ class Backends:
         if decode_rank is not None:
             decode_half["routed_dp_rank"] = decode_rank
         return prefill_half, decode_half
+
+
+def _session_rank(session: str, server: str, replica: int) -> bytes:
+    """A replica's rank for a session (rendezvous hashing): it needs no table, is the same in every balancer process,
+    and moves only a removed server's sessions."""
+    return hashlib.blake2b(f"{server} {replica} {session}".encode(), digest_size=8).digest()
 
 
 @dataclass
@@ -228,6 +247,7 @@ class _Request:
         self.body, self.endpoint, self.streamed = body, endpoint, bool(body.get("stream"))
         self.auth = _authorization(headers)
         self.headers = {"Content-Type": "application/json", **session, **self.auth}
+        self.session_id = next((session[name] for name in SESSION_ID_HEADERS if name in session), None)
         self.retried = False
         self.origin = origin
 
@@ -255,7 +275,9 @@ class _Attempt:
         self.decode, self.decode_rank = backends.pick_decode(request.body.get("routed_dp_rank"))
         self.released = self.finished = self.ended = False
         try:
-            self.server, self.room, self.target = backends.pick_prefill()
+            # a second run is placed by load alone: the session must not insist on a replica that fails
+            self.server, self.room, self.target = backends.pick_prefill(
+                request.session_id if retry_reason is None else None)
         except BaseException:
             self.finish()
             raise

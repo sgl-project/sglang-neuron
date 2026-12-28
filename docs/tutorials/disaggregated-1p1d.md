@@ -78,9 +78,9 @@ docker run -d --rm --name balancer --init --network host $IMAGE python3 -m sglan
 ```
 
 It listens on 127.0.0.1:8000 (`--host`, `--port`) and serves `/generate`, `/v1/completions` and
-`/v1/chat/completions`. For each request it picks the prefill replica with the fewest prefills outstanding and the
-decode server with the fewest requests in flight; `--prefill` and `--decode` repeat for more servers. It routes
-single-prompt requests only, and answers a request with a list of prompts with 400.
+`/v1/chat/completions`. For each request it picks the prefill replica with the fewest prefills outstanding, or a
+session's own replica if the request has an `x-session-id` header, and the decode server with the fewest requests in
+flight; `--prefill` and `--decode` repeat for more servers. It routes single-prompt requests only, and answers a request with a list of prompts with 400.
 
 ## 3. Send a request
 

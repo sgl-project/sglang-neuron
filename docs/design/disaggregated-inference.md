@@ -465,7 +465,11 @@ At its first request it reads every server's DP size from `/server_info`. For ea
   stream exhausted or left, or either half failed). A client's `routed_dp_rank` instead names a server and rank,
   counting server 0's ranks, then server 1's, and so on; the determinism checks use it to reach every rank;
 - picks the (prefill server, replica) with the fewest outstanding prefills, counted until the prefill half answers, or
-  for a streamed request until the decode's first chunk;
+  for a streamed request until the decode's first chunk. A request with an `x-session-id` (or else an
+  `x-dynamo-session-id`) header goes to its session's own replica instead, while that has at most one more outstanding
+  prefill than the least-loaded one, so that a session's turns find their prefix in that replica's cache; past that it
+  goes to the session's next replica. A retry is placed by load alone, so a session does not insist on a replica that
+  fails;
 - draws a room with `bootstrap_room % dp_size` equal to that replica, puts the bootstrap host, port and room and
   `disagg_prefill_dp_rank` into both halves and `routed_dp_rank` into the prefill half, and posts both. The bootstrap
   host is the `--prefill` URL's host, so that URL must name an address the decode servers reach: with

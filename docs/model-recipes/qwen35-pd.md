@@ -70,16 +70,19 @@ python3 -m sglang_neuron.disaggregation.balancer --prefill http://<prefill-ip>:3
   --decode http://<decode-ip>:30000
 ```
 
-It listens on 127.0.0.1:8000 and picks each request's prefill replica by load.
+It listens on 127.0.0.1:8000 and picks each request's prefill replica by session and load.
 
-**Replica affinity needs another front end.** Both servers place a request on replica `bootstrap_room % dp`
-(`follow_bootstrap_room`). The balancer picks the prefill replica by load, and SGLang's router (sglang_router 0.3.2,
-not in the image) draws the room at random: it drops `routed_dp_rank`, rejects a client `bootstrap_room` (422), and
-forwards `data_parallel_rank`, which the servers refuse as a room conflict; `--dp-aware` fails the same way
-(502/503). Through either, a session's turns land on different replicas, so most of the reusable prefix is not
-reused. A front end that pins a session to one replica on both servers (posting
-each request to both with `bootstrap_room ≡ replica (mod 8)`) reuses most of it. This repository does not
-ship that session-affinity proxy.
+**Replica affinity.** The prefill places a request on replica `bootstrap_room % dp` (`follow_bootstrap_room`, a
+prefill's default), and the balancer draws the room. It picks the replica by load, and keeps a session on one replica
+when its requests carry the same `x-session-id` header and that replica is not busier than the others by more than one
+prefill ([the load balancer](../design/disaggregated-inference.md#the-load-balancer)). The decode's default is
+`round_robin`: add `--load-balance-method follow_bootstrap_room` to the decode's launch for its replica to follow the
+room too, which keeps a session on one replica if the decode's DP size divides the prefill's, as here (8 and 8). The
+sessions then decide the load of each decode replica, which the balancer does not limit. The runs below did not measure
+it. SGLang's router (sglang_router 0.3.2, not in the image) draws the room
+at random: it drops `routed_dp_rank`, rejects a client `bootstrap_room` (422), and forwards `data_parallel_rank`, which
+the servers refuse as a room conflict; `--dp-aware` fails the same way (502/503). Through it, or through the balancer
+without a session header, a session's turns land on different replicas, so most of the reusable prefix is not reused.
 
 Launch notes:
 
@@ -89,7 +92,7 @@ Launch notes:
 - **Radix on the decode** needs `--disaggregation-decode-enable-radix-cache`. Without it, `--radix-cache-backend
   neuron-chunk` is refused on the decode.
 - **Replica affinity.** Each attention-DP replica keeps its own tree on both nodes. A session's turns must reach
-  the same replica on both nodes to hit, which the proxy provides.
+  the same replica on both nodes to hit (the session header and the decode setting above).
 - **Restart both servers together.** A stale NIXL peer breaks transfers.
 - **Sampling.** Greedy only, no logprobs, as on the [aggregated server](qwen35-radix.md). Set `temperature: 0` (or
   `top_k: 1`) in each request: a request without a sampling field takes the checkpoint's temperature 0.6 and is
@@ -136,6 +139,9 @@ import, and the decode runtime reads the state dump. All four are registered in 
 | `SGLANG_NEURON_QWEN35_STATE_DUMP` | unset (off) | dump the received GDN state slots |
 
 ## Measured
+
+The proxy below pinned each session to one replica on both servers; it is not in this repository. The balancer's session
+header was not run on hardware.
 
 **Correctness, through the proxy:**
 - Radix check: a turn-2 hit of 8192 tokens gives the same output as cold.
