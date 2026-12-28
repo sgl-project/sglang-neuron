@@ -353,8 +353,7 @@ class NeuronMHATokenToKVPoolKind(NeuronMHATokenToKVPool, MHATokenToKVPool):
 
 
 # MHATokenToKVPool keyword arguments whose features this pool does not have, with the value that means "off"
-_POOL_OPTIONS_OFF = {"post_capture_active": False, "quant_method": None, "kv_cache_layout": None,
-                     "enable_kv_cache_copy": False}
+_POOL_OPTIONS_OFF = {"post_capture_active": False, "quant_method": None, "kv_cache_layout": None}
 
 
 def _refuse_other_head_dims(head_dim: int, kwargs: dict) -> None:
@@ -369,9 +368,10 @@ def _refuse_other_head_dims(head_dim: int, kwargs: dict) -> None:
 
 def _refuse_unsupported_pool_options(kwargs: dict, options_off=None) -> None:
     """Refuse a pool option the Neuron pool does not implement: for the MHA pool, post-capture sizing, a KV quantization
-    method, another cache layout and KV copies for speculative decoding; alternate streams have no effect on Neuron, and
-    the platform refuses --enable-memory-saver at launch. The pool refuses head dims other than its own itself
-    (_refuse_other_head_dims)."""
+    method and another cache layout; alternate streams have no effect on Neuron, and the platform refuses
+    --enable-memory-saver at launch. SGLang asks for KV copies (enable_kv_cache_copy) under every speculative algorithm;
+    the tokens a step of speculative/ngram.py accepts are in place already, and the pool's copy method raises. The pool
+    refuses head dims other than its own itself (_refuse_other_head_dims)."""
     options_off = _POOL_OPTIONS_OFF if options_off is None else options_off
     on = sorted(k for k, off in options_off.items() if k in kwargs and kwargs[k] not in (off, None, False))
     if on:

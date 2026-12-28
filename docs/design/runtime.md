@@ -486,7 +486,7 @@ module of its own PD KV hand-off (`kv_handoff`), for a decode whose KV lives in 
 | Architecture | Package | KV dtypes | Other |
 | --- | --- | --- | --- |
 | `GptOssForCausalLM` | `sglang_neuron.models.gpt_oss` | `fp8_e4m3` | quantization `mxfp4`; launch setting `NKILIB_EXPERIMENTAL_ATTN_TKG_NO_SWAP=1`; on the PD decode, one declared decode layout (`decode_layouts`: two nodes, TP32, four DP-attention groups, EP32) |
-| `Qwen3ForCausalLM` | `sglang_neuron.models.qwen3` | `auto`, `bf16`, `bfloat16` | |
+| `Qwen3ForCausalLM` | `sglang_neuron.models.qwen3` | `auto`, `bf16`, `bfloat16` | `speculative_algorithms` `NGRAM`; launch rules `sglang_neuron/models/qwen3/launch.py`, which act under that algorithm only |
 | `Glm4ForCausalLM` | `sglang_neuron.models.glm4` | `auto`, `bf16`, `bfloat16` | |
 | `Qwen3MoeForCausalLM` | `sglang_neuron.models.qwen3_moe` | `auto`, `bf16`, `bfloat16` | |
 | `Qwen3_5MoeForCausalLM` | `sglang_neuron.models.qwen35` | `auto`, `bf16`, `bfloat16` | `page_sizes` 512, 256, 1024 and 2048 (512 without `--page-size`); `logical_nc` 1; a whole-model megakernel (`megakernel`, served with `--enable-nvidia-megakernel`) whose ranks plan each step from the DP-attention exchange (`dp_steps_from_exchange`) and serve async steps (`async_steps`); `chunk_state_checkpoints`; the decode's HiCache switch `SGLANG_NEURON_QWEN35_HICACHE` (`decode_hicache_env`); `pd_prefill_reposts_failed_writes` |
@@ -620,11 +620,12 @@ takes the whole request instead, and its chunk is the context.
 | Decode context | the context, and its half and quarter | With `decode_context_ladder` and no DP attention, each decode batch bucket is also compiled over a quarter and a half of the context (each rounded up to 256 tokens), and a step runs the smallest context that holds its longest row, since the decode attention reads its graph's whole context. Under DP attention the ranks exchange token counts, not row lengths, so the context stays whole. |
 
 The shapes warmed are one prefill graph per token bucket, and one decode graph per batch bucket and context. The cached
-prefix length is a runtime tensor, so a cold prefill and a prefix-cache hit share one NEFF. A decode server has no
-prefill buckets. Without `--max-running-requests`, `max_running` is SGLang's estimate from the pool: the pool's tokens
-over the context length times 512, clamped to 2048..4096 and at most half the pool's tokens. The largest decode graph
-would then have 2048 rows or more on any pool of 4096 tokens or more, so a launch states the flag to bound it;
-DeepSeek-V2 refuses a launch without it.
+prefix length is a runtime tensor, so a cold prefill and a prefix-cache hit share one NEFF. Under Qwen3's
+`--speculative-algorithm NGRAM` the decode graphs take S tokens a row (`decode_row_tokens`), so their count does not
+change. A decode server has no prefill buckets. Without `--max-running-requests`, `max_running` is SGLang's estimate
+from the pool: the pool's tokens over the context length times 512, clamped to 2048..4096 and at most half the pool's
+tokens. The largest decode graph would then have 2048 rows or more on any pool of 4096 tokens or more, so a launch
+states the flag to bound it; DeepSeek-V2 refuses a launch without it.
 
 For example, the Qwen3-8B recipe ([Qwen3](../model-recipes/qwen3.md)) served aggregated with
 `--tp-size 4 --context-length 4096 --chunked-prefill-size 2048 --max-running-requests 64 --max-total-tokens 266240`
@@ -813,7 +814,11 @@ methods raise, since the graphs run attention.
 `plan_step` picks the step's phase, bucket and decode context:
 
 - A decode takes the smallest batch bucket that holds its rows and, with a context ladder, the smallest context that
-  holds its longest row.
+  holds its longest row, all S new tokens of a speculative row included. For larger batches the decode kernel puts a
+  row's new tokens in the last places of its window, over any prior keys there, so they have to lie inside the context.
+  Within S tokens of the largest context's end `speculative/ngram.py` starts a row's step earlier: the row feeds its
+  last committed tokens again, and fewer drafts. Their slots are in the context's last page, which the prefix cache
+  never shares.
 - A prefill takes the smallest token bucket that holds its new tokens, or, for a model whose prefill window holds the
   prior (DeepSeek-V2), its new tokens and its cached prefix.
 - Under DP attention every rank must run the same graph, so the bucket is chosen from the largest token count of any
@@ -1047,8 +1052,8 @@ pages it sees in an unpaired pool. The GPT-OSS giga-kernel decode is the one mod
 Only the graphs write the cache, so the pool's `set_kv_buffer` raises. The pool refuses what its layout does not have:
 host copies of the KV other than HiCache's (host offload and host-pool retraction backup; `get_device_pool_infos`
 describes the per-layer K and V tensors for the HiCache host pool); every other `MHATokenToKVPool` method,
-each raising with its own name; the options for post-capture sizing, a KV quantization method, another cache layout and
-speculative KV copies; and a V or sliding-window head dim other than the K head dim.
+each raising with its own name; the options for post-capture sizing, a KV quantization method and another cache layout;
+and a V or sliding-window head dim other than the K head dim.
 
 ### Packed FP8 K
 
@@ -1446,7 +1451,8 @@ never serving it with an option silently dropped.
   model serves it by naming the host side of its step in its catalog entry (`ModelSpec.mtp_host`; GLM-5.2's is
   [Async MTP K7](../model-recipes/glm52.md#async-mtp-k7)). A model whose own speculative worker serves another
   algorithm lists it in `ModelSpec.speculative_algorithms`, which lifts the refusal for it (Kimi-K3's decode:
-  `DSPARK`, [Kimi-K3](../model-recipes/kimi-k3.md#pd-decode));
+  `DSPARK`, [Kimi-K3](../model-recipes/kimi-k3.md#pd-decode); Qwen3's aggregated server: `NGRAM`, not run on hardware,
+  [Qwen3](../model-recipes/qwen3.md#n-gram-speculative-decoding));
 - `--enable-lora` and `--lora-paths` (the graphs carry no adapter weights), `--enable-mixed-chunk` (a forward runs one
   graph), `--enable-return-routed-experts` (the experts are routed inside the graph), and elastic EP (torch-neuronx
   fixes the world when the runtime starts);
@@ -1572,6 +1578,7 @@ warm-up come after the weights have loaded, and the warm-up compiles every bucke
   greedily and return no logprobs;
 - on Kimi-K3, at the tokenizer of both PD servers (the model's `validate_request`): structured outputs, penalties, min-p,
   `min_new_tokens`, `logit_bias`, a custom logit processor, `return_logprob` and hidden states;
+- on Qwen3 under `--speculative-algorithm NGRAM` (its `validate_request`): `return_logprob` and `session_params`;
 - the weight-update endpoints, answered with HTTP 400;
 - on a pipelined server, `/pause_generation` in `in_place` or `retract` mode (SGLang's PP loops do not pause) and
   `/flush_cache` with a timeout (each stage's request leader would time it out by its own clock), answered with
@@ -1629,6 +1636,7 @@ with the `NEURON` activity is in [Profiling](../guides/profiling.md).
 | `sglang_neuron/distributed/gloo_device.py` | The process's one gloo transport device. |
 | `sglang_neuron/device.py` | The device mixin: `neuron-ls`, device memory. |
 | `sglang_neuron/cpu_placement.py` | Reserved CPUs and NUMA binding. |
+| `sglang_neuron/speculative/ngram.py` | The n-gram drafts and the speculative worker of `--speculative-algorithm NGRAM`. |
 | `sglang_neuron/sampling.py`, `sglang_neuron/sampling_topk.py` | The device samplers and their admission checks; the NKI top-k of the `topk_topp` pool. |
 | `sglang_neuron/models/catalog.py`, `sglang_neuron/models/host.py`, `sglang_neuron/models/base.py`, `sglang_neuron/models/contract.py` | The catalog, the model host and weight sharing, runtime dispatch and the KV bind, the model contract. |
 | `sglang_neuron/models/phase.py`, `sglang_neuron/mem_cache/kv_cache.py` | The process's phase (`all`, `prefill` or `decode`); `LayerSpec` and `KVSpec`. |

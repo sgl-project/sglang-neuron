@@ -209,8 +209,9 @@ close to a cold prefill's but not bit-identical. Two other backends are availabl
 
 Pipeline parallelism runs on GPT-OSS servers, the GLM-5.2 PD prefill and the Kimi-K3 PD prefill
 ([Pipeline parallelism](docs/design/pipeline-parallelism.md)). Speculative decoding runs on the GLM-5.2 decode
-(`NEURON_MTP`) and the Kimi-K3 decode (DSPARK). Each server runs on one node, except the two-node decodes of Kimi-K3
-and GPT-OSS (GPT-OSS's: `--nnodes 2 --tp-size 32 --dp-size 4 --enable-dp-attention --ep-size 32`, on Trn3 Gen2).
+(`NEURON_MTP`), the Kimi-K3 decode (DSPARK) and an aggregated Qwen3 server (`NGRAM`, not run on hardware).
+Each server runs on one node, except the two-node decodes of Kimi-K3 and GPT-OSS
+(GPT-OSS's: `--nnodes 2 --tp-size 32 --dp-size 4 --enable-dp-attention --ep-size 32`, on Trn3 Gen2).
 [Parallelism](docs/design/parallelism.md) covers TP, EP, data parallelism (`--dp-size`), DP attention and context
 parallelism.
 

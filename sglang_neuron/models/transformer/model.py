@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """A dense decoder-only transformer as the runtime's role graphs: one class serves the prefill graph (one
-request's chunk per forward) and the decode graph (one token per row), on attention TP.
+request's chunk per forward) and the decode graph (one token per row, or a speculative step's S), on attention TP.
 
 A prefill runs the QKV kernel, which writes the chunk's K/V into its pages, then the segmented attention kernel over
 the request's prior and the chunk. A decode runs one fused attention_block_tkg kernel per layer, which writes the
@@ -134,23 +134,25 @@ class Attention(nn.Module):
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
 
     def decode(self, x, cos, sin, inputs):
+        """x [rows * S, H], the S tokens of a row one after the other, with cos/sin [rows * S, d / 2]."""
+        rows = inputs.table.shape[0]
         out = attention_decode_paged(
-            x.unsqueeze(1),
+            x.view(rows, -1, x.shape[-1]),
             w_qkv=self.qkv_weight,
             bias_qkv=None if self.qkv_bias is None else self.qkv_bias.unsqueeze(0),
             q_norm=None if self.q_norm is None else self.q_norm.weight.unsqueeze(0),
             k_norm=None if self.k_norm is None else self.k_norm.weight.unsqueeze(0),
             norm_eps=self.norm_eps,
-            # [B, d / 2] -> the kernel's [d / 2, B, 1]
-            cos=cos.t().unsqueeze(-1).contiguous(),
-            sin=sin.t().unsqueeze(-1).contiguous(),
+            # -> the kernel's [d / 2, rows, S]
+            cos=cos.view(rows, -1, cos.shape[-1]).permute(2, 0, 1).contiguous(),
+            sin=sin.view(rows, -1, sin.shape[-1]).permute(2, 0, 1).contiguous(),
             k_cache=self.k_cache,
             v_cache=self.v_cache,
             inputs=inputs,
             softmax_scale=self.scaling,
             w_out=self.o_weight,
         )
-        return neuron_collectives.all_reduce(self.attn_tp_group, out)
+        return neuron_collectives.all_reduce(self.attn_tp_group, out.flatten(0, -2))
 
 
 class MLP(nn.Module):

@@ -300,6 +300,10 @@ class NeuronModelRuntime:
     # at construction (None, on a runtime not built from a model, bounds the ids by their sign alone)
     vocab_size = None
 
+    # the tokens a decode graph takes for each row, set at construction: one, or --speculative-num-draft-tokens under
+    # --speculative-algorithm NGRAM (speculative/ngram.py), whose every decode step verifies that many
+    decode_row_tokens = 1
+
     # KV token context parallelism (set in __init__): the degree, this rank's place in it and its block of a page; a
     # runtime without it addresses a page as one block of its own
     kv_cp_size = 1
@@ -400,6 +404,8 @@ class NeuronModelRuntime:
         self.dp_identity_bucket: Optional[int] = None
         from sglang.srt.arg_groups.overrides import resolution_result
 
+        if self.graphs == "decode" and serving_policy.current().speculative_algorithm == "NGRAM":
+            self.decode_row_tokens = int(resolution_result(sa, "speculative_num_draft_tokens", 0))
         # the chunk the scheduler runs: under DP attention SGLang resolves --chunked-prefill-size / attn_dp_size
         chunk = int(resolution_result(sa, "chunked_prefill_size", 0) or 0)
         # SGLang's resolved decode batch sizes: --cuda-graph-bs-decode, or without it the platform's default
@@ -815,15 +821,16 @@ class NeuronModelRuntime:
         # page 0 among them, under the mask of every row whose table runs past its pages.
         block_table = torch.full((bs, self.buckets.max_blocks(context)), -1, dtype=torch.int32)
         block_table[:, 0] = 0
+        tokens = bs * self.decode_row_tokens
         md = NeuronForwardMetadata(
-            is_prefill=False, batch_size=bs, num_tokens=bs,
+            is_prefill=False, batch_size=bs, num_tokens=tokens,
             block_table=block_table,
-            slot_mapping=torch.zeros(bs, dtype=torch.long),
+            slot_mapping=torch.zeros(tokens, dtype=torch.long),
             seq_lens=torch.ones(bs, dtype=torch.long),
-            positions=torch.zeros(bs, dtype=torch.long),
+            positions=torch.zeros(tokens, dtype=torch.long),
             cached_seq_len=0,
         )
-        out = self.build_model_inputs(md, token_ids=torch.ones(bs, dtype=torch.int32), bucket=bs, context=context)
+        out = self.build_model_inputs(md, token_ids=torch.ones(tokens, dtype=torch.int32), bucket=bs, context=context)
         if getattr(self, "pp_active", False):
             # a decode stage's boundary stand-ins, in the served order (after the step's own inputs): zeros in, and slots
             # of the seam's shape out
@@ -1052,17 +1059,18 @@ class NeuronModelRuntime:
         else:
             B = bucket
             n = bs_real
+            row_tokens = self.decode_row_tokens  # a row's ids, positions and slots stand one after the other
             if self.decode_token_width and getattr(self, "decode_token_assemble", True):
                 device_token_ids, token_control = self._decode_token_inputs(token_plan, token_ids, n, token_width)
             else:
                 # the batch's host ids padded to the bucket: a decode without fixed-width token I/O, or a PP stage after
                 # the first (zero placeholder ids it does not embed)
-                input_ids = torch.zeros(B, dtype=torch.int32)
-                input_ids[:n] = token_ids.to(torch.int32)
-            positions = torch.zeros(B, dtype=torch.long)
-            positions[:n] = md.positions[:n]
-            slot_mapping = torch.zeros(B, dtype=torch.long)
-            slot_mapping[:n] = md.slot_mapping[:n]
+                input_ids = torch.zeros(B * row_tokens, dtype=torch.int32)
+                input_ids[:n * row_tokens] = token_ids.to(torch.int32)
+            positions = torch.zeros(B * row_tokens, dtype=torch.long)
+            positions[:n * row_tokens] = md.positions[:n * row_tokens]
+            slot_mapping = torch.zeros(B * row_tokens, dtype=torch.long)
+            slot_mapping[:n * row_tokens] = md.slot_mapping[:n * row_tokens]
             bucket_blocks = self.buckets.max_blocks(context)
             block_table = torch.full((B, bucket_blocks), -1, dtype=torch.int32)
             w = min(md.block_table.shape[1], bucket_blocks)
@@ -1080,7 +1088,7 @@ class NeuronModelRuntime:
             block_table[n:, 0] = real_first if real_first >= 0 and getattr(self, "dcp", None) is None else 0
             cached, kv_segment = 0, 0
             padded_reqs = B
-            max_query_len = 1
+            max_query_len = row_tokens
 
         dev = neuron_device()
         # DCP: each row's bounds over this rank's share and the owner of its decoded token (_dcp_bounds)
@@ -1114,7 +1122,8 @@ class NeuronModelRuntime:
                 self._decode_cached_zero = upload(torch.tensor([[0]], dtype=torch.int32), dev)
             cached_t = self._decode_cached_zero
             if bucket not in self._decode_sampling_positions:
-                self._decode_sampling_positions[bucket] = upload(torch.arange(bucket, dtype=torch.long), dev)
+                self._decode_sampling_positions[bucket] = upload(
+                    torch.arange(bucket * self.decode_row_tokens, dtype=torch.long), dev)
             sampling_positions_d = self._decode_sampling_positions[bucket]
         attn_metadata: Dict[str, dict] = {}
         full_md = {
@@ -1612,7 +1621,7 @@ class NeuronModelRuntime:
             raise RuntimeError("a pipeline boundary reached a runtime that is not a pipeline stage")
         kwargs = self.build_model_inputs(md, token_ids=token_ids, bucket=bucket, **self._sampling_kwargs(fb),
                                          token_plan=getattr(fb, "neuron_token_plan", None), context=context)
-        return self._run(kwargs, n_real=md.batch_size, phase="decode")
+        return self._run(kwargs, n_real=md.batch_size * self.decode_row_tokens, phase="decode")
 
     def _run_decode_stage(self, fb, md, bucket: int, context, token_ids, pp_proxy):
         """A pipelined decode stage's step. Every stage hashes the same ids into the batch fingerprint: the relay's zero

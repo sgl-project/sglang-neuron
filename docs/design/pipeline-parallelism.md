@@ -499,8 +499,8 @@ python3 -m sglang.launch_server --model-path /models/gpt-oss-120b \
 
 The arguments every launch refuses stay refused under PP: `--nnodes` above 1, `--attn-cp-size` above 1, `--dcp-size`
 above 1 except on the PD prefill of a model that declares prefill DCP (Kimi-K3's, DCP 16 over each stage's TP group),
-and speculative decoding, which only the unpipelined decodes of GLM-5.2 and Kimi-K3 serve
-([What a launch refuses](runtime.md#what-a-launch-refuses)). A model without a stage build is refused before any
+and speculative decoding, which only the unpipelined decodes of GLM-5.2 and Kimi-K3 and an aggregated Qwen3 server
+serve ([What a launch refuses](runtime.md#what-a-launch-refuses)). A model without a stage build is refused before any
 scheduler loads weights (`platform.check_pipeline_stages`).
 
 A pipelined server answers two control requests with HTTP 400 (`general_plugin._refuse_pause_under_pp`,

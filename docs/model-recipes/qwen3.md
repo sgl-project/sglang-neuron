@@ -97,6 +97,38 @@ flowchart LR
 DP attention on a decode server is served (`--enable-dp-attention --dp-size <replicas>`, with the DP identity's
 conditions in [the serving policy](../design/runtime.md#the-serving-policy)).
 
+## N-gram speculative decoding
+
+An aggregated server can check several tokens of an answer in one decode step (`sglang_neuron/speculative/ngram.py`).
+**Not run on hardware**: the CPU tests (`tests/test_ngram_speculative.py`) check its tokens, and nothing yet shows that
+its graphs compile on Trainium or what it gains there.
+
+```bash
+python3 -m sglang.launch_server --model-path /models/Qwen3-8B --tp-size 4 \
+  --context-length 4096 --chunked-prefill-size 2048 --max-running-requests 64 --max-total-tokens 266240 \
+  --mem-fraction-static 0.6 \
+  --speculative-algorithm NGRAM --speculative-num-draft-tokens 4 --disable-overlap-schedule \
+  --host 0.0.0.0 --port 30000
+```
+
+Every decode step feeds each request S tokens, its last one and S - 1 drafts, and commits 1 to S: the drafts the model
+agrees with, then its own next token. Each is the greedy token of what stands before it, the rule of plain decoding.
+The answers are not promised to be equal: in bf16 a step of S tokens rounds differently from a step of one, so where
+two tokens nearly tie they can part. S is `--speculative-num-draft-tokens`, 2 to 8, and 4 without the flag. The drafts
+are what followed the latest earlier occurrence of the request's last tokens in its own prompt and answer, so answers
+that repeat their prompt or themselves gain, and other text pays for S tokens a step and commits about one.
+
+- Without `--max-running-requests` the launch takes 48, which SGLang sets for this algorithm, so the decode compiles the
+  batch sizes 1, 2, 4, 8, 16, 32 and 48.
+- It needs `--disable-overlap-schedule`, since a step's drafts are made on the host from the tokens of the step before,
+  so a launch gives up async scheduling and execution. Compare it with the default server, not with a synchronous one.
+- It serves greedy requests only. The launch and the requests it refuses are under [What is refused](#what-is-refused).
+- A step that accepts a stop token (`stop_token_ids` or the end of sequence) or reaches `max_new_tokens` ends the
+  answer there, as in plain decoding. A step can also complete several stop strings (`stop`) or regexes (`stop_regex`)
+  at once. SGLang checks a step's text as a whole, the strings before the regexes and each in the request's list order,
+  and takes the first match, not the one that comes first in the text. So with several of them the answer can end at a
+  later one than under plain decoding, and the returned text can then contain one of the others.
+
 ## Compiled shapes
 
 - **Prefill.** On an aggregated or prefill server (a disaggregated decode server compiles no prefill graph), a graph
@@ -107,7 +139,10 @@ conditions in [the serving policy](../design/runtime.md#the-serving-policy)).
   attention, split over the DP groups with it): the powers of two below the share and the share itself, unless
   `--cuda-graph-bs-decode` or the decode entry of `--cuda-graph-config` lists the sizes. Each compiles over the whole
   context and over a quarter and a half of it, and a step runs the smallest batch and context that hold it. A decode
-  server with DP attention compiles the share alone, over the whole context only.
+  server with DP attention compiles the share alone, over the whole context only. Under `--speculative-algorithm NGRAM`
+  the same graphs take S tokens a row instead of one, so there are as many of them; a step's context holds all S. In the
+  last S tokens of the largest context (`--context-length` rounded up to 256) a request feeds some of its last tokens
+  again in place of drafts.
 - `--max-total-tokens` sizes the KV pool, whose page count is a dimension of every graph; state it, so a relaunch finds
   its graphs in torch-neuronx's compile cache.
 
@@ -124,4 +159,12 @@ A launch the graphs can't serve fails at startup, naming the setting at fault:
   evenly across them, and an intermediate size that does not split over them;
 - an `--ep-size` other than 1, since the dense graphs have no experts to split;
 - a KV cache dtype other than `auto`, `bf16` or `bfloat16`, and a page size other than 128;
+- with `--speculative-algorithm NGRAM` (`sglang_neuron/models/qwen3/launch.py`): the overlap schedule (the default), an
+  S outside 2 to 8, a PD role, DP attention, HiCache, an external corpus (`--speculative-ngram-external-corpus-path`),
+  a setting of SGLang's token tree other than its default (`--speculative-ngram-min-bfs-breadth`,
+  `--speculative-ngram-max-bfs-breadth`, which may also be 1, `--speculative-ngram-match-type`,
+  `--speculative-ngram-max-trie-depth` and `--speculative-ngram-capacity`), `SGLANG_RUST_SERVER`, an
+  `SGLANG_NEURON_SAMPLER` other than `greedy`, and an `SGLANG_NEURON_MAX_TOP_LOGPROBS` above 0. A request with
+  `return_logprob` or `session_params` is refused too, besides what the greedy sampler refuses;
+- `--pp-size` above 1: the model builds no pipeline stages;
 - the features every model refuses ([What a launch refuses](../design/runtime.md#what-a-launch-refuses)).

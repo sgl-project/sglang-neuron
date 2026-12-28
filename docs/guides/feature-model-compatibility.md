@@ -32,7 +32,7 @@ The models are GPT-OSS-120B (`GptOssForCausalLM`), Qwen3-0.6B and Qwen3-8B (`Qwe
 | Pipeline parallelism on an aggregated server | tested (PP2 x TP8) ⁴ | refused | refused | refused | refused | refused | refused | refused |
 | Decode context parallelism (`--dcp-size`) on a disaggregated decode server | tested (five TP4 prefill replicas to a TP16 `--dcp-size 2` decode) ³ | refused | refused | refused | refused | refused | refused; the decode's own split of each replica's KV over its 16 ranks (`SGLANG_NEURON_QWEN35_KV_CP=16`) tested ⁷ | tested (DCP32 inside each DP-attention group) ⁸ |
 | Attention context parallelism, decode context parallelism on another role or with DP attention or `--dp-size`, a server over several nodes | tested: a PD decode over two Trn3 Gen2 nodes in its declared layout (TP32 DP4 EP32); the rest refused | refused | refused | refused | refused | refused | refused | tested: DCP16 on the PD prefill, and DCP with DP attention over two nodes in its declared decode layout ⁸; the rest refused |
-| Speculative decoding | refused | refused | refused | refused | refused | tested on the decode (`--speculative-algorithm NEURON_MTP`) ⁶ | refused | tested on the decode (`--speculative-algorithm DSPARK`, k = 3 or 7) ⁸ |
+| Speculative decoding | refused | served on an aggregated server (`--speculative-algorithm NGRAM`) ⁹ | refused | refused | refused | tested on the decode (`--speculative-algorithm NEURON_MTP`) ⁶ | refused | tested on the decode (`--speculative-algorithm DSPARK`, k = 3 or 7) ⁸ |
 | LoRA, mixed chunks | refused | refused | refused | refused | refused | refused | refused | refused |
 | Embedding server (`--is-embedding`) | refused | refused | refused | refused | refused | refused | refused | refused |
 | Memory saver (`--enable-memory-saver`) | refused | refused | refused | refused | refused | refused | refused | refused |
@@ -71,6 +71,10 @@ replica's KV over its 16 ranks (`SGLANG_NEURON_QWEN35_KV_CP=16`) at a 256K conte
 server over two nodes: TP256 as eight DP-attention groups of attention TP32, EP256, and DCP32 inside each group, with
 DSPARK at k = 3 or 7 ([Kimi-K3](../model-recipes/kimi-k3.md)). Kimi-K3 serves the PD prefill and the PD decode only,
 and a launch over several nodes in any other layout is refused.
+
+⁹ Qwen3: 2 to 8 tokens a request and step, drafted from the request's own tokens, for greedy requests on the synchronous
+schedule (`--disable-overlap-schedule`). Not run on hardware
+([N-gram speculative decoding](../model-recipes/qwen3.md#n-gram-speculative-decoding)).
 
 GPT-OSS's launch check and graphs also refuse DP attention without `--ep-size`, heads, KV heads or experts that do not
 split evenly over their ranks, a prefill attention TP under four and a decode attention TP under eight (so an aggregated
@@ -154,6 +158,7 @@ refused at admission with an error, never served with the option dropped. On a d
 - on Qwen3.5, a sampled request and any logprobs: its kernels sample greedily and return no logprobs;
 - on Kimi-K3, at the tokenizer of both servers: structured outputs, penalties, min-p, `min_new_tokens`, logit bias, a
   custom logit processor, logprobs and hidden states;
+- on Qwen3 under `--speculative-algorithm NGRAM`, any logprobs and streaming sessions (`session_params`);
 - penalties, `min_new_tokens`, logit bias, custom logit processors and grammar-constrained decoding (structured
   outputs), which the `host` sampler serves;
 - `n` above 1 on a prefill or decode server, and a seeded sampled request with `n` above 1, whose copies would draw the

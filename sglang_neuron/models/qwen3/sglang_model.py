@@ -50,5 +50,14 @@ class Qwen3ForCausalLM(ModelHost):
     def build_graph(self, phase: str, config) -> nn.Module:
         return TransformerForCausalLM(qwen3_config(config), phase)
 
+    @staticmethod
+    def speculative_worker_cls(algorithm: str):
+        """The worker of ``--speculative-algorithm NGRAM`` (model_executor.spec_worker)."""
+        if algorithm != "NGRAM":
+            return None
+        from sglang_neuron.speculative.ngram import NgramWorker
+
+        return NgramWorker
+
 
 EntryClass = [Qwen3ForCausalLM]

@@ -207,7 +207,10 @@ MODELS = {
         decode_layouts=(DecodeLaunchLayout(name="GPT-OSS 2-node decode", nnodes=2, tp_size=32, dp_size=4, ep_size=32,
                                            dcp_size=1, logical_nc=2),),
     ),
-    "Qwen3ForCausalLM": ModelSpec(package="sglang_neuron.models.qwen3", kv_cache_dtypes=("auto", "bf16", "bfloat16")),
+    "Qwen3ForCausalLM": ModelSpec(package="sglang_neuron.models.qwen3", kv_cache_dtypes=("auto", "bf16", "bfloat16"),
+                                  # an aggregated server's greedy decode (speculative/ngram.py)
+                                  speculative_algorithms=("NGRAM",),
+                                  launch_hooks="sglang_neuron.models.qwen3.launch"),
     "Glm4ForCausalLM": ModelSpec(package="sglang_neuron.models.glm4", kv_cache_dtypes=("auto", "bf16", "bfloat16")),
     "Qwen3MoeForCausalLM": ModelSpec(package="sglang_neuron.models.qwen3_moe",
                                      kv_cache_dtypes=("auto", "bf16", "bfloat16")),
