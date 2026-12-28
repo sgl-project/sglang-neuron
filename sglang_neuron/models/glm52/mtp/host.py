@@ -82,11 +82,12 @@ def fresh_control(req, slot: int, ctrl: torch.Tensor) -> None:
     """
     from sglang_neuron.models.glm52.mtp import step as mtp_step
 
-    ids = list(req.origin_input_ids) + list(req.output_ids)
-    position = len(ids) - 1  # the next input token's
+    prompt, output = req.origin_input_ids, req.output_ids
+    position = len(prompt) + len(output) - 1  # the next input token's
+    token = output[-1] if len(output) else prompt[-1]  # read alone: a long prompt is costly to copy
     ctrl[slot] = 0
     ctrl[slot, [mtp_step.CTRL_FRESH, mtp_step.CTRL_BASE, mtp_step.CTRL_TOKEN]] = torch.tensor(
-        (1, position, int(ids[position])), dtype=torch.int32)
+        (1, position, int(token)), dtype=torch.int32)
 
 
 class StepHost:
