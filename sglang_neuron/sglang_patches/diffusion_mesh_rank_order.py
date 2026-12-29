@@ -38,11 +38,12 @@ _TARGETS_MD5 = {
         "sglang.multimodal_gen.runtime.distributed.utils",
         "RankGenerator.__init__",
     ): "55d2cf9f13da984959ce593a6e226466",
-    # builds the TP and SP groups through get_ranks with SGLANG_RANK_ORDER
+    # builds the TP and SP groups through get_ranks with SGLANG_RANK_ORDER: 43881a7, and the SGLang of MAGI-2
+    # (sgl-project/sglang#62561), which adds a single-rank path and a tp-sp group built through get_ranks too
     (
         "sglang.multimodal_gen.runtime.distributed.parallel_state",
         "initialize_model_parallel",
-    ): "606391376d2e998e43d6237c9e64dc65",
+    ): ("606391376d2e998e43d6237c9e64dc65", "fca2d431bbe49f7f7f15ed56cd5ee713"),
 }
 SGLANG_RANK_ORDER = "tp-sp-pp-cfg-dp"
 

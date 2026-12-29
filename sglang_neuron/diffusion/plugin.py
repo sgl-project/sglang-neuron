@@ -60,6 +60,27 @@ def register() -> None:
     # ...and so does an A14B checkpoint in a directory of any other name.
     install_model_info_resolution()
     _register_lingbot_world(register_pipeline)
+    _register_magi2(register_pipeline)
+
+
+def _register_magi2(register_pipeline) -> None:
+    """MAGI-2 Base: SGLang's registry names a MAGI-2 checkpoint (the Hub ID, or a local directory by its MoE
+    weights) ``Magi2BasePipeline``; the Neuron pipeline of that name replaces SGLang's."""
+    try:
+        from sglang.multimodal_gen.configs.sample.magi2 import Magi2BaseSamplingParams  # noqa: F401
+    except ImportError:  # an SGLang without MAGI-2
+        return
+    from sglang_neuron.diffusion.magi2_pipeline import MAGI2_BASE_HF_PATHS, NeuronMagi2Pipeline
+
+    name = NeuronMagi2Pipeline.pipeline_name.lower()
+    register_pipeline(
+        NeuronMagi2Pipeline,
+        sampling_param_cls=NeuronMagi2Pipeline.sampling_params_cls,
+        pipeline_config_cls=NeuronMagi2Pipeline.pipeline_config_cls,
+        hf_model_paths=list(MAGI2_BASE_HF_PATHS),
+        model_detectors=[lambda probe: probe == name],
+        overwrite=True,
+    )
 
 
 def _register_lingbot_world(register_pipeline) -> None:

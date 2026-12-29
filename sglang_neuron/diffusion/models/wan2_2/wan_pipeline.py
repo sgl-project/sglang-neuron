@@ -228,8 +228,9 @@ def install_model_info_resolution() -> None:
     if getattr(original, "_sglang_neuron_wan", False):
         return
 
-    def get_model_info(model_path, backend=None, model_id=None):
-        return neuron_model_info(original(model_path, backend, model_id), model_path)
+    def get_model_info(model_path, backend=None, model_id=None, **kwargs):
+        # kwargs: what newer SGLang trees pass besides (e.g. ``revision``, sgl-project/sglang#62561)
+        return neuron_model_info(original(model_path, backend, model_id, **kwargs), model_path)
 
     get_model_info.cache_clear = original.cache_clear
     get_model_info.__wrapped__ = original

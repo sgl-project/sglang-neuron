@@ -21,7 +21,10 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_rank,
     get_tp_world_size,
 )
-from sglang.multimodal_gen.runtime.distributed.cfg_parallel_utils import run_cfg_parallel
+try:
+    from sglang.multimodal_gen.runtime.distributed.parallelism.cfg import run_cfg_parallel
+except ImportError:  # SGLang before the move to runtime/distributed/parallelism
+    from sglang.multimodal_gen.runtime.distributed.cfg_parallel_utils import run_cfg_parallel
 from sglang.multimodal_gen.runtime.distributed.parallel_state import get_cfg_group
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context

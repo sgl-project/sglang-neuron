@@ -40,10 +40,11 @@ def source_md5(obj) -> str:
     return hashlib.md5(textwrap.dedent(inspect.getsource(obj)).encode()).hexdigest()
 
 
-def check(obj, expected_md5: str, name: str, patch: str) -> None:
-    """Raise unless ``obj``'s source is the one patch module ``patch`` was written for."""
+def check(obj, expected_md5: str | tuple[str, ...], name: str, patch: str) -> None:
+    """Raise unless ``obj``'s source is one patch module ``patch`` was written for (``expected_md5``: one md5, or a
+    tuple of them for a target re-validated against several SGLang trees)."""
     got = source_md5(obj)
-    if got != expected_md5:
+    if got not in ((expected_md5,) if isinstance(expected_md5, str) else expected_md5):
         raise RuntimeError(f"{name}: its source (md5 {got}) is not the upstream SGLang source {patch} wraps "
                            f"(md5 {expected_md5}); re-validate {patch} against this SGLang before serving it")
 
