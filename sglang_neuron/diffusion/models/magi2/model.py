@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MAGI-2 Base text-to-audio-video on Neuron: every rank runs :meth:`NeuronMagi2Model.generate` in lockstep.
+"""MAGI-2 Base audio-video generation on Neuron: every rank runs :meth:`NeuronMagi2Model.generate` in lockstep.
 
-- Text: rank 0 encodes the prompt with SGLang's MAGI-2 Base Qwen3.5-27B encoder (block 61's features, on the host) and
-  broadcasts the features.
-- Denoising: SGLang's MAGI-2 Base sampling (its seeded noise, Euler schedule, packed sequence and coordinates) with the
-  Neuron DiT (:class:`Magi2NeuronDiT`, TP 8 x Ulysses 8 over the 64 cores).
+- Conditioning: rank 0 encodes the optional first frame and the reference images / videos / audios on the host, as
+  SGLang's Magi2BaseReferenceStage (the Wan2.2 VAE encoder, the EAR VAE encoder), and broadcasts the latents.
+- Text: rank 0 encodes the prompt (with the references' images and videos) with SGLang's MAGI-2 Base Qwen3.5-27B
+  encoder (block 61's features, on the host) and broadcasts the features.
+- Denoising: SGLang's MAGI-2 Base sampling (its seeded noise, Euler schedule, packed sequence and coordinates, the
+  clean first frame and references) with the Neuron DiT (:class:`Magi2NeuronDiT`, TP 8 x Ulysses 8 over the 64 cores).
 - Decoding: the 64 ranks decode the video with SGLang's TurboVAED, spatially sharded (:class:`ShardedTurboDecoder`);
   rank 0 decodes the audio with its EAR VAE, the Oobleck upsampler on its core (:class:`NeuronEarDecoder`).
 """
@@ -46,22 +48,57 @@ def _host_threads():
         torch.set_num_threads(before)
 
 
-def _broadcast_tensor(t: torch.Tensor | None, src: int = 0) -> torch.Tensor:
-    """Rank ``src``'s host tensor on every rank (shape and dtype sent first)."""
+def _broadcast_tensor(t: torch.Tensor | BaseException | None, src: int = 0) -> torch.Tensor:
+    """Rank ``src``'s host tensor on every rank (shape and dtype sent first). ``src`` passes the exception it hit
+    instead, and every rank raises it: no rank is left waiting in the broadcast."""
     rank = dist.get_rank()
     meta = [None]
     if rank == src:
-        meta = [(tuple(t.shape), t.dtype)]
+        meta = [("error", f"{type(t).__name__}: {t}") if isinstance(t, BaseException)
+                else ("ok", (tuple(t.shape), t.dtype))]
     dist.broadcast_object_list(meta, src=src)
-    shape, dtype = meta[0]
+    status, payload = meta[0]
+    if status == "error":
+        if rank == src:
+            raise t
+        raise RuntimeError(f"rank {src} failed: {payload}")
+    shape, dtype = payload
     if rank != src:
         t = torch.empty(shape, dtype=dtype)
     dist.broadcast(t, src=src)
     return t
 
 
+def _broadcast_object(obj, src: int = 0):
+    """Rank ``src``'s picklable ``obj`` (host tensors included) on every rank; an exception ``src`` passes is raised
+    on every rank."""
+    rank = dist.get_rank()
+    meta = [None]
+    if rank == src:
+        meta = [("error", f"{type(obj).__name__}: {obj}") if isinstance(obj, BaseException) else ("ok", obj)]
+    dist.broadcast_object_list(meta, src=src)
+    status, payload = meta[0]
+    if status == "error":
+        if rank == src:
+            raise obj
+        raise RuntimeError(f"rank {src} failed: {payload}")
+    return payload
+
+
+def _raise_together(error: BaseException | None, src: int = 0) -> None:
+    """A barrier that also carries rank ``src``'s error: every rank raises when ``src`` failed (in place of a
+    ``dist.barrier`` after work only ``src`` does, where its failure would leave the others waiting)."""
+    meta = [None if error is None else f"{type(error).__name__}: {error}"] if dist.get_rank() == src else [None]
+    dist.broadcast_object_list(meta, src=src)
+    if meta[0] is not None:
+        if error is not None:
+            raise error
+        raise RuntimeError(f"rank {src} failed: {meta[0]}")
+
+
 class NeuronMagi2Model:
-    """MAGI-2 Base (``sand-ai/MAGI-2``: ``base``, ``text_encoder``, ``turbo_vae``, ``ear_vae`` folders) on Neuron."""
+    """MAGI-2 Base (``sand-ai/MAGI-2``: ``base``, ``text_encoder``, ``turbo_vae``, ``ear_vae`` folders, and ``vae``
+    for a first frame or visual references) on Neuron."""
 
     def __init__(self, model_path: str, device):
         self.model_path = model_path
@@ -71,7 +108,7 @@ class NeuronMagi2Model:
         self.audio_sample_rate = _AUDIO_RATE
         t0 = time.perf_counter()
         self.dit = Magi2NeuronDiT(os.path.join(model_path, "base"), device)
-        self.encoder = self.processor = self.turbo_vae = self.ear_vae = None
+        self.encoder = self.processor = self.turbo_vae = self.ear_vae = self._wan_encoder = None
         self._text_cache: dict[str, torch.Tensor] = {}
         if self.is_output_rank:
             self._load_host_components()
@@ -102,6 +139,23 @@ class NeuronMagi2Model:
         self.turbo_vae = self._load_turbo_vae()
         self.ear_vae = Magi2EarLoader.load_vae(Path(self.model_path) / "ear_vae").eval()
 
+    def _wan(self):
+        """The Wan2.2 VAE encoder (first frames and visual references), loaded on rank 0's first use."""
+        if self._wan_encoder is None:
+            from pathlib import Path
+
+            from unittest import mock
+
+            from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_vae import Magi2BaseWanLoader
+            from sglang.multimodal_gen.runtime.models.vaes import wanvae
+
+            # one rank's encoder, not SP-parallel: its constructor reads SGLang's SP group, which the Neuron model
+            # does not use (and which is absent outside the server)
+            with mock.patch.object(wanvae, "get_sp_world_size", lambda: 1), \
+                    mock.patch.object(wanvae, "get_sp_parallel_rank", lambda: 0):
+                self._wan_encoder = Magi2BaseWanLoader.load_vae(Path(self.model_path) / "vae").eval()
+        return self._wan_encoder
+
     def _load_turbo_vae(self):
         from pathlib import Path
 
@@ -112,10 +166,46 @@ class NeuronMagi2Model:
     # stages
 
     @torch.no_grad()
-    def _encode_text(self, prompt: str) -> torch.Tensor:
-        """The prompt's Qwen features [n, 5120] bf16 on every rank; a repeated prompt reuses its features, as
-        SGLang's MAGI-2 text cache does."""
-        cached = self._text_cache.get(prompt)
+    def _encode_conditions(self, image, groups: list[dict], *, width: int, height: int) -> dict:
+        """The first frame's and the references' latents on every rank, as SGLang's Magi2BaseReferenceStage:
+        ``{"first_frame": [C, 1, h, w] | None, "ref_images": [...], "ref_videos": [...], "ref_audios": [...],
+        "audio_parents": [...]}`` (host fp32). Rank 0 encodes on the host and broadcasts."""
+        if image is None and not groups:
+            return {}
+        conditions = None
+        if self.is_output_rank:
+            from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import base_media
+            from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_references import (
+                Magi2BaseReferenceStage,
+                _decode_visual_item,
+            )
+
+            def visual(kind, item):
+                decoded = _decode_visual_item(kind, item, width, height, None)
+                return Magi2BaseReferenceStage._encode_visual_item(self._wan(), kind, decoded, torch.device("cpu"))
+
+            try:
+                images, videos, audios, parents = base_media.split_groups(groups)
+                with _host_threads():
+                    conditions = {
+                        "first_frame": None if image is None else visual("first_frame", image),
+                        "ref_images": [visual("ref_image", path) for path in images],
+                        "ref_videos": [visual("ref_video", path) for path in videos],
+                        "ref_audios": [
+                            self.ear_vae.encode(torch.from_numpy(base_media.load_reference_audio(
+                                path, own_track=parent >= 0 and videos[parent] == path))).float().contiguous()
+                            for path, parent in zip(audios, parents)],
+                        "audio_parents": parents,
+                    }
+            except Exception as error:  # every rank raises it (the others wait in the broadcast)
+                conditions = error
+        return _broadcast_object(conditions)
+
+    @torch.no_grad()
+    def _encode_text(self, prompt: str, groups: list[dict] = ()) -> torch.Tensor:
+        """The prompt's Qwen features [n, 5120] bf16 on every rank (the references' images and videos in the
+        prompt); a repeated text-only prompt reuses its features, as SGLang's MAGI-2 text cache does."""
+        cached = None if groups else self._text_cache.get(prompt)
         if cached is not None:
             return cached
         features = None
@@ -124,23 +214,28 @@ class NeuronMagi2Model:
                 _prompt_inputs,
             )
 
-            inputs, start = _prompt_inputs(self.processor, prompt)
-            with _host_threads():
-                hidden = self.encoder(**inputs)
-            features = hidden[0, start:].to(torch.bfloat16).contiguous()
-            if not torch.isfinite(features).all():
-                raise ValueError("MAGI-2 received nonfinite Qwen features")
+            try:
+                inputs, start = _prompt_inputs(self.processor, prompt, list(groups))
+                with _host_threads():
+                    hidden = self.encoder(**inputs)
+                features = hidden[0, start:].to(torch.bfloat16).contiguous()
+                if not torch.isfinite(features).all():
+                    raise ValueError("MAGI-2 received nonfinite Qwen features")
+            except Exception as error:  # every rank raises it (the others wait in the broadcast)
+                features = error
         features = _broadcast_tensor(features)
-        if len(self._text_cache) >= _TEXT_CACHE_SIZE:
-            self._text_cache.pop(next(iter(self._text_cache)))
-        self._text_cache[prompt] = features
+        if not groups:
+            if len(self._text_cache) >= _TEXT_CACHE_SIZE:
+                self._text_cache.pop(next(iter(self._text_cache)))
+            self._text_cache[prompt] = features
         return features
 
     @torch.no_grad()
-    def _denoise(self, text: torch.Tensor, *, height: int, width: int, num_frames: int, fps: float, steps: int,
-                 seed: int, flow_shift: float, audio_shift: float, step_seconds: list[float]):
-        """SGLang's MAGI-2 Base T2VA sampling (Magi2BasePreparationStage + Magi2BaseDenoisingStage without
-        references or a first frame) with the Neuron DiT: (video latent [C, T, H, W], audio latent [A, C]) fp32."""
+    def _denoise(self, text: torch.Tensor, conditions: dict, *, height: int, width: int, num_frames: int, fps: float,
+                 steps: int, seed: int, flow_shift: float, audio_shift: float, step_seconds: list[float]):
+        """SGLang's MAGI-2 Base sampling (Magi2BasePreparationStage + Magi2BaseDenoisingStage, the references
+        grouped with their modality as its default quality does) with the Neuron DiT: (video latent [C, T, H, W],
+        audio latent [A, C]) fp32."""
         from sglang.multimodal_gen.configs.sample.magi2 import base_decoded_frames
         from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
             MAGI2_MODALITY_AUDIO,
@@ -153,6 +248,7 @@ class NeuronMagi2Model:
             _clip_seconds,
             _coordinates,
             _generator,
+            _reference_rows,
         )
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.preparation import (
             latent_grid,
@@ -169,30 +265,51 @@ class NeuronMagi2Model:
 
         channels = video.shape[0]
         v = math.prod(grid)
-        end = v + audio_len
+        first_frame = conditions.get("first_frame")
+        if first_frame is not None:
+            if first_frame.shape != video[:, :1].shape:
+                raise ValueError("MAGI-2 first frame must match the video latent grid")
+            first_frame = first_frame.float()
+            video = torch.cat((first_frame, video[:, 1:]), dim=1)
+        seconds = _clip_seconds(tuple(grid), audio_len, fps)
+        refs = list(_reference_rows(conditions, text.shape[0], seconds)) if conditions else []
         text_len = text.shape[0]
-        valid = end + text_len
+        valid = v + audio_len + text_len + sum(len(rows) for _, rows, _ in refs)
         pad = -valid % self.dit.size
-        coords = _coordinates(tuple(grid), audio_len, text_len, pad, torch.device("cpu"), (), fps=fps,
-                              seconds=_clip_seconds(tuple(grid), audio_len, fps))
+        coords = _coordinates(tuple(grid), audio_len, text_len, pad, torch.device("cpu"), refs, fps=fps,
+                              seconds=seconds, group_by_modality=bool(refs))
         total = valid + pad
         text = F.pad(text, (0, 0, 0, pad))
         x = torch.zeros(total, arch.audio_in_channels)
         modality = torch.full((total,), MAGI2_MODALITY_TEXT, dtype=torch.long)
+        # the rows: video, its references, audio, its references, text, padding
+        audio_start = v + sum(len(rows) for tag, rows, _ in refs if tag == MAGI2_MODALITY_VIDEO)
+        audio_end = audio_start + audio_len
         modality[:v] = MAGI2_MODALITY_VIDEO
-        modality[v:end] = MAGI2_MODALITY_AUDIO
+        modality[audio_start:audio_end] = MAGI2_MODALITY_AUDIO
+        # only the generated rows take the noisy times: the first frame and the references the clean one
+        time_ids = modality.clone()
+        if first_frame is not None:
+            time_ids[:v // grid[0]] = MAGI2_MODALITY_TEXT
+        cursor = {MAGI2_MODALITY_VIDEO: v, MAGI2_MODALITY_AUDIO: audio_end}
+        for tag, rows, _ in refs:
+            x[cursor[tag]:cursor[tag] + len(rows), :rows.shape[1]] = rows
+            modality[cursor[tag]:cursor[tag] + len(rows)] = tag
+            cursor[tag] += len(rows)
         times = torch.stack((scheduler.video[:-1], scheduler.audio[:-1], torch.zeros(steps)), dim=1)
         features = sinusoidal_embedding_1d(arch.time_channel_dim, times * 1000.0)
         plan = self.dit.prepare_step_plan(text, coords, modality, valid)
         for i in range(steps):
             t0 = time.perf_counter()
             x[:v, :channels] = video.flatten(1).T
-            x[v:end] = audio
-            time_features = features[i].index_select(0, modality)
+            x[audio_start:audio_end] = audio
+            time_features = features[i].index_select(0, time_ids)
             time_features[valid:] = 0
             velocity = self.dit(x, time_features=time_features, step_plan=plan)
             video, audio = scheduler.step(i, video, audio, velocity[:v, :channels].T.reshape_as(video),
-                                          velocity[v:end])
+                                          velocity[audio_start:audio_end])
+            if first_frame is not None:
+                video[:, :1] = first_frame
             step_seconds.append(time.perf_counter() - t0)
         return video, audio
 
@@ -233,19 +350,42 @@ class NeuronMagi2Model:
 
     @torch.no_grad()
     def generate(self, prompt: str, *, height: int, width: int, num_frames: int, fps: float, num_steps: int,
-                 seed: int, flow_shift: float, audio_shift: float):
+                 seed: int, flow_shift: float, audio_shift: float, image=None, reference_groups=None):
+        """``image``: the first frame (a path or an image), ``reference_groups``: SGLang's MAGI-2 reference
+        groups (rank 0 parses and checks them, probing the files)."""
         metrics = {"denoise_step_seconds": []}
         t0 = time.perf_counter()
-        text = self._encode_text(prompt)
+        groups = []
+        if reference_groups:
+            if self.is_output_rank:
+                from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
+                    base_media,
+                )
+
+                try:
+                    groups = base_media.parse_groups(reference_groups)
+                except Exception as error:
+                    groups = error
+            groups = _broadcast_object(groups)
+        conditions = self._encode_conditions(image, groups, width=width, height=height)
+        tc = time.perf_counter()
+        text = self._encode_text(prompt, groups)
         t1 = time.perf_counter()
-        video, audio = self._denoise(text, height=height, width=width, num_frames=num_frames, fps=fps,
+        video, audio = self._denoise(text, conditions, height=height, width=width, num_frames=num_frames, fps=fps,
                                      steps=num_steps, seed=seed, flow_shift=flow_shift, audio_shift=audio_shift,
                                      step_seconds=metrics["denoise_step_seconds"])
         t2 = time.perf_counter()
-        frames, samples = self._decode(video, audio, fps)
-        dist.barrier()
+        error = None
+        try:
+            frames, samples = self._decode(video, audio, fps)
+        except Exception as e:  # rank 0's frames / audio decode: raised on every rank below
+            if not self.is_output_rank:
+                raise
+            error, frames, samples = e, None, None
+        _raise_together(error)
         t3 = time.perf_counter()
-        metrics.update(text_encode_seconds=t1 - t0, denoise_seconds=t2 - t1, decode_seconds=t3 - t2)
+        metrics.update(condition_encode_seconds=tc - t0, text_encode_seconds=t1 - tc, denoise_seconds=t2 - t1,
+                       decode_seconds=t3 - t2)
         if self.is_output_rank:
             metrics.update(video_decode_seconds=self.video_decode_seconds,
                            audio_decode_seconds=self.audio_decode_seconds)

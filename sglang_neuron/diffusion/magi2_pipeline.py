@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SGLang Diffusion pipeline that serves MAGI-2 Base (sand-ai/MAGI-2) text-to-audio-video with the Neuron model.
+"""SGLang Diffusion pipeline that serves MAGI-2 Base (sand-ai/MAGI-2) audio-video generation with the Neuron model.
 
 Requests are SGLang's MAGI-2 Base requests (``target`` resolution / aspect ratio / fps / duration, ``seed``,
-``num_inference_steps``). One stage runs :meth:`NeuronMagi2Model.generate` on every rank in lockstep. Launch with
-``--num-gpus 64`` on trn2.48xlarge (LNC 2): the DiT builds its own TP 8 x Ulysses 8 groups.
+``num_inference_steps``, an optional first frame ``image_path``). One stage runs
+:meth:`NeuronMagi2Model.generate` on every rank in lockstep. Launch with ``--num-gpus 64 --tp-size 8
+--ulysses-degree 8`` on trn2.48xlarge (LNC 2): the DiT builds its own TP 8 x Ulysses 8 groups.
 """
 
 from __future__ import annotations
@@ -25,8 +26,8 @@ logger = logging.getLogger(__name__)
 #: SGLang's pipeline name for MAGI-2 Base checkpoints (its registry detects a local checkpoint by its MoE weights)
 MAGI2_BASE_CLASS_NAME = "Magi2BasePipeline"
 MAGI2_BASE_HF_PATHS = ("sand-ai/MAGI-2",)
-# What T2VA reads from the checkpoint repository.
-MAGI2_ALLOW_PATTERNS = ("base/*", "text_encoder/*", "turbo_vae/*", "ear_vae/*")
+# What the pipeline reads from the checkpoint repository (``vae``: the Wan2.2 encoder of first frames and references).
+MAGI2_ALLOW_PATTERNS = ("base/*", "text_encoder/*", "turbo_vae/*", "ear_vae/*", "vae/*")
 
 
 @dataclass
@@ -43,24 +44,32 @@ class NeuronMagi2PipelineConfig(Magi2BasePipelineConfig):
         if server_args.enable_cfg_parallel or int(server_args.dp_size or 1) != 1 or int(server_args.ring_degree or 1) != 1:
             raise ValueError("MAGI-2 on Neuron runs with DP = ring = 1 and no CFG parallelism")
         sizes = (int(server_args.tp_size or 1), int(server_args.ulysses_degree or 1))
-        if sizes not in ((1, 1), (mesh.TP, mesh.SP), (1, mesh.WORLD)):
-            raise ValueError(f"MAGI-2 on Neuron builds TP {mesh.TP} x Ulysses {mesh.SP} itself: leave --tp-size and "
-                             f"--ulysses-degree unset, or set them to {mesh.TP} and {mesh.SP}")
+        if sizes != (mesh.TP, mesh.SP):
+            raise ValueError(f"MAGI-2 on Neuron runs TP {mesh.TP} x Ulysses {mesh.SP}: --tp-size {mesh.TP} "
+                             f"--ulysses-degree {mesh.SP}")
 
 
 @dataclass
 class NeuronMagi2SamplingParams(Magi2BaseSamplingParams):
-    """SGLang's MAGI-2 Base sampling parameters, limited to what the Neuron model runs (text to audio-video)."""
+    """SGLang's MAGI-2 Base sampling parameters, limited to what the Neuron model runs."""
 
     def _validate(self) -> None:
         super()._validate()
-        unsupported = [name for name in ("image_path", "reference_groups") if getattr(self, name)]
+        unsupported = []
+        # the model encodes references, but at 540p one reference image already takes rank 0 past its HBM
+        if self.reference_groups:
+            unsupported.append("reference_groups")
         if self.magi2_chunk_count != 1:
             unsupported.append("magi2_chunk_count")
         if int(self.num_outputs_per_prompt or 1) > 1:
             unsupported.append("num_outputs_per_prompt")
+        # the tensor-parallel BF16 path is not bit-identical to the reference ("exact"), and has no Cache-DiT
+        if getattr(self, "quality", None) == "exact":
+            unsupported.append("quality='exact'")
+        if getattr(self, "enable_cache_dit", None):
+            unsupported.append("enable_cache_dit")
         if unsupported:
-            raise ValueError(f"MAGI-2 on Neuron runs text to audio-video; unsupported: {', '.join(unsupported)}")
+            raise ValueError(f"MAGI-2 on Neuron does not support: {', '.join(unsupported)}")
 
 
 def _local_model_path(model_path: str) -> str:
@@ -86,6 +95,8 @@ def _record_request_metrics(request_metrics, metrics: dict) -> None:
     """Report the model's sub-stages in SGLang's per-request metrics, under SGLang's stage names."""
     if request_metrics is None:
         return
+    if metrics["condition_encode_seconds"]:
+        request_metrics.record_stage("Magi2BaseReferenceStage", metrics["condition_encode_seconds"])
     request_metrics.record_stage("Magi2BaseTextEncodingStage", metrics["text_encode_seconds"])
     request_metrics.record_stage("Magi2BaseDenoisingStage", metrics["denoise_seconds"])
     request_metrics.denoising_stages.add("Magi2BaseDenoisingStage")
@@ -107,6 +118,9 @@ class NeuronMagi2Stage(PipelineStage):
             _request_seed,
         )
 
+        image = batch.condition_image if batch.condition_image is not None else batch.image_path
+        if isinstance(image, (list, tuple)):
+            image = image[0] if image else None
         frames, audio, metrics = self.model.generate(
             _prompt_of(batch),
             height=int(batch.height),
@@ -117,6 +131,8 @@ class NeuronMagi2Stage(PipelineStage):
             seed=_request_seed(batch),
             flow_shift=float(self.config.flow_shift),
             audio_shift=float(self.config.audio_shift),
+            image=image,
+            reference_groups=batch.reference_groups,
         )
         if not self.model.is_output_rank:
             return OutputBatch(output=None, metrics=batch.metrics)

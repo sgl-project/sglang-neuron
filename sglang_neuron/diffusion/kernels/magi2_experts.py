@@ -33,7 +33,7 @@ _SKIP = nisa.oob_mode.skip
 
 @nki.jit
 def magi2_routed_experts(x, affinities, gate_up, down, indices, block_end, block: int, gate_limit: float,
-                         up_limit: float, unroll: int = 0, pipeline: int = 1):
+                         up_limit: float):
     """``sum_e affinities[:, e] * down[e](swiglu7(x @ gate[e], x @ up[e]))``, per LNC program.
 
     Args:
@@ -47,9 +47,10 @@ def magi2_routed_experts(x, affinities, gate_up, down, indices, block_end, block
             ``indices`` rows.
         block: tokens a block (a multiple of 128, at most 512).
         gate_limit, up_limit: SwiGLU's clamps, ``gate <= gate_limit``, ``-up_limit <= up <= up_limit``.
-        pipeline: 1 overlaps each block's scatter-add with the next block's matmuls, and gathers the next
-            block's rows during this block's (the dynamic loop's iterations do not overlap); 0 runs each block
-            whole (A/B).
+
+    The blocks are software-pipelined (the dynamic loop's iterations do not overlap): each block's scatter-add
+    runs under the next block's matmuls, the next block's rows are gathered and transposed during this block's,
+    and the next expert's weights and first block load during this expert's.
 
     Returns:
         out0, out1: [T, H] fp32 in shared HBM, the two LNC programs' partial sums (with one program, out1 is
@@ -150,18 +151,17 @@ def magi2_routed_experts(x, affinities, gate_up, down, indices, block_end, block
                           oob_mode=_SKIP)
             nisa.tensor_scalar(dst=o[0:_P, t, 0:H], data=o_ps, op0=nl.multiply, operand0=weight)
 
-    if pipeline:
-        # carried across the loops' iterations: this block's rows (H-major) and ids, the next block's ids and
-        # rows (token-major), and the previous block's output and ids (its scatter-add pending)
-        x_t = nl.ndarray((_P, h_tiles, block), dtype=x.dtype, buffer=nl.sbuf)
-        ids_cur = nl.ndarray((_P, tiles), dtype=nl.int32, buffer=nl.sbuf)
-        ids_next = nl.ndarray((_P, tiles), dtype=nl.int32, buffer=nl.sbuf)
-        rows = nl.ndarray((_P, tiles, H), dtype=x.dtype, buffer=nl.sbuf)
-        o_prev = nl.ndarray((_P, tiles, H), dtype=acc, buffer=nl.sbuf)
-        ids_prev = nl.ndarray((_P, tiles), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.memset(dst=ids_prev, value=-1)
-        # defined before the loops (the first iteration's scatter skips it: its ids are -1)
-        nisa.memset(dst=o_prev, value=0.0)
+    # carried across the loops' iterations: this block's rows (H-major) and ids, the next block's ids and
+    # rows (token-major), and the previous block's output and ids (its scatter-add pending)
+    x_t = nl.ndarray((_P, h_tiles, block), dtype=x.dtype, buffer=nl.sbuf)
+    ids_cur = nl.ndarray((_P, tiles), dtype=nl.int32, buffer=nl.sbuf)
+    ids_next = nl.ndarray((_P, tiles), dtype=nl.int32, buffer=nl.sbuf)
+    rows = nl.ndarray((_P, tiles, H), dtype=x.dtype, buffer=nl.sbuf)
+    o_prev = nl.ndarray((_P, tiles, H), dtype=acc, buffer=nl.sbuf)
+    ids_prev = nl.ndarray((_P, tiles), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.memset(dst=ids_prev, value=-1)
+    # defined before the loops (the first iteration's scatter skips it: its ids are -1)
+    nisa.memset(dst=o_prev, value=0.0)
 
     def load_weights(e, w_gu, w_dn):
         # the expert's weights on this program's half of I, resident for its blocks: gate / up H-major
@@ -175,83 +175,49 @@ def magi2_routed_experts(x, affinities, gate_up, down, indices, block_end, block
             dst=w_dn, src=down.ap(pattern=[[H, _P], [_P * H, i_tiles], [1, H]], offset=e * I * H + i_off * H),
             dge_mode=_HW)
 
-    if pipeline:
-        # the experts' weights and first blocks double-buffered: expert e + 1's loaded before expert e's loop
-        w_gus = [nl.ndarray((_P, h_tiles, 2, half), dtype=gate_up.dtype, buffer=nl.sbuf) for _ in range(2)]
-        w_dns = [nl.ndarray((_P, i_tiles, H), dtype=down.dtype, buffer=nl.sbuf) for _ in range(2)]
-        ids_first = [nl.ndarray((_P, tiles), dtype=nl.int32, buffer=nl.sbuf) for _ in range(2)]
-        rows_first = [nl.ndarray((_P, tiles, H), dtype=x.dtype, buffer=nl.sbuf) for _ in range(2)]
+    # the experts' weights and first blocks double-buffered: expert e + 1's loaded before expert e's loop
+    w_gus = [nl.ndarray((_P, h_tiles, 2, half), dtype=gate_up.dtype, buffer=nl.sbuf) for _ in range(2)]
+    w_dns = [nl.ndarray((_P, i_tiles, H), dtype=down.dtype, buffer=nl.sbuf) for _ in range(2)]
+    ids_first = [nl.ndarray((_P, tiles), dtype=nl.int32, buffer=nl.sbuf) for _ in range(2)]
+    rows_first = [nl.ndarray((_P, tiles, H), dtype=x.dtype, buffer=nl.sbuf) for _ in range(2)]
 
-        def prefetch(e):
-            load_weights(e, w_gus[e % 2], w_dns[e % 2])
-            load_ids(ids_first[e % 2], None, e * per_expert)
-            gather_rows(rows_first[e % 2], ids_first[e % 2])
+    def prefetch(e):
+        load_weights(e, w_gus[e % 2], w_dns[e % 2])
+        load_ids(ids_first[e % 2], None, e * per_expert)
+        gather_rows(rows_first[e % 2], ids_first[e % 2])
 
-        prefetch(0)
+    prefetch(0)
 
     for e in range(E):
         end = nisa.register_alloc()
         nisa.register_load(end, bounds[0:1, e:e + 1])
 
-        if pipeline:
-            w_gu, w_dn = w_gus[e % 2], w_dns[e % 2]
-            if e + 1 < E:
-                prefetch(e + 1)
-            # the expert's first block
-            nisa.tensor_copy(dst=ids_cur, src=ids_first[e % 2])
-            transpose_rows(x_t, rows_first[e % 2])
+        w_gu, w_dn = w_gus[e % 2], w_dns[e % 2]
+        if e + 1 < E:
+            prefetch(e + 1)
+        # the expert's first block
+        nisa.tensor_copy(dst=ids_cur, src=ids_first[e % 2])
+        transpose_rows(x_t, rows_first[e % 2])
 
-            def body(b, e=e, w_gu=w_gu, w_dn=w_dn):
-                scatter_add(o_prev, ids_prev)
-                load_ids(ids_next, b, 1)
-                gather_rows(rows, ids_next)
-                experts_mlp(e, x_t, ids_cur, o_prev, w_gu, w_dn, between=lambda: transpose_rows(x_t, rows))
-                nisa.tensor_copy(dst=ids_prev, src=ids_cur)
-                nisa.tensor_copy(dst=ids_cur, src=ids_next)
-        else:
-            w_gu = nl.ndarray((_P, h_tiles, 2, half), dtype=gate_up.dtype, buffer=nl.sbuf)
-            w_dn = nl.ndarray((_P, i_tiles, H), dtype=down.dtype, buffer=nl.sbuf)
-            load_weights(e, w_gu, w_dn)
+        def body(b, e=e, w_gu=w_gu, w_dn=w_dn):
+            scatter_add(o_prev, ids_prev)
+            load_ids(ids_next, b, 1)
+            gather_rows(rows, ids_next)
+            experts_mlp(e, x_t, ids_cur, o_prev, w_gu, w_dn, between=lambda: transpose_rows(x_t, rows))
+            nisa.tensor_copy(dst=ids_prev, src=ids_cur)
+            nisa.tensor_copy(dst=ids_cur, src=ids_next)
 
-            def body(b, e=e, w_gu=w_gu, w_dn=w_dn):
-                ids = nl.ndarray((_P, tiles), dtype=nl.int32, buffer=nl.sbuf)
-                load_ids(ids, b, 0)
-                rows_b = nl.ndarray((_P, tiles, H), dtype=x.dtype, buffer=nl.sbuf)
-                gather_rows(rows_b, ids)
-                x_b = nl.ndarray((_P, h_tiles, block), dtype=x.dtype, buffer=nl.sbuf)
-                transpose_rows(x_b, rows_b)
-                o = nl.ndarray((_P, tiles, H), dtype=acc, buffer=nl.sbuf)
-                experts_mlp(e, x_b, ids, o, w_gu, w_dn)
-                scatter_add(o, ids)
-
-        nl.fori_loop(e * per_expert, end, body, unroll=None if unroll else False)
-    if pipeline:
-        scatter_add(o_prev, ids_prev)
+        nl.fori_loop(e * per_expert, end, body, unroll=False)
+    scatter_add(o_prev, ids_prev)
     return outs
-
-
-@nki.jit
-def magi2_router_threshold(biased, top_k: int):
-    """The ``top_k``-th largest value of each row of ``biased`` [T, E] fp32 (T a multiple of 128): [T, 1] fp32,
-    from the vector engine's max8; the LNC programs take alternate row tiles."""
-    T, E = biased.shape
-    programs = nl.num_programs(0) if nl.program_ndim() == 1 else 1
-    program = nl.program_id(0) if programs > 1 else 0
-    out = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.shared_hbm)
-    for r in range(program, T // _P, programs):
-        rows = nl.ndarray((_P, E), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=rows, src=biased[r * _P:(r + 1) * _P, 0:E], dge_mode=_HW)
-        top = nl.ndarray((_P, 8), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.max8(dst=top, src=rows)
-        nisa.dma_copy(dst=out[r * _P:(r + 1) * _P, 0:1], src=top[0:_P, top_k - 1:top_k], dge_mode=_HW)
-    return out
 
 
 @nki.jit
 def magi2_router(uh, w, bias, quarter_mask, top_k: int, route_scale: float):
     """MAGI-2's router of one MoE head, fused, for one quarter of its experts: ``sigmoid(uh @ router.T)``, the
-    top-``top_k`` of those plus the expert bias (every value at least the ``top_k``-th largest, from the vector
-    engine's max8), their scores normalized to sum to ``route_scale``, and the quarter's columns of the result.
+    top-``top_k`` of those plus the expert bias (exactly ``top_k``: the values above the ``top_k``-th largest from the
+    vector engine's max8, then the ties by expert index), their scores normalized to sum to ``route_scale``, and the
+    quarter's columns of the result.
 
     Args:
         uh: [T, D] bf16, the head's rows (T a multiple of 128, D of 128).
@@ -302,10 +268,26 @@ def magi2_router(uh, w, bias, quarter_mask, top_k: int, route_scale: float):
         nisa.tensor_tensor(dst=biased, data1=scores, data2=bias_sb, op=nl.add)
         top = nl.ndarray((_P, 8), dtype=nl.float32, buffer=nl.sbuf)
         nisa.max8(dst=top, src=biased)
-        # the selected scores: biased >= the k-th largest, times the scores
+        # exactly top_k a row, as torch.topk (and the host's _route): every value above the k-th largest, then the
+        # values equal to it by expert index up to top_k (their running count a scan along the experts)
+        kth = top[0:_P, top_k - 1:top_k]
+        above = nl.ndarray((_P, E), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=above, data=biased, op0=nl.greater, operand0=kth)
+        room = nl.ndarray((_P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_reduce(dst=room, data=above, op=nl.add, axis=1)
+        nisa.tensor_scalar(dst=room, data=room, op0=nl.multiply, operand0=-1.0, op1=nl.add, operand1=float(top_k))
+        tie = nl.ndarray((_P, E), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=tie, data=biased, op0=nl.equal, operand0=kth)
+        ones = nl.ndarray((_P, E), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.memset(dst=ones, value=1.0)
+        place = nl.ndarray((_P, E), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor_scan(dst=place, data0=ones, data1=tie, initial=0.0, op0=nl.multiply, op1=nl.add)
+        # a tie's 1-based place among the row's ties, kept while within the room
+        nisa.scalar_tensor_tensor(dst=place, data=place, op0=nl.less_equal, operand0=room, op1=nl.multiply,
+                                  operand1=tie)
+        nisa.tensor_tensor(dst=above, data1=above, data2=place, op=nl.add)
         probs = nl.ndarray((_P, E), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.scalar_tensor_tensor(dst=probs, data=biased, op0=nl.greater_equal, operand0=top[0:_P, top_k - 1:top_k],
-                                  op1=nl.multiply, operand1=scores)
+        nisa.tensor_tensor(dst=probs, data1=above, data2=scores, op=nl.multiply)
         total = nl.ndarray((_P, 1), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_reduce(dst=total, data=probs, op=nl.add, axis=1)
         nisa.tensor_scalar(dst=total, data=total, op0=nl.maximum, operand0=1e-12)

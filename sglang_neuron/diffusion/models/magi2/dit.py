@@ -7,17 +7,19 @@ output gate; dense SwiGLU MLPs in layers 0, 1, 38, 39 and a 16-head x 256-expert
 weight a modality (video, audio, text) in the layers of ``mm_layers``. The layout is :mod:`.mesh`'s TP8 x Ulysses8:
 
 - a rank holds ``Lp / 64`` rows of the residual stream; norms and mHC run on them;
-- a branch all-gathers its TP group's rows (``Lp / 8``), runs its TP shard of the projections and
-  reduce-scatters the partial sums back;
+- a branch runs its TP shard of the projections over its TP group's rows (``Lp / 8``): FGCC kernels fuse the
+  all-gather into the matmul after it and the reduce-scatter into the matmul before it;
 - attention: each SP rank takes one of its TP shard's 8 query heads over every row (``all_to_all``) and the shard's
   key / value head over every row (``all_gather``), the sinks inside nkilib's flash attention;
-- the MoE: an SP rank takes one MoE head of its TP shard's two over every row (``all_gather``), routes every row,
-  runs its quarter of that head's experts (nkilib's blockwise ``moe_cte``) and reduce-scatters.
+- the MoE: an all-to-all sends each SP rank one MoE head of its TP shard's two over every row; it routes every row
+  (a fused NKI router), runs its quarter of that head's experts (the expert-major kernel of
+  ``kernels/magi2_experts.py``) and sends the sums back with a second all-to-all.
 
 Per-modality weights apply by one-hot row masks (one matmul per modality over every row in the four
 ``mm_layers``), so every rank traces the same graphs: a rank's own data (its rows' masks and RoPE, its slots) are
 graph inputs, not constants. One graph serves the dense layers and one the MoE layers; each compiles once per
-sequence length ``Lp`` (a multiple of :data:`ROW_MULTIPLE`).
+sequence length ``Lp`` (a multiple of :data:`ROW_MULTIPLE`), the number of valid keys (which follows the prompt's
+length) a runtime input of the attention.
 """
 
 from __future__ import annotations
@@ -42,10 +44,6 @@ NUM_MODALITY = 3
 #: the stage pads the sequence to a multiple of this (``transformer.size``): 64 ranks x 16 rows, so a TP group's
 #: rows (Lp / 8) are a multiple of 128
 ROW_MULTIPLE = 1024
-#: A/B and calibration: the MoE layer graphs also return each local expert's token count (``route_counts``)
-ROUTE_STATS = os.environ.get("MAGI2_ROUTE_STATS") == "1"
-#: A/B: the MoE's SP exchanges as all-to-alls (each rank its head's columns) or as an all-gather / reduce-scatter
-MOE_A2A = os.environ.get("MAGI2_MOE_A2A", "1") == "1"
 COMPILER_ARGS = ("--model-type=transformer", "--auto-cast=none", "-O1", "--hbm-scratchpad-page-size=2048")
 SINKHORN_ITERS = 20
 EPS = 1e-6
@@ -261,16 +259,23 @@ def _attention_branch(w: Magi2NeuronLayer, inp: Tensor, p: dict, mesh: dict) -> 
     k = _rope(_rms(k) * kw, p["cos"], p["sin"], 1.0)
     # Ulysses: head s of this TP shard over every row; key / value: the shard's head over every row
     q = _all_to_all(q.transpose(0, 1), sp).reshape(-1, d)
-    valid = mesh["valid"]  # the stage's valid rows: the keys, in sequence order
-    k = _sequence_order(_all_gather(k.reshape(rows, d), sp, mesh_mod.SP), p["sp_rotated"])[:valid]
-    v = _sequence_order(_all_gather(v.contiguous(), sp, mesh_mod.SP), p["sp_rotated"])[:valid]
-    o = kernels.attention(q, k, v, w.sink)
+    # the keys in sequence order; the valid ones are every row before the last _key_tail (the padding is shorter),
+    # then p["tail_used"] of those
+    k = _sequence_order(_all_gather(k.reshape(rows, d), sp, mesh_mod.SP), p["sp_rotated"])
+    v = _sequence_order(_all_gather(v.contiguous(), sp, mesh_mod.SP), p["sp_rotated"])
+    o = kernels.attention(q, k, v, w.sink, _key_tail(k.shape[0]), p["tail_used"])
     o = _all_to_all(o.reshape(mesh_mod.SP, rows, d), sp).transpose(0, 1)
     o = (o.float() * torch.sigmoid(g)[..., None]).flatten(1).to(torch.bfloat16)
     if w.fgcc:
         return kernels.matmul_scatter(o, w.proj)
     y = _masked_cat(o, chunk, m) @ w.proj
     return _reduce_scatter(y, tp, mesh_mod.TP)
+
+
+def _key_tail(total: int) -> int:
+    """The keys at the end of a ``total``-row sequence that may be padding: ROW_MULTIPLE (the padding is shorter),
+    or all but the first 128 of a one-multiple sequence."""
+    return min(ROW_MULTIPLE, total - 128)
 
 
 def _sequence_order(x: Tensor, rotated: Tensor) -> Tensor:
@@ -302,7 +307,7 @@ def _route(biased: Tensor, top_k: int) -> Tensor:
     """The top-k mask of ``biased`` [rows, E] (fp32): above the k-th largest value, plus the first of the values
     equal to it (by expert index) up to k. Exactly k a row, as the kernel's static block count assumes, with no
     indexed copy: the ties' running count is a matmul with a triangular ones matrix."""
-    kth = kernels.router_threshold(biased, top_k)
+    kth = torch.topk(biased, top_k, dim=-1).values[:, -1:]
     above = biased > kth
     tie = (biased == kth).to(torch.bfloat16)
     upper = torch.triu(torch.ones(biased.shape[1], biased.shape[1], dtype=torch.bfloat16, device=biased.device))
@@ -326,19 +331,14 @@ def _moe_branch(w: Magi2NeuronLayer, inp: Tensor, p: dict, mesh: dict, arch: Mag
     # routed experts: this rank's head over every row; u [rows, 2 * d]: the TP shard's two MoE heads
     rows = u.shape[0]
     total = rows * mesh_mod.SP
-    if MOE_A2A:
-        # an all-to-all sends each SP rank its head's columns of every member's rows: the gather's rows in its
-        # order, half its bytes, and no head selection after it
-        half = mesh_mod.SP // 2
-        send = u.view(rows, 2, 1, d).expand(rows, 2, half, d).permute(1, 2, 0, 3).reshape(total, d)
-        uh = _all_to_all(send, sp)
-    else:
-        ug = _all_gather(u, sp, mesh_mod.SP)  # [Lp, 2 * d]
-        # this rank's head is selected by a one-hot mask: dense element-wise work in place of an indexed copy
-        uh = (ug.view(total, 2, d) * p["head_slot_mask"]).sum(1)
+    # an all-to-all sends each SP rank its head's columns of every member's rows (SP ranks 0-3 take head 0, 4-7
+    # head 1)
+    half = mesh_mod.SP // 2
+    send = u.view(rows, 2, 1, d).expand(rows, 2, half, d).permute(1, 2, 0, 3).reshape(total, d)
+    uh = _all_to_all(send, sp)
     # this rank's expert quarter is selected by a mask and the top-k by a threshold on the biased scores (the k-th
     # largest): dense element-wise work in place of indexed copies (gather / scatter / index_select run as
-    # software-DGE DMAs)
+    # software-DGE DMAs). The device runs the fused router kernel, the host its torch form.
     if hasattr(w, "router_split"):
         aff = kernels.router(uh, w.router_split, w.router_bias, p["quarter_cols"], arch.top_k, arch.route_scale)
     else:
@@ -348,17 +348,11 @@ def _moe_branch(w: Magi2NeuronLayer, inp: Tensor, p: dict, mesh: dict, arch: Mag
         probs = probs * (arch.route_scale / probs.sum(-1, keepdim=True).clamp_min(1e-12))
         quarters = arch.num_experts // w.expert_gate_up.shape[0]
         aff = (probs.view(total, quarters, -1) * p["expert_quarter_mask"]).sum(1)
-    counts = (aff != 0).sum(0) if ROUTE_STATS else None
-    routed = kernels.routed_experts(uh, aff, w.expert_gate_up, w.expert_down, p["moe_gate_up_bias"],
-                                    p["moe_down_bias"], arch.top_k).to(torch.bfloat16)
-    if MOE_A2A:
-        # back: member j's rows of every rank's partial sums; the first half of the group holds head 0's quarters,
-        # the second head 1's
-        parts = _all_to_all(routed, sp).view(2, mesh_mod.SP // 2, rows, d).float().sum(1)
-        routed = parts.permute(1, 0, 2).reshape(rows, 2 * d).to(torch.bfloat16)
-    else:
-        routed = (routed.unsqueeze(1) * p["head_slot_mask"]).reshape(total, 2 * d)
-        routed = _reduce_scatter(routed, sp, mesh_mod.SP)  # [rows, 2 * d]
+    routed = kernels.routed_experts(uh, aff, w.expert_gate_up, w.expert_down).to(torch.bfloat16)
+    # back: member j's rows of every rank's partial sums; the first half of the group holds head 0's quarters, the
+    # second head 1's
+    parts = _all_to_all(routed, sp).view(2, mesh_mod.SP // 2, rows, d).float().sum(1)
+    routed = parts.permute(1, 0, 2).reshape(rows, 2 * d).to(torch.bfloat16)
     shared = _swiglu7(sgu).to(torch.bfloat16)
     f2 = mgu.shape[1] // NUM_MODALITY
     specific = torch.cat([_swiglu7(mgu[:, i * f2:(i + 1) * f2]) * chunk[i] for i in range(NUM_MODALITY)],
@@ -367,7 +361,7 @@ def _moe_branch(w: Magi2NeuronLayer, inp: Tensor, p: dict, mesh: dict, arch: Mag
         y = kernels.matmul_scatter(torch.cat([routed, shared, specific], dim=-1), w.moe_out)
     else:
         y = _reduce_scatter(routed @ w.merge + (shared @ w.shared_down + specific @ w.mod_down), tp, mesh_mod.TP)
-    return y if counts is None else (y, counts)
+    return y
 
 
 def layer_forward(w: Magi2NeuronLayer, s: Tensor, p: dict, mesh: dict, arch: Magi2Arch) -> Tensor:
@@ -378,11 +372,8 @@ def layer_forward(w: Magi2NeuronLayer, s: Tensor, p: dict, mesh: dict, arch: Mag
     s = _mhc_post(s, _attention_branch(w, inp, p, mesh), h_post, h_res)
     h_post, h_res, inp = _mhc_pre(s, getattr(w, "mhc_mlp", None), w.mhc_mlp_bias, p["own_masks"], n, getattr(w, "mhc_mlp_t", None))
     branch = _moe_branch(w, inp, p, mesh, arch) if w.moe else _dense_mlp_branch(w, inp, p, mesh)
-    counts = None
-    if isinstance(branch, tuple):
-        branch, counts = branch
     s = _mhc_post(s, branch, h_post, h_res)
-    return s.flatten(1) if counts is None else (s.flatten(1), counts)
+    return s.flatten(1)
 
 
 def embed_forward(x: Tensor, time_features: Tensor, text_rows: Tensor, masks: list[Tensor], video_w: Tensor,
@@ -505,7 +496,7 @@ def load_layer(ckpt: _Checkpoint, arch: Magi2Arch, layer: int, rank: int, device
     # the mHC projections: on the device, only the fused pre pass's split weights (the same bytes as the fp32)
     for name in ("mhc_attn", "mhc_mlp"):
         proj = ckpt.get(pre + name + ".proj.weight")
-        if str(device) != "cpu" and kernels.FUSED_MHC_PRE:
+        if str(device) != "cpu":
             put(name + "_t", kernels.split_mhc_weight(proj))
         else:
             put(name, proj)
@@ -516,7 +507,7 @@ def load_layer(ckpt: _Checkpoint, arch: Magi2Arch, layer: int, rank: int, device
     put("k_norm", ckpt.get(pre + "attention.k_norm.weight").view(m, -1))
     # FGCC (the MoE layers, on the device): the TP gather runs inside the matmul after it, the reduce-scatter
     # inside the one before it, each with one fused [K, N] weight
-    w.fgcc = m == 1 and kernels.FGCC and torch.device(device).type != "cpu"
+    w.fgcc = m == 1 and torch.device(device).type != "cpu"
     linear_g = _rows_of(ckpt, pre + "attention.linear_g.weight", m, [(H * t, H * (t + 1))])
     qkv = _rows_of(ckpt, pre + "attention.linear_qkv.weight", m, [(H * d * t, H * d * (t + 1)), (q0 + d * t, q0 + d * (t + 1)),
                                  (q0 + kv0 + d * t, q0 + kv0 + d * (t + 1))])
@@ -566,7 +557,7 @@ def load_layer(ckpt: _Checkpoint, arch: Magi2Arch, layer: int, rank: int, device
     local = E // 4
     router = ckpt.rows(pre + "mlp.moe_mlp.router.weight", head * E, (head + 1) * E)
     bias = ckpt.rows(pre + "mlp.moe_mlp.router.expert_bias", head * E, (head + 1) * E)
-    if torch.device(device).type != "cpu" and kernels.FUSED_ROUTER:
+    if torch.device(device).type != "cpu":
         put("router_split", kernels.split_router_weight(router))
     else:
         put("router", router)
@@ -626,16 +617,8 @@ class Magi2NeuronDiT(nn.Module):
         ckpt.close()
         logger.info("MAGI-2 DiT rank %d: %d layers loaded in %.1f s", self.rank, layers, time.time() - t0)
         local = self.arch.num_experts // 4
-        f = self.arch.expert_intermediate_size
-        bias = torch.zeros(local, 2, f, dtype=torch.bfloat16)
-        bias[:, 1] = 1.0
         s = self.mesh.sp_index
         self._constants = {
-            "moe_gate_up_bias": bias.to(device),
-            "moe_down_bias": torch.zeros(local, self.arch.split_merge_size // self.arch.moe_heads,
-                                         dtype=torch.bfloat16, device=device),
-            "head_slot_mask": torch.tensor([1.0 - s // 4, float(s // 4)], dtype=torch.bfloat16
-                                           ).view(1, 2, 1).to(device),
             "expert_quarter_mask": (torch.arange(4) == s % 4).float().view(1, 4, 1).to(device),
             "quarter_cols": (torch.arange(self.arch.num_experts) // local == s % 4).float().view(1, -1).to(device),
             # the SP gather's chunk order is rotated by half (mesh.sp_gather_order)
@@ -645,7 +628,6 @@ class Magi2NeuronDiT(nn.Module):
                         ).to(torch.int32).view(1, -1).to(device),
         }
         self._graphs = {}
-        self.route_counts = {}
 
     def _sp_rotated(self) -> bool:
         order = mesh_mod.sp_gather_order(self.mesh.tp_shard)
@@ -668,16 +650,16 @@ class Magi2NeuronDiT(nn.Module):
         self.final_video = ckpt.get("post_adapter.final_linear_video.weight").to(dev)
         self.final_audio = ckpt.get("post_adapter.final_linear_audio.weight").to(dev)
 
-    # graphs, one set per (Lp, valid)
+    # graphs, one set per Lp
 
-    def _graph(self, kind: str, total: int, valid: int):
+    def _graph(self, kind: str, total: int):
         from sglang_neuron.diffusion.compile_backend import compile_graph
 
-        key = (kind, total, valid)
+        key = (kind, total)
         graph = self._graphs.get(key)
         if graph is not None:
             return graph
-        consts = {"tp": self.mesh.tp_group, "sp": self.mesh.sp_group, "valid": valid}
+        consts = {"tp": self.mesh.tp_group, "sp": self.mesh.sp_group}
         arch, world = self.arch, self.mesh.world_group
         if kind == "layer":
             def fn(w, s, p):
@@ -704,8 +686,9 @@ class Magi2NeuronDiT(nn.Module):
     @torch.no_grad()
     def prepare_step_plan(self, text: Tensor, coords: Tensor, modality: Tensor, valid: int, **_) -> StepPlan:
         total = int(modality.shape[0])
-        if total % ROW_MULTIPLE:
-            raise ValueError(f"MAGI-2 on Neuron needs the rows padded to a multiple of {ROW_MULTIPLE}, got {total}")
+        if total % ROW_MULTIPLE or not 0 < valid - (total - _key_tail(total)) <= _key_tail(total):
+            raise ValueError(f"MAGI-2 on Neuron needs the {valid} valid rows padded by less than {ROW_MULTIPLE} to a "
+                             f"multiple of it, got {total}")
         dev, rank = self.device, self.rank
         modality = modality.cpu().long()
         coords = coords.cpu()
@@ -723,6 +706,8 @@ class Magi2NeuronDiT(nn.Module):
             "chunk_masks": masks(modality[cstart:cstart + chunk_rows]),
             "cos": cos.to(dev),
             "sin": sin.to(dev),
+            # the valid keys among the last _key_tail rows (the padding is at the end, shorter than that)
+            "tail_used": torch.tensor([valid - (total - _key_tail(total))], dtype=torch.int32).to(dev),
             **self._constants,
         }
         # text rows: the request's text embedding (each rank 1/64 of the columns), then this rank's rows of it
@@ -733,7 +718,7 @@ class Magi2NeuronDiT(nn.Module):
         bucket = -(-n_text // 128) * 128
         feats = torch.zeros(bucket, text.shape[1], dtype=torch.float32)
         feats[:n_text] = text.float().cpu()
-        emb = self._graph("text", bucket, 0)(feats.to(dev), self.text_w, self.text_b)
+        emb = self._graph("text", bucket)(feats.to(dev), self.text_w, self.text_b)
         ordinal = torch.cumsum(is_text.long(), 0) - 1
         # a row that is not text takes the zero row appended after the n_text embeddings
         own_text = torch.where(is_text[start:end], ordinal[start:end], torch.full((end - start,), n_text))
@@ -758,14 +743,11 @@ class Magi2NeuronDiT(nn.Module):
         p = plan.tensors
         x_own = x[plan.start:plan.end].float().to(dev)
         t_own = time_features[plan.start:plan.end].float().to(dev)
-        s = self._graph("embed", plan.total, 0)(x_own, t_own, plan.text_rows, p["own_masks"], self.video_w,
+        s = self._graph("embed", plan.total)(x_own, t_own, plan.text_rows, p["own_masks"], self.video_w,
                                                 self.video_b, self.audio_w, self.audio_b)
-        layer_graph = self._graph("layer", plan.total, plan.valid)
+        layer_graph = self._graph("layer", plan.total)
         for layer in self.layers:
             s = layer_graph(layer, s, p)
-            if isinstance(s, tuple):  # ROUTE_STATS: this rank's tokens a local expert
-                s, counts = s
-                self.route_counts.setdefault(layer.layer, []).append(counts.cpu())  # one entry a step
-        out = self._graph("post", plan.total, 0)(s, p["own_masks"], self.final_video, self.final_audio,
+        out = self._graph("post", plan.total)(s, p["own_masks"], self.final_video, self.final_audio,
                                                  plan.post_order)
         return out.to(x.device)
