@@ -2,7 +2,7 @@
 """SGLang Diffusion pipeline that serves MAGI-2 Base (sand-ai/MAGI-2) audio-video generation with the Neuron model.
 
 Requests are SGLang's MAGI-2 Base requests (``target`` resolution / aspect ratio / fps / duration, ``seed``,
-``num_inference_steps``, an optional first frame ``image_path``). One stage runs
+``num_inference_steps``, an optional first frame ``image_path``, references ``reference_groups``). One stage runs
 :meth:`NeuronMagi2Model.generate` on every rank in lockstep. Launch with ``--num-gpus 64 --tp-size 8
 --ulysses-degree 8`` on trn2.48xlarge (LNC 2): the DiT builds its own TP 8 x Ulysses 8 groups.
 """
@@ -56,20 +56,20 @@ class NeuronMagi2SamplingParams(Magi2BaseSamplingParams):
     def _validate(self) -> None:
         super()._validate()
         unsupported = []
-        # the model encodes references, but at 540p one reference image already takes rank 0 past its HBM
-        if self.reference_groups:
-            unsupported.append("reference_groups")
         if self.magi2_chunk_count != 1:
             unsupported.append("magi2_chunk_count")
         if int(self.num_outputs_per_prompt or 1) > 1:
             unsupported.append("num_outputs_per_prompt")
-        # the tensor-parallel BF16 path is not bit-identical to the reference ("exact"), and has no Cache-DiT
+        # the tensor-parallel BF16 path is not bit-identical to the reference ("exact")
         if getattr(self, "quality", None) == "exact":
             unsupported.append("quality='exact'")
-        if getattr(self, "enable_cache_dit", None):
-            unsupported.append("enable_cache_dit")
         if unsupported:
             raise ValueError(f"MAGI-2 on Neuron does not support: {', '.join(unsupported)}")
+        # Cache-DiT: SGLang's MAGI-2 Base presets (static step mask, TaylorSeer); raises on what it does not run
+        from sglang_neuron.diffusion.models.magi2.cache_dit import CacheDitSettings
+
+        CacheDitSettings.resolve(getattr(self, "enable_cache_dit", None), getattr(self, "cache_dit_params", None),
+                                 int(self.num_inference_steps or 16))
 
 
 def _local_model_path(model_path: str) -> str:
@@ -121,6 +121,11 @@ class NeuronMagi2Stage(PipelineStage):
         image = batch.condition_image if batch.condition_image is not None else batch.image_path
         if isinstance(image, (list, tuple)):
             image = image[0] if image else None
+        from sglang_neuron.diffusion.models.magi2.cache_dit import CacheDitSettings
+
+        cache_dit = CacheDitSettings.resolve(getattr(batch, "enable_cache_dit", None),
+                                             getattr(batch, "cache_dit_params", None), int(batch.num_inference_steps),
+                                             num_layers=len(self.model.dit.layers))
         frames, audio, metrics = self.model.generate(
             _prompt_of(batch),
             height=int(batch.height),
@@ -133,6 +138,7 @@ class NeuronMagi2Stage(PipelineStage):
             audio_shift=float(self.config.audio_shift),
             image=image,
             reference_groups=batch.reference_groups,
+            cache_dit=cache_dit,
         )
         if not self.model.is_output_rank:
             return OutputBatch(output=None, metrics=batch.metrics)

@@ -96,6 +96,11 @@ def _raise_together(error: BaseException | None, src: int = 0) -> None:
         raise RuntimeError(f"rank {src} failed: {meta[0]}")
 
 
+#: MAGI2_WARMUP's shapes: (width, height, frames, fps) of SGLang's MAGI-2 Base requests (the cookbook's 540p: 16:9,
+#: 10 s at 12.5 fps)
+WARMUP_SHAPES = {"540p": (896, 512, 125, 12.5)}
+
+
 class NeuronMagi2Model:
     """MAGI-2 Base (``sand-ai/MAGI-2``: ``base``, ``text_encoder``, ``turbo_vae``, ``ear_vae`` folders, and ``vae``
     for a first frame or visual references) on Neuron."""
@@ -109,16 +114,59 @@ class NeuronMagi2Model:
         t0 = time.perf_counter()
         self.dit = Magi2NeuronDiT(os.path.join(model_path, "base"), device)
         self.encoder = self.processor = self.turbo_vae = self.ear_vae = self._wan_encoder = None
+        self.front = self.text_encoder = self.condition_encoder = None
         self._text_cache: dict[str, torch.Tensor] = {}
+        on_device = torch.device(device).type != "cpu"
+        if on_device and os.environ.get("MAGI2_DEVICE_TEXT", "1") == "1":
+            from sglang_neuron.diffusion.models.magi2.text_encoder import NeuronTextEncoder
+
+            # the language model on every rank (TP 8 x PP 8); rank 0's host keeps the embedding and vision tower
+            self.text_encoder = NeuronTextEncoder(os.path.join(model_path, "text_encoder"), device, self.dit.mesh)
         if self.is_output_rank:
             self._load_host_components()
+        if on_device and os.environ.get("MAGI2_DEVICE_ENCODERS", "1") == "1":
+            from sglang_neuron.diffusion.models.magi2.encoders import NeuronConditionEncoder
+
+            # every rank (it builds the band groups): the Wan2.2 encoder on ranks 0-7, the EAR encoder on 8-15
+            self.condition_encoder = NeuronConditionEncoder(model_path, device)
         self.video_decoder = self.audio_decoder = None
-        if torch.device(device).type != "cpu":
+        if on_device:
             self.video_decoder = ShardedTurboDecoder(self.turbo_vae or self._load_turbo_vae(), self.dit.mesh, device)
             if self.is_output_rank:
                 self.audio_decoder = NeuronEarDecoder(self.ear_vae, device)
         dist.barrier()
         logger.info("MAGI-2 rank %d loaded in %.1f s", self.rank, time.perf_counter() - t0)
+        self._warmed: set = set()
+        if on_device:
+            self.warmup([s for s in os.environ.get("MAGI2_WARMUP", "540p").split(",") if s])
+
+    # inference_mode, as the server's requests run: a tensor made under no_grad carries the autograd dispatch keys,
+    # which Dynamo guards on, so a request would trace every graph again
+    @torch.inference_mode()
+    def warmup(self, names: list[str]) -> None:
+        """Compile and run every graph of a text-to-audio-video request of each named shape (WARMUP_SHAPES): the text
+        encoder, the DiT with Cache-DiT on (its graphs and the full layers both), the video and audio decoders; then
+        :func:`graphs.freeze`, so a request of another shape is refused instead of compiling while serving. The NEFF
+        cache keeps the graphs: a later start loads them and runs one request a shape. ``MAGI2_WARMUP`` lists the
+        shapes (``540p`` by default; empty: no warmup and no freeze)."""
+        if not names:
+            return
+        from sglang_neuron.diffusion.models.magi2 import graphs
+        from sglang_neuron.diffusion.models.magi2.cache_dit import CacheDitSettings
+
+        for name in names:
+            if name not in WARMUP_SHAPES:
+                raise ValueError(f"MAGI2_WARMUP: unknown shape {name!r} (known: {', '.join(WARMUP_SHAPES)})")
+            width, height, num_frames, fps = WARMUP_SHAPES[name]
+            t0 = time.perf_counter()
+            cache = CacheDitSettings.resolve(True, None, 16, num_layers=len(self.dit.layers))
+            self.generate("A warmup.", height=height, width=width, num_frames=num_frames, fps=fps, num_steps=16,
+                          seed=0, flow_shift=7.0, audio_shift=3.0, cache_dit=cache)
+            self._text_cache.clear()
+            self._warmed.add((height, width, num_frames, float(fps)))
+            logger.info("MAGI-2 warmup %s (%dx%d, %d frames at %g fps) in %.1f s", name, width, height, num_frames, fps,
+                        time.perf_counter() - t0)
+        graphs.freeze()
 
     def _load_host_components(self) -> None:
         from pathlib import Path
@@ -132,9 +180,14 @@ class NeuronMagi2Model:
         from transformers import AutoProcessor, Qwen3_5Model
 
         text_path = os.path.join(self.model_path, "text_encoder")
-        model = Qwen3_5Model.from_pretrained(text_path, dtype=torch.bfloat16, attn_implementation="sdpa",
-                                             local_files_only=True)
-        self.encoder = _Magi2BaseTextEncoder(model).eval().requires_grad_(False)
+        if self.text_encoder is not None:
+            from sglang_neuron.diffusion.models.magi2.text_encoder import load_host_front
+
+            self.front = load_host_front(text_path)
+        else:
+            model = Qwen3_5Model.from_pretrained(text_path, dtype=torch.bfloat16, attn_implementation="sdpa",
+                                                 local_files_only=True)
+            self.encoder = _Magi2BaseTextEncoder(model).eval().requires_grad_(False)
         self.processor = AutoProcessor.from_pretrained(text_path, local_files_only=True)
         self.turbo_vae = self._load_turbo_vae()
         self.ear_vae = Magi2EarLoader.load_vae(Path(self.model_path) / "ear_vae").eval()
@@ -172,6 +225,8 @@ class NeuronMagi2Model:
         "audio_parents": [...]}`` (host fp32). Rank 0 encodes on the host and broadcasts."""
         if image is None and not groups:
             return {}
+        if self.condition_encoder is not None:
+            return self.condition_encoder.encode(image, groups, width=width, height=height)
         conditions = None
         if self.is_output_rank:
             from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import base_media
@@ -208,6 +263,42 @@ class NeuronMagi2Model:
         cached = None if groups else self._text_cache.get(prompt)
         if cached is not None:
             return cached
+        if self.text_encoder is not None:
+            features = self._encode_text_device(prompt, groups)
+        else:
+            features = self._encode_text_host(prompt, groups)
+        if not groups:
+            if len(self._text_cache) >= _TEXT_CACHE_SIZE:
+                self._text_cache.pop(next(iter(self._text_cache)))
+            self._text_cache[prompt] = features
+        return features
+
+    def _encode_text_device(self, prompt: str, groups) -> torch.Tensor:
+        """Rank 0's host: the embeddings (with the references' vision features) and the M-RoPE positions; every rank:
+        the language model, which leaves the features on every rank."""
+        inputs = None
+        if self.is_output_rank:
+            from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_encoding import (
+                _prompt_inputs,
+            )
+            from sglang_neuron.diffusion.models.magi2.text_encoder import prepare_inputs
+
+            try:
+                raw, start = _prompt_inputs(self.processor, prompt, list(groups))
+                with _host_threads():
+                    embeds, positions = prepare_inputs(self.front, raw)
+                inputs = (embeds.to(torch.bfloat16).contiguous(), positions.contiguous(), start)
+            except Exception as error:  # every rank raises it (the others wait in the broadcast)
+                inputs = error
+        inputs = _broadcast_object(inputs)
+        embeds, positions, start = inputs
+        hidden = self.text_encoder.encode(embeds, positions)
+        features = hidden[start:].to(torch.bfloat16).contiguous()
+        _raise_together(None if torch.isfinite(features).all() else
+                        ValueError("MAGI-2 received nonfinite Qwen features"))
+        return features
+
+    def _encode_text_host(self, prompt: str, groups) -> torch.Tensor:
         features = None
         if self.is_output_rank:
             from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_encoding import (
@@ -223,16 +314,12 @@ class NeuronMagi2Model:
                     raise ValueError("MAGI-2 received nonfinite Qwen features")
             except Exception as error:  # every rank raises it (the others wait in the broadcast)
                 features = error
-        features = _broadcast_tensor(features)
-        if not groups:
-            if len(self._text_cache) >= _TEXT_CACHE_SIZE:
-                self._text_cache.pop(next(iter(self._text_cache)))
-            self._text_cache[prompt] = features
-        return features
+        return _broadcast_tensor(features)
 
     @torch.no_grad()
     def _denoise(self, text: torch.Tensor, conditions: dict, *, height: int, width: int, num_frames: int, fps: float,
-                 steps: int, seed: int, flow_shift: float, audio_shift: float, step_seconds: list[float]):
+                 steps: int, seed: int, flow_shift: float, audio_shift: float, step_seconds: list[float],
+                 cache_dit=None):
         """SGLang's MAGI-2 Base sampling (Magi2BasePreparationStage + Magi2BaseDenoisingStage, the references
         grouped with their modality as its default quality does) with the Neuron DiT: (video latent [C, T, H, W],
         audio latent [A, C]) fp32."""
@@ -279,6 +366,10 @@ class NeuronMagi2Model:
         coords = _coordinates(tuple(grid), audio_len, text_len, pad, torch.device("cpu"), refs, fps=fps,
                               seconds=seconds, group_by_modality=bool(refs))
         total = valid + pad
+        if total > self.dit.max_rows:
+            raise ValueError(f"MAGI-2 on Neuron: this request is {total} rows (video, audio, text and references), "
+                             f"more than the {self.dit.max_rows} that fit with "
+                             f"{'FP8' if self.dit.fp8 else 'BF16'} experts")
         text = F.pad(text, (0, 0, 0, pad))
         x = torch.zeros(total, arch.audio_in_channels)
         modality = torch.full((total,), MAGI2_MODALITY_TEXT, dtype=torch.long)
@@ -299,18 +390,28 @@ class NeuronMagi2Model:
         times = torch.stack((scheduler.video[:-1], scheduler.audio[:-1], torch.zeros(steps)), dim=1)
         features = sinusoidal_embedding_1d(arch.time_channel_dim, times * 1000.0)
         plan = self.dit.prepare_step_plan(text, coords, modality, valid)
-        for i in range(steps):
-            t0 = time.perf_counter()
-            x[:v, :channels] = video.flatten(1).T
-            x[audio_start:audio_end] = audio
-            time_features = features[i].index_select(0, time_ids)
-            time_features[valid:] = 0
-            velocity = self.dit(x, time_features=time_features, step_plan=plan)
-            video, audio = scheduler.step(i, video, audio, velocity[:v, :channels].T.reshape_as(video),
-                                          velocity[audio_start:audio_end])
-            if first_frame is not None:
-                video[:, :1] = first_frame
-            step_seconds.append(time.perf_counter() - t0)
+        cache = None
+        if cache_dit is not None:
+            from sglang_neuron.diffusion.models.magi2.cache_dit import Magi2NeuronCacheDiT
+
+            cache = Magi2NeuronCacheDiT(cache_dit, self.device)
+            cache.begin(steps)
+        try:
+            for i in range(steps):
+                t0 = time.perf_counter()
+                x[:v, :channels] = video.flatten(1).T
+                x[audio_start:audio_end] = audio
+                time_features = features[i].index_select(0, time_ids)
+                time_features[valid:] = 0
+                velocity = self.dit(x, time_features=time_features, step_plan=plan, cache_dit=cache)
+                video, audio = scheduler.step(i, video, audio, velocity[:v, :channels].T.reshape_as(video),
+                                              velocity[audio_start:audio_end])
+                if first_frame is not None:
+                    video[:, :1] = first_frame
+                step_seconds.append(time.perf_counter() - t0)
+        finally:
+            if cache is not None:
+                cache.end()
         return video, audio
 
     @torch.no_grad()
@@ -350,9 +451,16 @@ class NeuronMagi2Model:
 
     @torch.no_grad()
     def generate(self, prompt: str, *, height: int, width: int, num_frames: int, fps: float, num_steps: int,
-                 seed: int, flow_shift: float, audio_shift: float, image=None, reference_groups=None):
+                 seed: int, flow_shift: float, audio_shift: float, image=None, reference_groups=None, cache_dit=None):
         """``image``: the first frame (a path or an image), ``reference_groups``: SGLang's MAGI-2 reference
-        groups (rank 0 parses and checks them, probing the files)."""
+        groups (rank 0 parses and checks them, probing the files); ``cache_dit``: a ``cache_dit.CacheDitSettings`` or
+        None."""
+        from sglang_neuron.diffusion.models.magi2 import graphs
+
+        if graphs.frozen() and (height, width, num_frames, float(fps)) not in self._warmed:
+            warmed = ", ".join(f"{w}x{h} {n} frames at {f:g} fps" for h, w, n, f in sorted(self._warmed))
+            raise ValueError(f"MAGI-2 on Neuron: {width}x{height}, {num_frames} frames at {fps:g} fps was not "
+                             f"warmed up (this server serves {warmed}; MAGI2_WARMUP sets the shapes)")
         metrics = {"denoise_step_seconds": []}
         t0 = time.perf_counter()
         groups = []
@@ -373,7 +481,7 @@ class NeuronMagi2Model:
         t1 = time.perf_counter()
         video, audio = self._denoise(text, conditions, height=height, width=width, num_frames=num_frames, fps=fps,
                                      steps=num_steps, seed=seed, flow_shift=flow_shift, audio_shift=audio_shift,
-                                     step_seconds=metrics["denoise_step_seconds"])
+                                     step_seconds=metrics["denoise_step_seconds"], cache_dit=cache_dit)
         t2 = time.perf_counter()
         error = None
         try:

@@ -229,6 +229,7 @@ class Magi2NeuronLayer(nn.Module):
         self.m = NUM_MODALITY if layer in arch.mm_layers else 1
         self.moe = layer in arch.moe_layers
         self.fgcc = False
+        self.fp8 = False
 
     def add(self, name: str, tensor: Tensor) -> None:
         self.register_buffer(name, tensor, persistent=False)
@@ -270,6 +271,17 @@ def _attention_branch(w: Magi2NeuronLayer, inp: Tensor, p: dict, mesh: dict) -> 
         return kernels.matmul_scatter(o, w.proj)
     y = _masked_cat(o, chunk, m) @ w.proj
     return _reduce_scatter(y, tp, mesh_mod.TP)
+
+
+#: the longest padded sequences measured to run (rows): BF16 runs 540p (one reference image at 540p, 62464 rows, takes
+#: rank 0 past its HBM); FP8 experts (5.4 GB a rank freed) run 540p with one reference image. Longer sequences wait
+#: on the attention: nkilib's attention_cte unrolls every query and key tile, so its code grows with the square of
+#: the rows (720p, ~229k rows: in 16384-row query chunks it compiles, but a layer graph's PE code alone is 284 MB
+#: and the graphs no longer load beside the weights)
+#: the text embedding graph's rows: every prompt up to them (the longest a 540p sequence takes) shares one graph
+TEXT_ROWS = 1024
+MAX_ROWS_BF16 = 58368
+MAX_ROWS_FP8 = 62464
 
 
 def _key_tail(total: int) -> int:
@@ -348,7 +360,8 @@ def _moe_branch(w: Magi2NeuronLayer, inp: Tensor, p: dict, mesh: dict, arch: Mag
         probs = probs * (arch.route_scale / probs.sum(-1, keepdim=True).clamp_min(1e-12))
         quarters = arch.num_experts // w.expert_gate_up.shape[0]
         aff = (probs.view(total, quarters, -1) * p["expert_quarter_mask"]).sum(1)
-    routed = kernels.routed_experts(uh, aff, w.expert_gate_up, w.expert_down).to(torch.bfloat16)
+    scales = (w.expert_gate_up_scale, w.expert_down_scale) if w.fp8 else (None, None)
+    routed = kernels.routed_experts(uh, aff, w.expert_gate_up, w.expert_down, *scales).to(torch.bfloat16)
     # back: member j's rows of every rank's partial sums; the first half of the group holds head 0's quarters, the
     # second head 1's
     parts = _all_to_all(routed, sp).view(2, mesh_mod.SP // 2, rows, d).float().sum(1)
@@ -455,6 +468,9 @@ class _Checkpoint:
 
     def get(self, name: str) -> Tensor:
         return self._file(name).get_tensor(name)
+
+    def has(self, name: str) -> bool:
+        return name in self.index
 
     def rows(self, name: str, start: int, end: int) -> Tensor:
         return self._file(name).get_slice(name)[start:end]
@@ -569,10 +585,17 @@ def load_layer(ckpt: _Checkpoint, arch: Magi2Arch, layer: int, rank: int, device
         return ckpt.rows(name, first, first + local)
 
     gate_up = experts(pre + "mlp.moe_mlp.W_gate_up")  # [e, 2f, d] gate rows, then up
-    put("expert_gate_up", gate_up.view(local, 2, f, -1).permute(0, 3, 1, 2))  # [e, d, 2, f]
-    del gate_up
     down = experts(pre + "mlp.moe_mlp.W_down")  # [e, d, f]
-    put("expert_down", down.transpose(1, 2))  # [e, f, d]
+    gate_up, down = gate_up.view(local, 2, f, -1).permute(0, 3, 1, 2), down.transpose(1, 2)  # [e, d, 2, f], [e, f, d]
+    w.fp8 = ckpt.has(pre + "mlp.moe_mlp.W_gate_up.scale")
+    if w.fp8:
+        # an FP8 checkpoint (convert_fp8.py): the bits as uint8 (the kernel reads them as Trn2's e4m3)
+        gu_s = experts(pre + "mlp.moe_mlp.W_gate_up.scale").view(local, 2, f)
+        put("expert_gate_up_scale", gu_s if str(device) == "cpu" else kernels.kernel_scale_layout(gu_s))
+        put("expert_down_scale", experts(pre + "mlp.moe_mlp.W_down.scale"))  # [e, d]
+        gate_up, down = gate_up.contiguous().view(torch.uint8), down.contiguous().view(torch.uint8)
+    put("expert_gate_up", gate_up)
+    put("expert_down", down)
     return w
 
 
@@ -613,6 +636,9 @@ class Magi2NeuronDiT(nn.Module):
         t0 = time.time()
         ckpt = _Checkpoint(path)
         self.layers = nn.ModuleList([load_layer(ckpt, self.arch, i, self.rank, device) for i in range(layers)])
+        #: the longest sequence that fits a rank's HBM (measured): FP8 experts leave room for 720p and references
+        self.fp8 = any(w.fp8 for w in self.layers)
+        self.max_rows = MAX_ROWS_FP8 if self.fp8 else MAX_ROWS_BF16
         self._load_adapters(ckpt)
         ckpt.close()
         logger.info("MAGI-2 DiT rank %d: %d layers loaded in %.1f s", self.rank, layers, time.time() - t0)
@@ -653,7 +679,7 @@ class Magi2NeuronDiT(nn.Module):
     # graphs, one set per Lp
 
     def _graph(self, kind: str, total: int):
-        from sglang_neuron.diffusion.compile_backend import compile_graph
+        from sglang_neuron.diffusion.models.magi2.graphs import compile_graph
 
         key = (kind, total)
         graph = self._graphs.get(key)
@@ -678,7 +704,7 @@ class Magi2NeuronDiT(nn.Module):
 
         # the layer graph: one per layer kind (dense one-weight-a-modality, MoE), shared by its layers
         torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
-        graph = self._graphs[key] = compile_graph(fn, COMPILER_ARGS)
+        graph = self._graphs[key] = compile_graph(fn, COMPILER_ARGS, f"DiT {kind} graph for {total} rows")
         return graph
 
     # per request
@@ -715,7 +741,7 @@ class Magi2NeuronDiT(nn.Module):
         n_text = int(is_text.sum())
         if text.shape[0] != n_text:
             raise ValueError(f"{text.shape[0]} text feature rows for {n_text} text rows")
-        bucket = -(-n_text // 128) * 128
+        bucket = max(TEXT_ROWS, -(-n_text // 128) * 128)  # one graph for every prompt up to TEXT_ROWS
         feats = torch.zeros(bucket, text.shape[1], dtype=torch.float32)
         feats[:n_text] = text.float().cpu()
         emb = self._graph("text", bucket)(feats.to(dev), self.text_w, self.text_b)
@@ -734,7 +760,8 @@ class Magi2NeuronDiT(nn.Module):
                         post_order=position.to(dev))
 
     @torch.no_grad()
-    def forward(self, x: Tensor, *args, time_features: Tensor = None, step_plan: StepPlan = None, **kwargs):
+    def forward(self, x: Tensor, *args, time_features: Tensor = None, step_plan: StepPlan = None, cache_dit=None,
+                **kwargs):
         if step_plan is None:
             # SGLang's plain call: forward(x, text, coords, modality, time_features, valid)
             text, coords, modality, time_features, valid = args
@@ -746,8 +773,11 @@ class Magi2NeuronDiT(nn.Module):
         s = self._graph("embed", plan.total)(x_own, t_own, plan.text_rows, p["own_masks"], self.video_w,
                                                 self.video_b, self.audio_w, self.audio_b)
         layer_graph = self._graph("layer", plan.total)
-        for layer in self.layers:
-            s = layer_graph(layer, s, p)
+        if cache_dit is None:
+            for layer in self.layers:
+                s = layer_graph(layer, s, p)
+        else:  # Cache-DiT: the first Fn / last Bn layers every step, the middle ones on the computed steps only
+            s = cache_dit.run_layers(self.layers, lambda w, s: layer_graph(w, s, p), s, p["own_masks"])
         out = self._graph("post", plan.total)(s, p["own_masks"], self.final_video, self.final_audio,
                                                  plan.post_order)
         return out.to(x.device)

@@ -170,7 +170,7 @@ class ShardedTurboDecoder:
         key = (first, padded, block_h)
         graph = self._graphs.get(key)
         if graph is None:
-            from sglang_neuron.diffusion.compile_backend import compile_graph
+            from sglang_neuron.diffusion.models.magi2.graphs import compile_graph
 
             if self.decoder is None:
                 self.decoder = self.vae.decoder.to(self.device)
@@ -184,7 +184,7 @@ class ShardedTurboDecoder:
                 # the probe lets a rank that does not read the frames retire the launch
                 return _all_gather(out.contiguous(), world, mesh_mod.WORLD), out.reshape(-1)[:1].float()
 
-            graph = self._graphs[key] = compile_graph(fn, VAE_COMPILER_ARGS)
+            graph = self._graphs[key] = compile_graph(fn, VAE_COMPILER_ARGS, f"video decoder graph {key}")
         return graph
 
     def _block(self, z: Tensor) -> Tensor:

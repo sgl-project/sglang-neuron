@@ -15,8 +15,10 @@ The model runs 8-way tensor parallel (TP8) x 8-way Ulysses sequence parallel (SP
 One SGLang stage (`NeuronMagi2Stage`) runs the whole request on every rank in lockstep
 (`NeuronMagi2Model.generate`):
 
-- the first frame, encoded on rank 0's host by the Wan2.2 VAE encoder as SGLang's `Magi2BaseReferenceStage` does;
-- the Qwen3.5 text encoder on the host (an encoded prompt is cached, so a repeated prompt skips it);
+- the first frame and the references, encoded on the device by the Wan2.2 VAE encoder (images, videos) and the EAR
+  VAE encoder (audios), as SGLang's `Magi2BaseReferenceStage` does (`encoders.py`);
+- the Qwen3.5-27B text encoder on the device, TP8 x PP8 over the DiT's groups (`text_encoder.py`; the vision tower and
+  the embedding stay on rank 0's host); an encoded prompt is cached, so a repeated prompt skips it;
 - the denoise loop: one compiled graph per layer kind and sequence length. The rows (video, audio, references, text)
   are split over the 64 ranks, 912 a rank at 540p; the first frame and the references are clean rows;
 - the TurboVAE video decode, spatially sharded over the same 64 ranks (an 8 x 8 grid of blocks, a one-pixel halo
@@ -64,18 +66,42 @@ hf download sand-ai/MAGI-2 --include "base/*" "text_encoder/*" "turbo_vae/*" "ea
   --local-dir /work/models/MAGI-2
 ```
 
+### FP8 experts
+
+The routed experts are 13.5 of a rank's 18 GiB of weights. Converted to FP8 once, offline, they take half (a rank's
+tensors 18.26 → 12.84 GB), which is what makes room for references:
+
+```bash
+python -m sglang_neuron.diffusion.models.magi2.convert_fp8 /work/models/MAGI-2 /work/models/MAGI-2-FP8 --workers 8
+```
+
+The FP8 directory holds `base/` with each MoE layer's `W_gate_up` / `W_down` in e4m3 (at most 240, Trn2's e4m3) and an
+fp32 scale per output channel, and links every other file to the original (7 minutes, 464 GB written). Serve it with
+`--model-path /work/models/MAGI-2-FP8`; the loader reads the scales, nothing converts at load. The FP8 weights
+multiply BF16 rows (weight-only): the experts run at the BF16 rate, the step time is the BF16 one.
+
 ## Serving
 
 ```bash
 export NEURON_LOGICAL_NC_CONFIG=2 NEURON_RT_MAP_HBM=1
-sglang serve --model-path /work/models/MAGI-2 --num-gpus 64 --tp-size 8 --ulysses-degree 8 \
+sglang serve --model-path /work/models/MAGI-2-FP8 --num-gpus 64 --tp-size 8 --ulysses-degree 8 \
   --warmup-mode off --host 127.0.0.1 --port 30000
 ```
 
 The DiT builds its own TP8 x SP8 groups (any other `--tp-size` / `--ulysses-degree` is refused). `--warmup-mode off`:
-SGLang's server warmup request is another resolution (832 x 464), and a server holds the graphs of one resolution
-(below). With `--warmup-mode off`, the server compiles nothing at load: the first request compiles every graph into
-the NEFF cache, and later servers read it.
+SGLang's server warmup request is another resolution (832 x 464); the model warms itself up instead.
+
+**Warmup.** Before the server takes requests, the model runs one text-to-audio-video request of each shape in
+`MAGI2_WARMUP` (default `540p`: 896 x 512, 125 frames at 12.5 fps), with Cache-DiT on, so every graph of that shape
+is compiled and loaded: the text encoder's, the DiT's (its full layers and Cache-DiT's), the video and audio
+decoders'. Then the server is frozen: a request that needs a graph the warmup did not build is refused with a message
+naming it, instead of compiling for minutes while it serves. The NEFF cache keeps the graphs: the first start compiles
+them (17.5 minutes), a later start loads them (6.3 minutes: 1.4 minutes of weights, then a 4.9-minute warmup).
+
+The warmed graphs serve every text prompt that fits them: up to 1024 tokens into the text encoder, and up to about 590
+text rows in the DiT's 540p bucket (58368 rows, the 57775 of the video and audio included; the text's padding keys are
+masked by a runtime input). `MAGI2_WARMUP=` (empty) disables the warmup and the freeze: every graph then compiles on the
+first request that needs it, which is what requests with references take today (below).
 
 A request is SGLang's MAGI-2 Base request, for example the cookbook's 540p clip:
 
@@ -98,10 +124,25 @@ curl -sS http://127.0.0.1:30000/v1/videos -H 'Content-Type: application/json' -d
 }'
 ```
 
+References (`reference_groups`, SGLang's MAGI-2 Base field: images, videos with an optional audio track, standalone
+audios) are encoded on the device and join the sequence as clean rows. A request runs when its rows (video, audio, text
+and references) fit: 58368 with BF16 experts (540p, no reference), 62464 with FP8 (540p and one reference image of up
+to 1 megapixel). The warmup builds text-to-audio-video graphs only, so a warmed server refuses references; serve them
+with `MAGI2_WARMUP=`:
+
+```bash
+curl -sS http://127.0.0.1:30000/v1/videos -H 'Content-Type: application/json' -d '{
+  "prompt": "A ferry crosses a quiet harbor. Waves lap against the hull.",
+  "reference_groups": [{"image_path": "/data/reference.png"}],
+  "target": {"resolution": "540p", "aspect_ratio": "16:9", "fps": 12.5, "duration_seconds": 10},
+  "seed": 42, "num_inference_steps": 16, "guidance_scale": 1
+}'
+```
+
 ## Performance
 
 The [SGLang cookbook](https://docs.sglang.io/cookbook/diffusion/SandAI/MAGI-2)'s 540p workload: the prompt above,
-896 x 512, 12.5 fps, 125 frames (10 s), 16 steps, seed 42, Cache-DiT off; the second identical request after loading.
+896 x 512, 12.5 fps, 125 frames (10 s), 16 steps, seed 42, Cache-DiT off; a request after loading.
 
 | Platform | Precision | Time | DiT step |
 | --- | --- | --- | --- |
@@ -110,7 +151,17 @@ The [SGLang cookbook](https://docs.sglang.io/cookbook/diffusion/SandAI/MAGI-2)'s
 
 That is 80% of 8 x H200's speed. Of the 42.5 s, the denoise loop is 40.6 s, the video decode 1.7 s and the audio
 decode 0.2 s. Two identical requests give byte-identical MP4s. With the first frame above, the same request takes
-43.84 s (encoding the frame: 2.1 s).
+43.84 s (encoding the frame: 2.1 s). With FP8 experts the workload takes 42.43 s (2.53 s a step); on a warmed-up FP8
+server, 43.1-43.4 s at the client for any prompt that fits the graphs (a ~300-word prompt included), with no compile.
+
+| FP8 experts | Time | of which |
+| --- | --- | --- |
+| text only, Cache-DiT on (`enable_cache_dit`) | **31.29 s** (31.9-32.0 s at the client) | 1.36x; PSNR 35.06 dB against Cache-DiT off |
+| one reference image | 47.75 s | text encoding 1.06 s, reference encoding 0.69 s, denoise 44.11 s (2.753 s a step over 62464 rows) |
+
+Cache-DiT is SGLang's per-request `enable_cache_dit` with the `magi2_base_16step` preset: steps 8, 10, 11, 13 and 14
+reuse the middle layers (the first and last 2 layers always run) through a second-order TaylorSeer estimate. With the
+encoders on the host, the reference request took 63.3 s (text encoding 14.2 s, reference encoding 3.1 s).
 
 The DiT's error against MAGI-2's released inference code run in FP32 on the CPU is that of the released code's own
 BF16 run, on a 1024-row sequence (441 valid rows of text, video and audio):
@@ -124,22 +175,26 @@ BF16 run, on a 1024-row sequence (441 valid rows of text, video and audio):
 
 ## What is refused
 
-- references (`reference_groups`): the model encodes them (`NeuronMagi2Model`), but at 540p one reference image
-  already takes rank 0 past its HBM;
+- a request of more rows than fit (above): with BF16 experts, any reference at 540p;
 - more than one chunk (`magi2_chunk_count`) or one output per prompt;
-- `quality="exact"` (the TP8 BF16 path is not bit-identical to the reference) and `enable_cache_dit`;
+- `quality="exact"` (the TP8 BF16 path is not bit-identical to the reference);
+- on a warmed-up server, a request needing a graph the warmup did not build: another resolution, a prompt past the
+  budget above, references;
 - a launch other than 64 ranks at `--tp-size 8 --ulysses-degree 8`, CFG parallel, DP or ring attention.
 
 ## Limitations
 
-- BF16 only; no FP8 and no Cache-DiT yet.
-- Validated at 540p (896 x 512, 12.5 fps). Other resolutions compile their own graphs on their first request; the
+- FP8 is weight-only (FP8 rows on the PE's double-row mode measured 1.5% faster at 1.5x the error: the expert kernel
+  is bound by its gathers and scatter-adds).
+- 720p does not compile yet: nkilib's `attention_cte` unrolls every query and key tile, and at ~229k rows a rank's
+  attention neither traces in 30 minutes nor fits as code.
+- Validated at 540p (896 x 512, 12.5 fps). Other resolutions need `MAGI2_WARMUP=` and compile on their first request; the
   video decode takes any latent size (one the 8 x 8 grid does not divide is padded and the padding zeroed before every
   halo exchange: 832 x 464 decodes within one 8-bit level of the host decode).
 - A server holds the graphs of one resolution: a request at a second resolution loads a second set beside the first,
   and the device runs out of memory (`Failed to allocate resource`). Restart the server to change resolution.
-- The text encoder and the first-frame encoder run on rank 0's host: a new prompt costs about 8 s of Qwen3.5 (a
-  repeated prompt is cached).
+- The warmup covers text-to-audio-video only; the graphs for references (one image count and size per graph) are
+  built on demand.
 
 <details><summary>中文</summary>
 
@@ -153,8 +208,8 @@ BF16 run, on a 1024-row sequence (441 valid rows of text, video and audio):
 
 一个 SGLang stage（`NeuronMagi2Stage`）在所有 rank 上同步跑完整个请求：
 
-- 首帧在 rank 0 的 host 上用 Wan2.2 VAE encoder 编码，做法同 SGLang 的 `Magi2BaseReferenceStage`；
-- host 上的 Qwen3.5 文本编码（同 prompt 有缓存）；
+- 首帧和参考输入在设备上编码：图片 / 视频用 Wan2.2 VAE encoder，音频用 EAR VAE encoder，做法同 SGLang 的 `Magi2BaseReferenceStage`（`encoders.py`）；
+- Qwen3.5-27B 文本编码在设备上，沿用 DiT 的通信组做 TP8 × PP8（`text_encoder.py`；vision tower 和 embedding 留在 rank 0 的 host），同 prompt 有缓存；
 - 去噪循环：按层类型和序列长度各编一张图，行（视频、音频、参考、文本）切到 64 个 rank 上（540p 每 rank 912 行），首帧和参考是干净行；
 - TurboVAE 视频解码在同样 64 个 rank 上按 8×8 空间网格切分（每个 3×3 卷积前交换 1 像素 halo），与 host 解码结果在设备浮点舍入范围内一致；
 - EAR 音频 VAE 在 rank 0 上解码（转置卷积改写为 polyphase 卷积）。
@@ -172,16 +227,27 @@ DiT 是 BF16 + FP32 累加，热点全是 NKI kernel：
 
 需要带 MAGI-2 Base 的 SGLang：[sgl-project/sglang#62561](https://github.com/sgl-project/sglang/pull/62561)，在 `0cf5f4c3` 验证（checkout 方法见上文 Setup）。checkpoint 需要 `base`、`text_encoder`、`turbo_vae`、`ear_vae`、`vae` 五个目录（`vae` 是首帧用的 Wan2.2 encoder）。
 
-使用 `--warmup-mode off` 时，server 加载阶段不编译任何图：第一个请求把所有图编译进 NEFF cache，之后启动的 server 直接读取。首帧通过请求的 `input_reference` 传（server 上的路径或 URL）。
+`--warmup-mode off`：SGLang 自带的 warmup 请求是另一种分辨率（832×464），改由模型自己 warmup。
+
+**Warmup**：server 接请求前，按 `MAGI2_WARMUP`（默认 `540p`：896×512、125 帧、12.5 fps）里的每种形状、开着 Cache-DiT 跑一个文生音视频请求，把这种形状的所有图（文本编码、DiT 全层和 Cache-DiT、视频和音频解码）都编译并加载好，然后冻结：之后需要 warmup 没建过的图的请求会被拒绝并给出图名，不会在服务中途编译几分钟。图存在 NEFF cache：首次启动编译 17.5 分钟，之后启动直接加载 6.3 分钟（权重 1.4 分钟 + warmup 4.9 分钟）。
+
+warmup 出的图覆盖所有放得下的文本 prompt：文本编码最多 1024 token，DiT 的 540p bucket（58368 行，其中视频 + 音频 57775 行）里文本最多约 590 行（文本的 padding key 由运行时输入屏蔽）。`MAGI2_WARMUP=`（空）关闭 warmup 和冻结，所有图在首个需要的请求时编译；带参考输入的请求目前就这样跑（见下）。首帧通过请求的 `input_reference` 传（server 上的路径或 URL）。
+
+FP8 专家：路由专家占每 rank 18 GiB 权重中的 13.5 GiB。离线转换一次（`python -m sglang_neuron.diffusion.models.magi2.convert_fp8 <MAGI-2> <MAGI-2-FP8>`，7 分钟，写 464 GB）：`base/` 里每个 MoE 层的 `W_gate_up` / `W_down` 为 e4m3（≤240，即 Trn2 的 e4m3）加逐输出通道 fp32 scale，其余文件链接到原目录；`--model-path` 指向 FP8 目录即可，加载时不做转换。每 rank tensors 18.26 → 12.84 GB。weight-only：FP8 权重直接乘 BF16 行，步时与 BF16 相同。
+
+参考输入（`reference_groups`，SGLang MAGI-2 Base 的字段：图片、可带音轨的视频、独立音频）在设备上编码，作为干净行加入序列。请求的总行数（视频、音频、文本、参考）不超过上限才运行：BF16 专家 58368（540p 无参考），FP8 62464（540p 加一张不超过 100 万像素的参考图）。warmup 只建文生音视频的图，warmup 过的 server 拒绝参考输入，要用 `MAGI2_WARMUP=` 启动。
 
 ## 性能
 
-SGLang cookbook 的 540p 负载（上面的 prompt，896×512，12.5 fps，125 帧 / 10 秒，16 步，seed 42，Cache-DiT 关，加载后第二个相同请求）：
+SGLang cookbook 的 540p 负载（上面的 prompt，896×512，12.5 fps，125 帧 / 10 秒，16 步，seed 42，Cache-DiT 关，加载后的请求）：
 
 - 8×H200 BF16：34.12 s；
 - trn2.48xlarge 本插件 BF16：**42.51 s**（server 上 MAGI-2 stage 的时间；客户端 43.0 s），每步 2.53 s，即 8×H200 的 80%。其中去噪 40.6 s、视频解码 1.7 s、音频解码 0.2 s。
 - 两个相同请求输出的 MP4 逐字节相同。
 - 带首帧的同一请求 43.84 s（首帧编码 2.1 s）。
+- FP8 专家：42.43 s（每步 2.53 s）；warmup 过的 FP8 server 上，任何放得下的 prompt（包括约 300 词的长 prompt）客户端 43.1–43.4 s，不编译。
+- FP8 + Cache-DiT（请求的 `enable_cache_dit`，`magi2_base_16step` preset：第 8、10、11、13、14 步中间层复用二阶 TaylorSeer 估计，首尾各 2 层每步都跑）：**31.29 s**（客户端 31.9–32.0 s），1.36×，与关 Cache-DiT 的 PSNR 35.06 dB。
+- FP8 + 一张参考图：47.75 s（文本编码 1.06 s、参考编码 0.69 s、去噪 44.11 s，62464 行每步 2.753 s）；encoder 在 host 上时是 63.3 s（文本编码 14.2 s、参考编码 3.1 s）。
 
 精度：以 MAGI-2 官方推理代码在 CPU 上的 FP32 结果为基准（1024 行序列，其中 441 行有效），Neuron 的误差与官方代码自己的 BF16 误差相当：
 
@@ -196,16 +262,18 @@ SGLang cookbook 的 540p 负载（上面的 prompt，896×512，12.5 fps，125 �
 
 拒绝：
 
-- 参考输入（`reference_groups`）：模型代码已支持编码，但 540p 下加一张参考图 rank 0 的 HBM 就不够；
+- 行数超过上限的请求（见上）：BF16 专家下 540p 任何参考输入；
 - 多 chunk（`magi2_chunk_count`）/ 每个 prompt 多个输出；
-- `quality="exact"`（TP8 BF16 与参考不逐位一致）和 `enable_cache_dit`；
+- `quality="exact"`（TP8 BF16 与参考不逐位一致）；
+- warmup 过的 server 上需要未建图的请求：其他分辨率、超出上述预算的 prompt、参考输入；
 - 除 64 rank + `--tp-size 8 --ulysses-degree 8` 之外的启动方式、CFG 并行、DP、ring attention。
 
 限制：
 
-- 只有 BF16，暂无 FP8 和 Cache-DiT。
-- 在 540p（896×512，12.5 fps）验证。其他分辨率在首个请求时编译自己的图；视频解码支持任意 latent 尺寸（8×8 网格除不尽时补边，并在每次 halo 交换前清零，832×464 与 host 解码差不超过 1 个 8-bit 级）。
+- FP8 为 weight-only（double-row 的 FP8 行实测只快 1.5%、误差 1.5 倍：expert kernel 受 gather / scatter-add 限制）。
+- 720p 还编译不了：nkilib `attention_cte` 把所有 query / key tile 展开，约 22.9 万行时每 rank 的 attention 30 分钟 trace 不完，代码也放不下。
+- 在 540p（896×512，12.5 fps）验证。其他分辨率要用 `MAGI2_WARMUP=`，在首个请求时编译自己的图；视频解码支持任意 latent 尺寸（8×8 网格除不尽时补边，并在每次 halo 交换前清零，832×464 与 host 解码差不超过 1 个 8-bit 级）。
 - 一个 server 只能容纳一种分辨率的图：第二种分辨率会在设备上再加载一套图导致显存不足（`Failed to allocate resource`），换分辨率需重启 server。
-- 文本编码和首帧编码在 rank 0 的 host 上：新 prompt 约多 8 s 的 Qwen3.5（重复 prompt 走缓存）。
+- warmup 只覆盖文生音视频；参考输入的图（每张图对应一种图片数量和尺寸）按需编译。
 
 </details>

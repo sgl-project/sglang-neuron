@@ -88,17 +88,57 @@ def _chunk(tokens: int, limit: int) -> int:
     return max(c for c in range(128, min(tokens, limit) + 1, 128) if tokens % c == 0)
 
 
-def routed_experts(x: Tensor, affinities: Tensor, gate_up: Tensor, down: Tensor) -> Tensor:
+#: FP8 (e4m3) weights' largest magnitude: Trn2's e4m3 (``nl.float8_e4m3``) has no 448; below 240 its bits are
+#: torch's ``float8_e4m3fn``'s
+FP8_MAX = 240.0
+
+
+def quantize_fp8(w: Tensor, dim: int) -> tuple[Tensor, Tensor]:
+    """w -> (FP8 w, fp32 scale with ``dim`` reduced): one scale per slice along ``dim`` (an output channel's
+    inputs), its largest magnitude to ``FP8_MAX``."""
+    scale = w.float().abs().amax(dim, keepdim=True).clamp_min(1e-12) / FP8_MAX
+    return (w.float() / scale).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn), scale.squeeze(dim).contiguous()
+
+
+def quantize_experts(gate_up: Tensor, down: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """FP8 expert weights, a scale per output channel: gate_up [E, H, 2, I] -> (q [E, H, 2, I] fp8, scale [E, 2, I]
+    fp32); down [E, I, H] -> (q [E, I, H] fp8, scale [E, H] fp32). The offline checkpoint (convert_fp8.py) holds the
+    same numbers."""
+    gu_q, gu_s = quantize_fp8(gate_up, 1)
+    dn_q, dn_s = quantize_fp8(down, 1)
+    return gu_q, gu_s, dn_q, dn_s
+
+
+def kernel_scale_layout(gate_up_scale: Tensor) -> Tensor:
+    """gate_up's scales [E, 2, I] -> the expert kernel's [E, 128, I / 128, 2] (a partition's scales contiguous)."""
+    E, _, I = gate_up_scale.shape
+    return gate_up_scale.view(E, 2, I // 128, 128).permute(0, 3, 2, 1).contiguous()
+
+
+def dequantize_experts(gu_q: Tensor, gu_s: Tensor, dn_q: Tensor, dn_s: Tensor) -> tuple[Tensor, Tensor]:
+    """:func:`quantize_experts`'s weights back in fp32 (the host's form)."""
+    return gu_q.float() * gu_s[:, None], dn_q.float() * dn_s[:, None]
+
+
+def routed_experts(x: Tensor, affinities: Tensor, gate_up: Tensor, down: Tensor, gate_up_scale: Tensor | None = None,
+                   down_scale: Tensor | None = None) -> Tensor:
     """This rank's experts of one head over every token: [T, H] (fp32 on the host, x's dtype on the device).
 
     x [T, H] bf16; affinities [T, E] fp32, zero for the experts a token was not routed to; gate_up [E, H, 2, I];
-    down [E, I, H]."""
+    down [E, I, H]; with the scales, gate_up and down are FP8 (:func:`quantize_experts`), gate_up_scale [E, 2, I] on
+    the host and in :func:`kernel_scale_layout` on the device."""
     if _on_host(x):
+        if gate_up_scale is not None:
+            if gate_up.dtype == torch.uint8:
+                gate_up, down = gate_up.view(torch.float8_e4m3fn), down.view(torch.float8_e4m3fn)
+            gate_up, down = dequantize_experts(gate_up, gate_up_scale, down, down_scale)
+            x = x.float()
         return routed_experts_reference(x, affinities, gate_up, down)
-    return _expert_major(x, affinities, gate_up, down)
+    return _expert_major(x, affinities, gate_up, down, gate_up_scale, down_scale)
 
 
-def _expert_major(x: Tensor, affinities: Tensor, gate_up: Tensor, down: Tensor) -> Tensor:
+def _expert_major(x: Tensor, affinities: Tensor, gate_up: Tensor, down: Tensor, gate_up_scale: Tensor | None = None,
+                  down_scale: Tensor | None = None) -> Tensor:
     """:func:`routed_experts` on the expert-major kernel (kernels/magi2_experts.py), which reads each expert's tokens
     from nkilib's ``find_nonzero_indices`` and runs them in blocks of ``EXPERT_BLOCK``."""
     from sglang_neuron.ops.moe.moe_blockwise import _MAX_CHUNK, _find_nonzero_indices
@@ -117,9 +157,11 @@ def _expert_major(x: Tensor, affinities: Tensor, gate_up: Tensor, down: Tensor) 
     block_end = blocks + torch.arange(local, device=x.device, dtype=torch.int32)[None] * (tokens // block)
     # the blocks, and one of padding for the pipeline's prefetch past the last
     padded = torch.nn.functional.pad(indices.reshape(-1, block).to(torch.int32), (0, 0, 0, 1), value=-1)
+    if gate_up.dtype == torch.float8_e4m3fn:
+        gate_up, down = gate_up.view(torch.uint8), down.view(torch.uint8)  # the kernel reads them as Trn2 e4m3
     out0, out1 = _device().routed_experts_launch(
         x, affinities, gate_up, down, padded, block_end.to(torch.int32), block=block, gate_limit=GATE_LIMIT,
-        up_limit=UP_LIMIT)
+        up_limit=UP_LIMIT, gate_up_scale=gate_up_scale, down_scale=down_scale)
     return (out0 + out1).to(x.dtype)
 
 

@@ -33,20 +33,28 @@ _SKIP = nisa.oob_mode.skip
 
 @nki.jit
 def magi2_routed_experts(x, affinities, gate_up, down, indices, block_end, block: int, gate_limit: float,
-                         up_limit: float):
+                         up_limit: float, gate_up_scale=None, down_scale=None):
     """``sum_e affinities[:, e] * down[e](swiglu7(x @ gate[e], x @ up[e]))``, per LNC program.
 
     Args:
         x: [T, H] bf16, the head's rows; T a multiple of ``block``.
         affinities: [T, E] fp32, zero where a token is not routed to an expert.
-        gate_up: [E, H, 2, I] bf16.
-        down: [E, I, H] bf16.
+        gate_up: [E, H, 2, I] bf16, or FP8 (e4m3) with ``gate_up_scale``.
+        down: [E, I, H] bf16, or FP8 (e4m3) with ``down_scale``.
         indices: [E T / block + 1, block] int32, each expert's tokens in its ``T / block`` blocks, then -1
             (nkilib's ``find_nonzero_indices``), and a last block of -1 (the pipeline's prefetch past the end).
         block_end: [1, E] int32, ``e * T / block`` plus expert e's blocks: the end of its blocks among the
             ``indices`` rows.
         block: tokens a block (a multiple of 128, at most 512).
         gate_limit, up_limit: SwiGLU's clamps, ``gate <= gate_limit``, ``-up_limit <= up <= up_limit``.
+        gate_up_scale: [E, 128, I / 128, 2] fp32, FP8 weights' scale per output channel ``i = tile * 128 + p``
+            (gate, up), a partition's contiguous; or None.
+        down_scale: [E, H] fp32, the down weights' scale per output channel, or None.
+
+    FP8 weights multiply bf16 rows directly on the PE (weight-only: the matmuls run at the bf16 rate, the weights
+    take half the HBM and half the DMA); each scale applies in the PSUM eviction that already runs.
+    (FP8 rows too, in the PE's double-row mode, measured 1.5% faster at 540p with 1.5x the error: the kernel is
+    bound by its gathers, scatter-adds and evictions, not the PE.)
 
     The blocks are software-pipelined (the dynamic loop's iterations do not overlap): each block's scatter-add
     runs under the next block's matmuls, the next block's rows are gathered and transposed during this block's,
@@ -66,6 +74,10 @@ def magi2_routed_experts(x, affinities, gate_up, down, indices, block_end, block
     i_off = program * half
     i_tiles = half // _P
     acc = nl.float32
+    quant = gate_up_scale is not None
+    if quant and gate_up.dtype == nl.uint8:
+        # FP8 bits in uint8 (torch has no Trn2 e4m3; its float8_e4m3fn's bits are the same below 240)
+        gate_up, down = gate_up.view(nl.float8_e4m3), down.view(nl.float8_e4m3)
     outs = (nl.ndarray((T, H), dtype=acc, buffer=nl.shared_hbm),
             nl.ndarray((T, H), dtype=acc, buffer=nl.shared_hbm))
     out = outs[program]
@@ -115,7 +127,7 @@ def magi2_routed_experts(x, affinities, gate_up, down, indices, block_end, block
             target = out.ap(pattern=[[H, _P], [1, H]], offset=0, vector_offset=ids[0:_P, t:t + 1], indirect_dim=0)
             nisa.dma_compute(dst=target, srcs=[target, o[0:_P, t, 0:H]], reduce_op=nl.add, oob_mode=_SKIP)
 
-    def experts_mlp(e, x_t, ids, o, w_gu, w_dn, between=None):
+    def experts_mlp(e, x_t, ids, o, w_gu, w_dn, s_gu, s_dn, between=None):
         # gate / up, I-major, with the clamped SwiGLU in the eviction: act [i, i tile, token]
         act = nl.ndarray((_P, i_tiles, block), dtype=x.dtype, buffer=nl.sbuf)
         for it in range(i_tiles):
@@ -128,14 +140,24 @@ def magi2_routed_experts(x, affinities, gate_up, down, indices, block_end, block
                 nisa.nc_matmul(dst=u_ps, stationary=w_gu[0:_P, hk, 1, it * _P:(it + 1) * _P],
                                moving=x_t[0:_P, hk, 0:block], accumulate=hk > 0)
             g = nl.ndarray((_P, block), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=g, data=g_ps, op0=nl.minimum, operand0=gate_limit)
             gs = nl.ndarray((_P, block), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.activation(dst=gs, op=nl.gelu_apprx_sigmoid, data=g)  # g * sigmoid(1.702 g)
             u = nl.ndarray((_P, block), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=u, data=u_ps, op0=nl.minimum, operand0=up_limit, op1=nl.maximum,
-                               operand1=-up_limit)
-            nisa.scalar_tensor_tensor(dst=act[0:_P, it, 0:block], data=u, op0=nl.add, operand0=1.0,
-                                      op1=nl.multiply, operand1=gs)
+            if quant:
+                # scale, then the clamps; up as s u + 1 on the Scalar engine (its bias the + 1)
+                nisa.tensor_scalar(dst=g, data=g_ps, op0=nl.multiply, operand0=s_gu[0:_P, it, 0:1],
+                                   op1=nl.minimum, operand1=gate_limit)
+                nisa.activation(dst=gs, op=nl.gelu_apprx_sigmoid, data=g)
+                nisa.activation(dst=u, op=nl.copy, data=u_ps, scale=s_gu[0:_P, it, 1:2], bias=ones)
+                nisa.tensor_scalar(dst=u, data=u, op0=nl.minimum, operand0=1.0 + up_limit, op1=nl.maximum,
+                                   operand1=1.0 - up_limit)
+                nisa.tensor_tensor(dst=act[0:_P, it, 0:block], data1=u, data2=gs, op=nl.multiply)
+            else:
+                nisa.tensor_scalar(dst=g, data=g_ps, op0=nl.minimum, operand0=gate_limit)
+                nisa.activation(dst=gs, op=nl.gelu_apprx_sigmoid, data=g)  # g * sigmoid(1.702 g)
+                nisa.tensor_scalar(dst=u, data=u_ps, op0=nl.minimum, operand0=up_limit, op1=nl.maximum,
+                                   operand1=-up_limit)
+                nisa.scalar_tensor_tensor(dst=act[0:_P, it, 0:block], data=u, op0=nl.add, operand0=1.0,
+                                          op1=nl.multiply, operand1=gs)
         if between is not None:
             between()
         # down, token-major, scaled by the affinities: o [token, tile, h]
@@ -149,7 +171,11 @@ def magi2_routed_experts(x, affinities, gate_up, down, indices, block_end, block
             nisa.dma_copy(dst=weight, src=affinities.ap(pattern=[[E, _P], [1, 1]], offset=e,
                                                         vector_offset=ids[0:_P, t:t + 1], indirect_dim=0),
                           oob_mode=_SKIP)
-            nisa.tensor_scalar(dst=o[0:_P, t, 0:H], data=o_ps, op0=nl.multiply, operand0=weight)
+            if quant:
+                nisa.scalar_tensor_tensor(dst=o[0:_P, t, 0:H], data=o_ps, op0=nl.multiply, operand0=weight,
+                                          op1=nl.multiply, operand1=s_dn)
+            else:
+                nisa.tensor_scalar(dst=o[0:_P, t, 0:H], data=o_ps, op0=nl.multiply, operand0=weight)
 
     # carried across the loops' iterations: this block's rows (H-major) and ids, the next block's ids and
     # rows (token-major), and the previous block's output and ids (its scatter-add pending)
@@ -163,7 +189,7 @@ def magi2_routed_experts(x, affinities, gate_up, down, indices, block_end, block
     # defined before the loops (the first iteration's scatter skips it: its ids are -1)
     nisa.memset(dst=o_prev, value=0.0)
 
-    def load_weights(e, w_gu, w_dn):
+    def load_weights(e, w_gu, w_dn, s_gu, s_dn):
         # the expert's weights on this program's half of I, resident for its blocks: gate / up H-major
         # [h, h tile, gate | up, i], down I-major [i, i tile, h]
         nisa.dma_copy(
@@ -174,15 +200,25 @@ def magi2_routed_experts(x, affinities, gate_up, down, indices, block_end, block
         nisa.dma_copy(
             dst=w_dn, src=down.ap(pattern=[[H, _P], [_P * H, i_tiles], [1, H]], offset=e * I * H + i_off * H),
             dge_mode=_HW)
+        if quant:
+            # gate / up's scales a partition per channel [i, i tile, gate | up]; down's broadcast [token, h]
+            nisa.dma_copy(dst=s_gu, src=gate_up_scale.ap(pattern=[[2 * I // _P, _P], [1, 2 * i_tiles]],
+                                                         offset=e * 2 * I + 2 * (i_off // _P)), dge_mode=_HW)
+            nisa.dma_copy(dst=s_dn, src=down_scale.ap(pattern=[[0, _P], [1, H]], offset=e * H), dge_mode=_HW)
 
     # the experts' weights and first blocks double-buffered: expert e + 1's loaded before expert e's loop
     w_gus = [nl.ndarray((_P, h_tiles, 2, half), dtype=gate_up.dtype, buffer=nl.sbuf) for _ in range(2)]
     w_dns = [nl.ndarray((_P, i_tiles, H), dtype=down.dtype, buffer=nl.sbuf) for _ in range(2)]
     ids_first = [nl.ndarray((_P, tiles), dtype=nl.int32, buffer=nl.sbuf) for _ in range(2)]
     rows_first = [nl.ndarray((_P, tiles, H), dtype=x.dtype, buffer=nl.sbuf) for _ in range(2)]
+    s_gus = [nl.ndarray((_P, i_tiles, 2), dtype=nl.float32, buffer=nl.sbuf) if quant else None for _ in range(2)]
+    s_dns = [nl.ndarray((_P, H), dtype=nl.float32, buffer=nl.sbuf) if quant else None for _ in range(2)]
+    if quant:
+        ones = nl.ndarray((_P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.memset(dst=ones, value=1.0)
 
     def prefetch(e):
-        load_weights(e, w_gus[e % 2], w_dns[e % 2])
+        load_weights(e, w_gus[e % 2], w_dns[e % 2], s_gus[e % 2], s_dns[e % 2])
         load_ids(ids_first[e % 2], None, e * per_expert)
         gather_rows(rows_first[e % 2], ids_first[e % 2])
 
@@ -192,18 +228,18 @@ def magi2_routed_experts(x, affinities, gate_up, down, indices, block_end, block
         end = nisa.register_alloc()
         nisa.register_load(end, bounds[0:1, e:e + 1])
 
-        w_gu, w_dn = w_gus[e % 2], w_dns[e % 2]
+        w_gu, w_dn, s_gu, s_dn = w_gus[e % 2], w_dns[e % 2], s_gus[e % 2], s_dns[e % 2]
         if e + 1 < E:
             prefetch(e + 1)
         # the expert's first block
         nisa.tensor_copy(dst=ids_cur, src=ids_first[e % 2])
         transpose_rows(x_t, rows_first[e % 2])
 
-        def body(b, e=e, w_gu=w_gu, w_dn=w_dn):
+        def body(b, e=e, w_gu=w_gu, w_dn=w_dn, s_gu=s_gu, s_dn=s_dn):
             scatter_add(o_prev, ids_prev)
             load_ids(ids_next, b, 1)
             gather_rows(rows, ids_next)
-            experts_mlp(e, x_t, ids_cur, o_prev, w_gu, w_dn, between=lambda: transpose_rows(x_t, rows))
+            experts_mlp(e, x_t, ids_cur, o_prev, w_gu, w_dn, s_gu, s_dn, between=lambda: transpose_rows(x_t, rows))
             nisa.tensor_copy(dst=ids_prev, src=ids_cur)
             nisa.tensor_copy(dst=ids_cur, src=ids_next)
 

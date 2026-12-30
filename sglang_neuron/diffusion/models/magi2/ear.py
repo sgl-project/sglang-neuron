@@ -106,11 +106,12 @@ class NeuronEarDecoder:
     def _graph(self, length: int):
         graph = self._graphs.get(length)
         if graph is None:
-            from sglang_neuron.diffusion.compile_backend import compile_graph
+            from sglang_neuron.diffusion.models.magi2.graphs import compile_graph
 
             if self.forward is None:
                 self.forward = OobleckForward(self.ear.decoder).to(self.device)
-            graph = self._graphs[length] = compile_graph(self.forward, EAR_COMPILER_ARGS)
+            graph = self._graphs[length] = compile_graph(self.forward, EAR_COMPILER_ARGS,
+                                                         f"audio decoder graph for {length} latents")
         return graph
 
     @torch.no_grad()
