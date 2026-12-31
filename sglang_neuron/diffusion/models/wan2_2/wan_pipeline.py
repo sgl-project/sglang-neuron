@@ -32,16 +32,19 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import json
 import logging
 import os
 import time
 from dataclasses import dataclass, field
+from typing import Any
 
 import torch
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
     Wan2_2_I2V_A14B_Config,
     Wan2_2_T2V_A14B_Config,
 )
+from sglang.multimodal_gen.configs.sample.spectrum import SpectrumParams
 from sglang.multimodal_gen.configs.sample.wan import (
     Wan2_2_I2V_A14B_SamplingParam,
     Wan2_2_T2V_A14B_SamplingParam,
@@ -53,6 +56,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBa
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 
 from sglang_neuron.diffusion.models.wan2_2.checkpoint import is_wan22_a14b
+from sglang_neuron.diffusion.models.wan2_2.neuron_wan import NoiseReuseParams
 from sglang_neuron.diffusion.quantization.components import dit_quantizations
 from sglang_neuron.diffusion.output import to_golden_frames, to_output_video
 
@@ -87,6 +91,71 @@ _I2V_RESOLUTIONS = (
 )
 
 
+def default_noise_reuse() -> NoiseReuseParams | None:
+    """``SGLANG_NEURON_WAN_NOISE_REUSE``: ``1``, or the ``noise_reuse_params`` as a JSON object."""
+    from sglang_neuron.diffusion import envs
+
+    text = envs.SGLANG_NEURON_WAN_NOISE_REUSE
+    if text in (None, "0"):
+        return None
+    return NoiseReuseParams(**({} if text == "1" else json.loads(text)))
+
+
+def resolve_step_skipping(
+    request, default: NoiseReuseParams | None = None
+) -> tuple[NoiseReuseParams | None, SpectrumParams | None]:
+    """``(noise reuse, Spectrum)`` of a request; at most one is not ``None``.
+
+    ``noise_reuse_params`` alone turn noise reuse on, and ``default`` does for a request that sets
+    neither mode.
+    """
+    reuse, params, spectrum = (
+        request.enable_noise_reuse,
+        request.noise_reuse_params,
+        request.enable_spectrum,
+    )
+    if not isinstance(spectrum, bool) or not isinstance(reuse, bool | None):
+        raise ValueError("enable_spectrum and enable_noise_reuse must be booleans")
+    if reuse is None:
+        reuse = params is not None or (default is not None and not spectrum)
+    if spectrum and reuse:
+        raise ValueError("enable_spectrum and enable_noise_reuse are mutually exclusive")
+    if spectrum:
+        return None, _params(SpectrumParams, request.spectrum_params)
+    if not reuse:
+        return None, None
+    return default if default and params is None else _params(NoiseReuseParams, params), None
+
+
+def _params(cls, params):
+    return params if isinstance(params, cls) else cls(**(params or {}))
+
+
+@dataclass
+class _StepSkippingParams:
+    """Step skipping of a Wan2.2 request (``resolve_step_skipping``): SGLang's
+    ``enable_spectrum`` and Neuron's noise reuse."""
+
+    enable_noise_reuse: bool | None = None
+    noise_reuse_params: Any = None  # NoiseReuseParams
+
+    def __post_init__(self) -> None:
+        # The Neuron model shards the sequence itself; SGLang's frame alignment for
+        # --num-gpus (81 -> 253 frames at 64) must not touch num_frames.
+        self.adjust_frames = False
+        resolve_step_skipping(self)  # refuses a bad request before it is queued
+        super().__post_init__()
+
+    @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        return super().video_request_extra_fields() | {
+            "enable_spectrum",
+            "spectrum_params",
+            "enable_noise_reuse",
+            "noise_reuse_params",
+        }
+
+
 @dataclass
 class NeuronWan22T2VA14BConfig(Wan2_2_T2V_A14B_Config):
     """SGLang's Wan2.2 T2V A14B config with the reference flow shift (5.0, not 12.0)."""
@@ -102,7 +171,7 @@ class NeuronWan22I2VA14BConfig(Wan2_2_I2V_A14B_Config):
 
 
 @dataclass
-class NeuronWan22T2VA14BSamplingParam(Wan2_2_T2V_A14B_SamplingParam):
+class NeuronWan22T2VA14BSamplingParam(_StepSkippingParams, Wan2_2_T2V_A14B_SamplingParam):
     """The reference request defaults: guidance 5.0 for both experts, no negative prompt,
     480 x 832, 81 frames whatever the GPU count.
 
@@ -123,15 +192,9 @@ class NeuronWan22T2VA14BSamplingParam(Wan2_2_T2V_A14B_SamplingParam):
         default_factory=lambda: list(_T2V_RESOLUTIONS)
     )
 
-    def __post_init__(self) -> None:
-        # The Neuron model shards the sequence itself; SGLang's frame alignment for
-        # --num-gpus (81 -> 253 frames at 64) must not touch num_frames.
-        self.adjust_frames = False
-        super().__post_init__()
-
 
 @dataclass
-class NeuronWan22I2VA14BSamplingParam(Wan2_2_I2V_A14B_SamplingParam):
+class NeuronWan22I2VA14BSamplingParam(_StepSkippingParams, Wan2_2_I2V_A14B_SamplingParam):
     """The reference request defaults: guidance 5.0 for both experts, no negative prompt,
     480 x 832, 81 frames whatever the GPU count (see ``NeuronWan22T2VA14BSamplingParam`` for the
     request ``flow_shift`` and ``guidance_scale_2`` differences from the reference pipeline)."""
@@ -142,10 +205,6 @@ class NeuronWan22I2VA14BSamplingParam(Wan2_2_I2V_A14B_SamplingParam):
     supported_resolutions: list[tuple[int, int]] | None = field(
         default_factory=lambda: list(_I2V_RESOLUTIONS)
     )
-
-    def __post_init__(self) -> None:
-        self.adjust_frames = False
-        super().__post_init__()
 
 
 def reference_vae_patch_parallel_size(i2v: bool, height: int, width: int) -> int:
@@ -341,6 +400,7 @@ def request_parameters(batch: Req, server_args, *, i2v: bool) -> dict:
     if boundary_ratio is None:
         boundary_ratio = getattr(pipeline_config, "boundary_ratio", None)
     n = int(batch.num_outputs_per_prompt or 1)
+    noise_reuse, spectrum = resolve_step_skipping(batch, default_noise_reuse())
     params = {
         "negative_prompt": _negative_prompt_of(batch),
         "height": int(batch.height or 480),
@@ -353,6 +413,8 @@ def request_parameters(batch: Req, server_args, *, i2v: bool) -> dict:
         "boundary_ratio": None if boundary_ratio is None else float(boundary_ratio),
         "generators": generators_for(batch, n),
         "max_sequence_length": int(batch.max_sequence_length or 512),
+        "noise_reuse": noise_reuse,
+        "spectrum": spectrum,
     }
     if i2v:
         if params["height"] % 16 or params["width"] % 16:
@@ -475,6 +537,7 @@ class _NeuronWanPipelineBase(ComposedPipelineBase):
 
     def __new__(cls, model_path: str, server_args, *args, **kwargs):
         cls.dit_quantization(server_args)
+        default_noise_reuse()  # refuses a bad value at load, not at the first request
         if not is_wan22_a14b(model_path, cls.pipeline_name):
             raise ValueError(
                 f"{model_path} is not a Wan2.2 A14B {cls.pipeline_name} checkpoint with BF16 "

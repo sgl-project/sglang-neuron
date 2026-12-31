@@ -12,6 +12,8 @@
   pipeline takes the reference degree for the task at the load-time resolution (the first
   ``--warmup-resolutions`` entry, else 480 x 832): 16 / 32 / 64 for T2V and 16 / 32 / 32 for I2V
   at 480p / 720p / 1080p.
+- ``SGLANG_NEURON_WAN_NOISE_REUSE``: ``1``, or the ``noise_reuse_params`` as a JSON object, turns
+  Wan2.2's noise reuse (lossy step skipping) on for the requests that do not set it. Unset: off.
 - ``SGLANG_NEURON_LINGBOT_TIMING_FILE``: a path; the LingBot-World stage appends one JSON row per
   served chunk there (its engine-side timing, read by the serving e2e test).
 - ``SGLANG_NEURON_WAN_SAVE_VIDEO_PT``: a ``.pt`` path; the Wan2.2 pipelines save each request's
@@ -44,6 +46,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_NEURON_WAN_VAE_PATCH_PARALLEL_SIZE": lambda: _int_or_none(
         os.getenv("SGLANG_NEURON_WAN_VAE_PATCH_PARALLEL_SIZE") or None
     ),
+    "SGLANG_NEURON_WAN_NOISE_REUSE": lambda: os.getenv("SGLANG_NEURON_WAN_NOISE_REUSE") or None,
     "SGLANG_NEURON_WAN_SAVE_VIDEO_PT": lambda: os.getenv("SGLANG_NEURON_WAN_SAVE_VIDEO_PT") or None,
     "SGLANG_NEURON_LINGBOT_TIMING_FILE": lambda: os.getenv("SGLANG_NEURON_LINGBOT_TIMING_FILE")
     or None,

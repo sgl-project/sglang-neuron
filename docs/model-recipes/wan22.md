@@ -231,6 +231,61 @@ docker run --rm --init --ipc=host --cap-add SYS_NICE \
       --output-path /out --output-file-name t2v_480p.mp4
 ```
 
+## Step skipping
+
+A request can run the DiT on only part of its denoising steps. A skipped step runs no DiT graph and
+no collective. There are two modes, for T2V and I2V, off by default. Both change the video: use them
+where a close variant of the full run is good enough.
+
+- **Noise reuse** (this plugin's): a skipped step reuses the last DiT step's noise prediction, after
+  CFG. By default every high-noise step runs, since skipping those changes the video the most.
+- **Spectrum** (SGLang's `enable_spectrum`, [paper](https://arxiv.org/abs/2603.01623)): a skipped
+  step forecasts the noise from the expert's earlier predictions. SGLang forecasts the DiT's last
+  features instead; here the same forecast is applied to the noise after CFG.
+
+At 40 steps, 480 x 832 x 81 frames and one seed, against the 40-step video:
+
+| Mode | T2V steps | T2V SSIM, mean / worst frame | I2V steps | I2V SSIM, mean / worst frame |
+|---|---|---|---|---|
+| Noise reuse, default | 24 | 0.897 / 0.844 | 22 | 0.958 / 0.925 |
+| Noise reuse, `warmup_steps` 12 | 21 | 0.860 / 0.780 | 20 | 0.950 / 0.902 |
+| Noise reuse, `warmup_steps` 9 (T2V), 10 (I2V) | 19 | 0.809 / 0.721 | 19 | 0.948 / 0.911 |
+| Spectrum, default | 19 | 0.607 / 0.524 | 18 | 0.892 / 0.813 |
+
+Each column is four prompts or images that were not used to choose the schedule. The numbers come
+from the same schedule and scheduler with the Diffusers DiT on a GPU: neither speed nor quality has
+been measured on Trainium yet. Those four I2V images are frames of generated videos. Wan's sample
+image, with more motion, fared worse: 0.837 / 0.787 at the default, 0.808 / 0.776 at 19 steps and
+0.726 / 0.668 with Spectrum.
+
+| Mode | Python and video API | `sglang generate` | Server default |
+|---|---|---|---|
+| Noise reuse | `enable_noise_reuse`, `noise_reuse_params` | the variable | `SGLANG_NEURON_WAN_NOISE_REUSE` |
+| Spectrum | `enable_spectrum`, `spectrum_params` | `--enable-spectrum`, and SGLang's flags for its parameters (`--spectrum-*`, `--w`, `--taylor-order`, `--history-size`) | none |
+
+`SGLANG_NEURON_WAN_NOISE_REUSE` is `1`, or the parameters as a JSON object such as
+`'{"warmup_steps": 12}'`. It applies to the requests that set neither mode, and its parameters also to
+those that send `"enable_noise_reuse": true` without `noise_reuse_params`. A request's own
+`noise_reuse_params` replace the variable's as a whole, and alone turn noise reuse on;
+`"enable_noise_reuse": false` turns it off.
+
+| `noise_reuse_params` | Default | Effect |
+|---|---|---|
+| `warmup_steps` | the whole high-noise stage, at least 5 | Steps from the start that all run the DiT |
+| `window_size` | 2.0 | After the warm-up, one step in `floor(window)` runs |
+| `flex_window` | 0.75 | Added to the window after each of those runs |
+
+The names and the step rule are Spectrum's. The window starts afresh at the switch to the low-noise
+expert, whose first step always runs. `spectrum_params` are SGLang's, with SGLang's defaults; its
+warm-up, window and history are per expert. The log line ends with the number of steps that ran the
+DiT (`dit_steps=24`), and `step_p50` is the median of those steps.
+
+Noise reuse adds no compiled graph. Spectrum adds one small graph for T2V and two for I2V. SGLang's
+warmup requests have too few steps to skip any, so the first Spectrum request compiles them. Spectrum
+also keeps the current expert's predictions on the device, up to `history_size` of them, each the
+size of the latents: at most 10 at the defaults and 40 steps, by shape about 430 MB per rank for
+T2V at 1080p.
+
 ## FP8 on Trn3
 
 On Trn3, `--quantization fp8` runs the T2V DiT's block projections on FP8 weights, in both experts.
@@ -322,6 +377,7 @@ A run used the ring only if the workers logged the first line and never the seco
 |---|---|
 | `TORCH_DEVICE_BACKEND_AUTOLOAD=0` | Required (Setup) |
 | `SGLANG_NEURON_WAN_VAE_PATCH_PARALLEL_SIZE` | VAE patch-parallel degree (Serving) |
+| `SGLANG_NEURON_WAN_NOISE_REUSE` | `1` or a JSON object: noise reuse for the requests that do not set it ([Step skipping](#step-skipping)) |
 | `TORCH_NEURONX_NEFF_CACHE_DIR` | Compiled-graph cache (default `/tmp/neff_cache`) |
 | `SGLANG_NEURON_WAN_SAVE_VIDEO_PT` | A `.pt` path. Rank 0 saves each request's decoded frames there as `[81, 3, H, W]` bf16 in [0, 1]. `{index}` in the path keeps one file per request |
 | `SGLANG_NEURON_WAN_SAVE_VIDEO_PT_INDICES` | Comma list of 0-based request indices to save (unset: all). The save is synchronous, so keep it out of timed runs |
@@ -367,5 +423,6 @@ is expected. The 3600 s lock timeout lets the other ranks wait while one rank co
 - A DiT quantization other than `fp8`, FP8 on a host other than Trn3, FP8 for I2V, ignored layers
   (`--quantization-ignored-layers`, `--component-quantization-ignored-layers.*`), and any other
   component's quantization flag (such as `--text-encoder-quantization`), at model load.
+- Noise reuse and Spectrum in one request ([Step skipping](#step-skipping)).
 - Cache-DiT is not implemented.
 - One prompt per request; several videos per prompt run one after another.

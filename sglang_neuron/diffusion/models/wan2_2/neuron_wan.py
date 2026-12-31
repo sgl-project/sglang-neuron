@@ -30,6 +30,7 @@ import shlex
 import statistics
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -658,6 +659,101 @@ def select_expert(
     raise RuntimeError("No transformer available for high-noise stage")
 
 
+# The least that noise reuse warms up over by default, for a run without a high-noise stage.
+MIN_DEFAULT_WARMUP_STEPS = 5
+
+
+@dataclass(frozen=True)
+class NoiseReuseParams:
+    """Which steps run the DiT with noise reuse (``dit_step_mask``); the names are SGLang's.
+
+    ``warmup_steps=None`` warms up over the whole high-noise stage, and at least
+    ``MIN_DEFAULT_WARMUP_STEPS`` steps.
+    """
+
+    warmup_steps: int | None = None
+    window_size: float = 2.0
+    flex_window: float = 0.75
+
+    def __post_init__(self) -> None:
+        from sglang.multimodal_gen.configs.sample.spectrum import SpectrumParams
+
+        SpectrumParams(  # refuses what is out of SGLang's bounds for the same names
+            warmup_steps=0 if self.warmup_steps is None else self.warmup_steps,
+            window_size=self.window_size,
+            flex_window=self.flex_window,
+        )
+
+
+def dit_step_mask(
+    low_noise: list[bool],
+    warmup_steps: int | None,
+    window_size: float,
+    flex_window: float,
+    *,
+    per_stage: bool = False,
+) -> list[bool]:
+    """Which steps run the DiT when step skipping is on; ``low_noise`` gives each step's stage.
+
+    The rule after the warm-up is SGLang's ``SpectrumMixin.begin_spectrum_step``: a step runs when
+    ``floor(window)`` steps have passed since the last run, and each such run widens the window by
+    ``flex_window``. It starts afresh at the switch to the low-noise expert, whose first step
+    always runs: it makes that expert's cross-attention K/V, and the other expert's noise is no
+    stand-in for its own. ``per_stage`` gives each stage a warm-up of its own (Spectrum); otherwise
+    the warm-up counts from the first step. ``warmup_steps=None``: see ``NoiseReuseParams``.
+    """
+    mask = []
+    stage, start, skipped, window = None, 0, 0, window_size
+    for i, low in enumerate(low_noise):
+        first = low != stage
+        if first:
+            stage, start, skipped, window = low, i, 0, window_size
+        if warmup_steps is None:
+            warm = not low or i < MIN_DEFAULT_WARMUP_STEPS
+        else:
+            warm = (i - start if per_stage else i) < warmup_steps
+        due = not warm and (skipped + 1) % max(1, math.floor(window)) == 0
+        if due:
+            window = round(window + flex_window, 3)
+        run = first or warm or due
+        skipped = 0 if run else skipped + 1
+        mask.append(run)
+    return mask
+
+
+def spectrum_weights(steps: list[int], step: int, params) -> list[float]:
+    """Spectrum's forecast at ``step`` as one weight for each of the last ``history_size`` of
+    ``steps``, the stage's DiT steps so far.
+
+    SGLang's own forecaster is linear in the predictions, so its forecast from unit vectors is the
+    vector of weights. It gets every step: its fit rounds by the order in its ring buffer.
+    """
+    from sglang.multimodal_gen.runtime.cache.spectrum import (
+        ChebyshevForecaster,
+        SpectrumForecaster,
+    )
+
+    chebyshev = ChebyshevForecaster(
+        M=params.m,
+        K=params.history_size,
+        lam=params.lam,
+        num_steps=params.tau_num_steps,
+        device=torch.device("cpu"),
+    )
+    forecaster = SpectrumForecaster(chebyshev, taylor_order=params.taylor_order, w=params.w)
+    for at, unit in zip(steps, torch.eye(len(steps)), strict=True):
+        forecaster.update(float(at), unit)
+    return forecaster.predict(float(step))[-params.history_size :].tolist()
+
+
+class Forecast(NamedTuple):
+    """Spectrum's part of a request, on the device before its first graph."""
+
+    weights: list[list[torch.Tensor] | None]  # per step: None for a DiT step, else [1] tensors
+    zeros: torch.Tensor  # float32, the latents' shape
+    history_size: int
+
+
 def resolve_guidance(guidance_scale: float | None, guidance_scale_2: float | None, default: float):
     """``(guidance for transformer, guidance for transformer_2)``; ``guidance_scale_2`` falls
     back to ``guidance_scale``."""
@@ -959,6 +1055,7 @@ class NeuronWanModel(nn.Module):
             ("cfg_combine", self._cfg_combine),
             ("i2v_model_input", self._i2v_model_input),
             ("vae_input", self._vae_input),
+            ("add_weighted", self._add_weighted),
         ):
             self._helpers[name] = compile_helper(fn, f"wan_{name}", *args, **dict(kwargs))
         if self.cfg_size > 1:
@@ -999,6 +1096,11 @@ class NeuronWanModel(nn.Module):
     @staticmethod
     def _i2v_model_input(latents: torch.Tensor, condition: torch.Tensor) -> torch.Tensor:
         return torch.cat([latents, condition], dim=1)
+
+    @staticmethod
+    def _add_weighted(total: torch.Tensor, tensor: torch.Tensor, weight: torch.Tensor):
+        """``total`` (float32) plus ``weight[0] * tensor``, one term of a Spectrum forecast."""
+        return total + weight[0] * tensor.to(total.dtype)
 
     @staticmethod
     def _vae_input(
@@ -1062,6 +1164,20 @@ class NeuronWanModel(nn.Module):
             schedule = WanSchedule(host, device_timesteps)
             self._schedules[key] = schedule
         return scheduler, schedule
+
+    def prepare_forecast(
+        self, dit_steps: list[bool], low_noise: list[bool], spectrum, shape: torch.Size
+    ) -> Forecast:
+        weights: list[list[torch.Tensor] | None] = []
+        for i, run in enumerate(dit_steps):
+            if run:
+                weights.append(None)
+                continue
+            steps = [j for j in range(i) if dit_steps[j] and low_noise[j] == low_noise[i]]
+            row = spectrum_weights(steps, i, spectrum)
+            weights.append([torch.tensor([w], dtype=torch.float32).to(self.device) for w in row])
+        zeros = torch.zeros(shape, dtype=torch.float32).to(self.device)
+        return Forecast(weights, zeros, spectrum.history_size)
 
     # ---- text -----------------------------------------------------------------------------
 
@@ -1313,14 +1429,36 @@ class NeuronWanModel(nn.Module):
         boundary: float | None,
         condition: torch.Tensor | None = None,
         marks: StageMarks | None = None,
+        dit_steps: list[bool] | None = None,
+        forecast: Forecast | None = None,
     ) -> tuple[torch.Tensor, list]:
         """The UniPC loop over both experts; returns the final latents and the step marks.
 
+        ``dit_steps`` (``dit_step_mask``) marks the steps that run the DiT; ``None`` is all of them.
+        A skipped step reuses the last DiT step's noise prediction, after CFG: every rank already
+        holds it, so the step runs no DiT, no collective and no graph but the scheduler's. With
+        ``forecast`` it takes a weighted sum of the stage's last predictions instead.
         ``marks`` marks the start and the end of every step (``num_steps + 1`` marks).
         """
         marks = marks or StageMarks(device_events=False)
         step_marks = [marks.mark()]
-        for host_t, t in zip(schedule.timesteps, schedule.device_timesteps, strict=True):
+        if dit_steps is None:
+            dit_steps = [True] * len(schedule.timesteps)
+        noise_pred = None
+        history: list[torch.Tensor] = []  # the current stage's predictions, for ``forecast``
+        history_stage = None
+        for i, (host_t, t, run_dit) in enumerate(
+            zip(schedule.timesteps, schedule.device_timesteps, dit_steps, strict=True)
+        ):
+            if not run_dit:
+                if forecast is not None:
+                    total = forecast.zeros
+                    for noise, weight in zip(history, forecast.weights[i], strict=True):
+                        total = self._helper("add_weighted")(total, noise, weight)
+                    noise_pred = self.cast(total, latents.dtype)
+                latents = scheduler.step(noise_pred, host_t, latents, return_dict=False)[0]
+                step_marks.append(marks.mark())
+                continue
             index, use_guidance_2 = select_expert(
                 host_t,
                 boundary,
@@ -1355,6 +1493,11 @@ class NeuronWanModel(nn.Module):
                 do_true_cfg, guidance, positive_kwargs, negative_kwargs
             )
             noise_pred = self.cast(noise_pred, latents.dtype)
+            if forecast is not None:
+                low_noise = boundary is not None and host_t < boundary
+                if low_noise != history_stage:
+                    history, history_stage = [], low_noise
+                history = [*history, noise_pred][-forecast.history_size :]
             latents = scheduler.step(noise_pred, host_t, latents, return_dict=False)[0]
             step_marks.append(marks.mark())
         # Frees the solver history (it pins solver_order + 1 latents) and rewinds to step 0, so the
@@ -1403,8 +1546,13 @@ class NeuronWanModel(nn.Module):
         generators: list[torch.Generator] | None = None,
         image=None,
         max_sequence_length: int = 512,
+        noise_reuse: NoiseReuseParams | None = None,
+        spectrum=None,
     ) -> tuple[torch.Tensor | None, dict]:
         """Generate one video per generator for one prompt (and, for I2V, one first frame).
+
+        Step skipping: with ``noise_reuse`` a skipped step reuses the last noise prediction; with
+        ``spectrum`` (SGLang's ``SpectrumParams``) it forecasts the noise. Not both.
 
         Returns ``(videos, metrics)``: on the output rank a ``[n, 3, F, H, W]`` CPU tensor in
         [-1, 1] in the VAE dtype; ``None`` on the other ranks.
@@ -1434,7 +1582,20 @@ class NeuronWanModel(nn.Module):
         # model keeps; see NeuronFluxModel.generate).
         scheduler, schedule = self.prepare_timesteps(num_steps, flow_shift)
         boundary = boundary_timestep(boundary_ratio, scheduler.config.num_train_timesteps)
+        dit_steps = forecast = None
+        skipping = noise_reuse if noise_reuse is not None else spectrum
+        if skipping is not None:
+            low_noise = [boundary is not None and t < boundary for t in schedule.timesteps]
+            dit_steps = dit_step_mask(
+                low_noise,
+                skipping.warmup_steps,
+                skipping.window_size,
+                skipping.flex_window,
+                per_stage=spectrum is not None,
+            )
         noise = self.prepare_latents(height, width, num_frames, generators)
+        if spectrum is not None:
+            forecast = self.prepare_forecast(dit_steps, low_noise, spectrum, noise[0].shape)
         image_tensor = None
         if self.is_i2v:
             if image is None:
@@ -1475,6 +1636,8 @@ class NeuronWanModel(nn.Module):
                     boundary=boundary,
                     condition=condition,
                     marks=marks,
+                    dit_steps=dit_steps,
+                    forecast=forecast,
                 )
                 # Free the denoise-only device tensors before the VAE decode, the request's memory
                 # peak: the cross-attention K/V (about 100 MiB per context per rank at 1080p; the
@@ -1483,7 +1646,7 @@ class NeuronWanModel(nn.Module):
                 self._clear_cross_attention_kv_cache()
                 noise[i] = None
                 if i == n - 1:
-                    condition = prompt_embeds = negative_prompt_embeds = None
+                    condition = prompt_embeds = negative_prompt_embeds = forecast = None
                 decode_start = marks.mark()
                 video = self.decode(latents)
                 spans.append((denoise_start, decode_start, marks.mark()))
@@ -1495,12 +1658,15 @@ class NeuronWanModel(nn.Module):
         e2e_forward_seconds = time.perf_counter() - t_start
         # After the output rank's video copy: its device events are complete.
         step_seconds = [marks.seconds(a, b) for a, b in zip(step_marks, step_marks[1:])]
+        dit_seconds = step_seconds
+        if dit_steps is not None:
+            dit_seconds = [s for s, run in zip(step_seconds, dit_steps, strict=True) if run]
         metrics = {
             "text_encode_seconds": marks.seconds(text_start, condition_start),
             "vae_encode_seconds": marks.seconds(condition_start, condition_end),
             "denoise_seconds": sum(marks.seconds(start, end) for start, end, _ in spans),
             "denoise_step_seconds": step_seconds,
-            "denoise_step_p50_seconds": statistics.median(step_seconds) if step_seconds else 0.0,
+            "denoise_step_p50_seconds": statistics.median(dit_seconds) if dit_seconds else 0.0,
             "vae_decode_seconds": sum(marks.seconds(start, end) for _, start, end in spans),
             "e2e_forward_seconds": e2e_forward_seconds,
             "num_videos": n,
@@ -1508,6 +1674,7 @@ class NeuronWanModel(nn.Module):
             "width": width,
             "num_frames": num_frames,
             "num_steps": len(step_seconds),
+            "num_dit_steps": None if dit_steps is None else sum(dit_steps),
             "guidance_scale": guidance_low,
             "guidance_scale_2": guidance_high,
             "flow_shift": flow_shift,
@@ -1522,7 +1689,7 @@ class NeuronWanModel(nn.Module):
 
 def describe(metrics: dict[str, Any]) -> str:
     """One log line for a request's metrics, in the format the device end-to-end test parses."""
-    return (
+    line = (
         "[NeuronWan] {task} {width}x{height}x{num_frames} steps={num_steps} "
         "flow_shift={flow_shift} boundary={boundary_ratio} guidance={guidance_scale}/"
         "{guidance_scale_2} cfg_parallel={cfg_parallel_size} e2e_forward={e2e:.3f}s "
@@ -1537,3 +1704,6 @@ def describe(metrics: dict[str, Any]) -> str:
         dec=metrics["vae_decode_seconds"],
         **metrics,
     )
+    if metrics["num_dit_steps"] is not None:
+        line += f" dit_steps={metrics['num_dit_steps']}"
+    return line

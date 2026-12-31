@@ -110,6 +110,7 @@ KNOBS: dict = {
     "SGLANG_NEURON_DISABLE_NKI_KERNELS": DEBUG,
     # the diffusion platform's Wan2.2 pipelines (diffusion/envs.py, autoencoder_kl_wan.py)
     "SGLANG_NEURON_WAN_VAE_PATCH_PARALLEL_SIZE": CONFIG,
+    "SGLANG_NEURON_WAN_NOISE_REUSE": CONFIG,
     "SGLANG_NEURON_VAE_MAX_DEVICE_GATHER_BYTES": CONFIG,
     "SGLANG_NEURON_WAN_SAVE_VIDEO_PT": DEBUG,
     # the diffusion platform's LingBot-World pipeline (diffusion/envs.py, lingbot_pipeline.py)
