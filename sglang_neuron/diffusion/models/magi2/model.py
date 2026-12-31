@@ -33,6 +33,10 @@ _AUDIO_RATE, _AUDIO_HOP = 44100, 1024
 _VAE_STRIDE = (4, 16, 16)
 #: prompts whose text features are kept (oldest dropped first)
 _TEXT_CACHE_SIZE = 16
+#: the rank that decodes the audio on its cores: one without an encoder (the Wan2.2 encoder is on ranks 0-7, the EAR
+#: encoder on 8-15) and off device 0, whose ranks hold the most (rank 0 also keeps the host stages); its samples go to
+#: rank 0
+AUDIO_RANK = 16
 #: host threads for rank 0's host stages (text encoder, VAE decoders); the workers run 1 otherwise
 _HOST_THREADS = int(os.environ.get("MAGI2_HOST_THREADS", str(max(1, (os.cpu_count() or 2) // 2))))
 
@@ -117,7 +121,9 @@ class NeuronMagi2Model:
         self.front = self.text_encoder = self.condition_encoder = None
         self._text_cache: dict[str, torch.Tensor] = {}
         on_device = torch.device(device).type != "cpu"
-        if on_device and os.environ.get("MAGI2_DEVICE_TEXT", "1") == "1":
+        # the text encoder on the devices with FP8 experts; with BF16 experts its ~0.84 GB a rank (and its graphs)
+        # leave no room for the decoders' graphs at 540p, so it runs on rank 0's host. MAGI2_DEVICE_TEXT: A/B only
+        if on_device and os.environ.get("MAGI2_DEVICE_TEXT", "1" if self.dit.fp8 else "0") == "1":
             from sglang_neuron.diffusion.models.magi2.text_encoder import NeuronTextEncoder
 
             # the language model on every rank (TP 8 x PP 8); rank 0's host keeps the embedding and vision tower
@@ -132,8 +138,8 @@ class NeuronMagi2Model:
         self.video_decoder = self.audio_decoder = None
         if on_device:
             self.video_decoder = ShardedTurboDecoder(self.turbo_vae or self._load_turbo_vae(), self.dit.mesh, device)
-            if self.is_output_rank:
-                self.audio_decoder = NeuronEarDecoder(self.ear_vae, device)
+            if self.rank == AUDIO_RANK:
+                self.audio_decoder = NeuronEarDecoder(self._load_ear_vae(), device)
         dist.barrier()
         logger.info("MAGI-2 rank %d loaded in %.1f s", self.rank, time.perf_counter() - t0)
         self._warmed: set = set()
@@ -174,9 +180,6 @@ class NeuronMagi2Model:
         from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_text import (
             _Magi2BaseTextEncoder,
         )
-        from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_vae import (
-            Magi2EarLoader,
-        )
         from transformers import AutoProcessor, Qwen3_5Model
 
         text_path = os.path.join(self.model_path, "text_encoder")
@@ -190,7 +193,7 @@ class NeuronMagi2Model:
             self.encoder = _Magi2BaseTextEncoder(model).eval().requires_grad_(False)
         self.processor = AutoProcessor.from_pretrained(text_path, local_files_only=True)
         self.turbo_vae = self._load_turbo_vae()
-        self.ear_vae = Magi2EarLoader.load_vae(Path(self.model_path) / "ear_vae").eval()
+        self.ear_vae = self._load_ear_vae()
 
     def _wan(self):
         """The Wan2.2 VAE encoder (first frames and visual references), loaded on rank 0's first use."""
@@ -208,6 +211,13 @@ class NeuronMagi2Model:
                     mock.patch.object(wanvae, "get_sp_parallel_rank", lambda: 0):
                 self._wan_encoder = Magi2BaseWanLoader.load_vae(Path(self.model_path) / "vae").eval()
         return self._wan_encoder
+
+    def _load_ear_vae(self):
+        from pathlib import Path
+
+        from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_vae import Magi2EarLoader
+
+        return Magi2EarLoader.load_vae(Path(self.model_path) / "ear_vae").eval()
 
     def _load_turbo_vae(self):
         from pathlib import Path
@@ -431,23 +441,37 @@ class NeuronMagi2Model:
                                                               torch.float32)
         z = (z / scale + shift).to(z.dtype)
         t0 = time.perf_counter()
+        video_error = None
         if self.video_decoder is not None:
-            pixels = self.video_decoder.decode(z, output=self.is_output_rank)
+            try:
+                pixels = self.video_decoder.decode(z, output=self.is_output_rank)
+            except Exception as error:  # rank 0's own part: it still joins the audio broadcast below
+                if not self.is_output_rank:
+                    raise
+                video_error = error
         elif self.is_output_rank:
             with _host_threads():
                 pixels = self.turbo_vae.decode(z, group=None, return_uint8_thwc=True)
         self.video_decode_seconds = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        if self.video_decoder is not None:
+            # AUDIO_RANK's cores decode; its samples (or its error) reach every rank
+            samples = None
+            if self.rank == AUDIO_RANK:
+                try:
+                    samples = self.audio_decoder.decode(audio).float().contiguous()
+                except Exception as error:  # noqa: BLE001 - raised on every rank by the broadcast
+                    samples = error
+            samples = _broadcast_tensor(samples, src=AUDIO_RANK)
         if not self.is_output_rank:
             return None, None
-        t0 = time.perf_counter()
-        frames = _video_frames(pixels, fps)
-        if self.audio_decoder is not None:
-            samples = self.audio_decoder.decode(audio).float().numpy()
-        else:
+        if video_error is not None:
+            raise video_error
+        if self.video_decoder is None:
             with _host_threads():
-                samples = self.ear_vae.decode(audio).float().cpu().numpy()
+                samples = self.ear_vae.decode(audio).float().cpu()
         self.audio_decode_seconds = time.perf_counter() - t0
-        return frames, samples
+        return _video_frames(pixels, fps), samples.numpy()
 
     @torch.no_grad()
     def generate(self, prompt: str, *, height: int, width: int, num_frames: int, fps: float, num_steps: int,

@@ -17,7 +17,8 @@ One SGLang stage (`NeuronMagi2Stage`) runs the whole request on every rank in lo
 
 - the first frame and the references, encoded on the device by the Wan2.2 VAE encoder (images, videos) and the EAR
   VAE encoder (audios), as SGLang's `Magi2BaseReferenceStage` does (`encoders.py`);
-- the Qwen3.5-27B text encoder on the device, TP8 x PP8 over the DiT's groups (`text_encoder.py`; the vision tower and
+- the Qwen3.5-27B text encoder on the device with FP8 experts (with BF16 experts on rank 0's host: its ~0.84 GB a
+  rank leaves no room for the decoders' graphs), TP8 x PP8 over the DiT's groups (`text_encoder.py`; the vision tower and
   the embedding stay on rank 0's host); an encoded prompt is cached, so a repeated prompt skips it;
 - the denoise loop: one compiled graph per layer kind and sequence length. The rows (video, audio, references, text)
   are split over the 64 ranks, 912 a rank at 540p; the first frame and the references are clean rows;
@@ -26,7 +27,8 @@ One SGLang stage (`NeuronMagi2Stage`) runs the whole request on every rank in lo
   rounding;
 - each rank's decoded block copied to the host and handed to rank 0 through shared memory, where the frames are
   assembled (no device-side gather of the whole video);
-- the EAR audio VAE decode on rank 0's cores, its transposed convolutions run as polyphase convolutions.
+- the EAR audio VAE decode on rank 16's cores (no encoder there, off device 0), while rank 0 assembles the frames;
+  its transposed convolutions run as polyphase convolutions.
 
 The DiT is BF16 with FP32 accumulation, and its hot spots are NKI kernels:
 
@@ -159,7 +161,9 @@ server, 43.1-43.4 s at the client for any prompt that fits the graphs (a ~300-wo
 Measured as the cookbook measures GPUs (its "GPU measurement method and warmup"): the slowest rank's time from the
 pipeline's entry through the audio and video decodes (no loading, HTTP or MP4 encoding), on a request that follows
 another. With the current video decode (each rank's block through shared memory), the FP8 540p request takes
-**42.06 s** (video decode 1.22 s, was 1.7 s).
+**42.08 s** (video decode 1.25 s, was 1.7 s; the audio decode overlaps the frame assembly). BF16 (text encoder on
+the host): **43.33 s**. FP8 against BF16 on Trn2 (the cookbook's quality method): PSNR 18.68 dB, LPIPS 0.287, PCM
+cosine 0.976.
 
 **720p.** The cookbook's 720p text-to-audio-video workload: 1280 x 720, 25 fps, 250 frames (10 s), 16 steps, seed 42,
 227328 rows; it runs with FP8 experts (BF16 does not fit: device 0 holds 74.5 GB of its 96 GB with FP8, and BF16 adds
@@ -210,8 +214,6 @@ BF16 run, on a 1024-row sequence (441 valid rows of text, video and audio):
   is bound by its gathers and scatter-adds).
 - 720p runs with FP8 experts only (BF16 does not fit, above). Its blocked attention takes at most 32768 query rows a
   core a launch (longer launches gave wrong rows, from about 48k rows a core), so 720p takes 4 launches a layer.
-- With BF16 experts, a 540p request currently runs out of device memory loading the audio decoder (the encoders on
-  the device took the room); being fixed.
 - Validated at 540p (896 x 512, 12.5 fps) and 720p (1280 x 720, 25 fps). Other resolutions need `MAGI2_WARMUP=` and compile on their first request; the
   video decode takes any latent size (one the 8 x 8 grid does not divide is padded and the padding zeroed before every
   halo exchange: 832 x 464 decodes within one 8-bit level of the host decode).
@@ -233,11 +235,11 @@ BF16 run, on a 1024-row sequence (441 valid rows of text, video and audio):
 一个 SGLang stage（`NeuronMagi2Stage`）在所有 rank 上同步跑完整个请求：
 
 - 首帧和参考输入在设备上编码：图片 / 视频用 Wan2.2 VAE encoder，音频用 EAR VAE encoder，做法同 SGLang 的 `Magi2BaseReferenceStage`（`encoders.py`）；
-- Qwen3.5-27B 文本编码在设备上，沿用 DiT 的通信组做 TP8 × PP8（`text_encoder.py`；vision tower 和 embedding 留在 rank 0 的 host），同 prompt 有缓存；
+- Qwen3.5-27B 文本编码：FP8 专家时在设备上（BF16 专家时在 rank 0 的 host 上：它每 rank 约 0.84 GB，会挤掉解码器的图），沿用 DiT 的通信组做 TP8 × PP8（`text_encoder.py`；vision tower 和 embedding 留在 rank 0 的 host），同 prompt 有缓存；
 - 去噪循环：按层类型和序列长度各编一张图，行（视频、音频、参考、文本）切到 64 个 rank 上（540p 每 rank 912 行），首帧和参考是干净行；
 - TurboVAE 视频解码在同样 64 个 rank 上按 8×8 空间网格切分（每个 3×3 卷积前交换 1 像素 halo），与 host 解码结果在设备浮点舍入范围内一致；
 - 每个 rank 把解码出的块拷到 host，经共享内存交给 rank 0 拼帧（不在设备上 gather 整段视频）；
-- EAR 音频 VAE 在 rank 0 上解码（转置卷积改写为 polyphase 卷积）。
+- EAR 音频 VAE 在 rank 16 上解码（那里没有 encoder，也不在 device 0 上），与 rank 0 拼帧重叠（转置卷积改写为 polyphase 卷积）。
 
 DiT 是 BF16 + FP32 累加，热点全是 NKI kernel：
 
@@ -274,7 +276,7 @@ SGLang cookbook 的 540p 负载（上面的 prompt，896×512，12.5 fps，125 �
 - FP8 + Cache-DiT（请求的 `enable_cache_dit`，`magi2_base_16step` preset：第 8、10、11、13、14 步中间层复用二阶 TaylorSeer 估计，首尾各 2 层每步都跑）：**31.29 s**（客户端 31.9–32.0 s），1.36×，与关 Cache-DiT 的 PSNR 35.06 dB。
 - FP8 + 一张参考图：47.75 s（文本编码 1.06 s、参考编码 0.69 s、去噪 44.11 s，62464 行每步 2.753 s）；encoder 在 host 上时是 63.3 s（文本编码 14.2 s、参考编码 3.1 s）。
 
-测量口径与 cookbook 的 GPU 测量方法一致：最慢 rank 从 pipeline 入口到音频、视频解码完成的时间（不含加载、HTTP、MP4 编码），取前一个请求之后的请求。当前视频解码（每 rank 的块经共享内存交给 rank 0）下，FP8 540p 请求 **42.06 s**（视频解码 1.22 s，原 1.7 s）。
+测量口径与 cookbook 的 GPU 测量方法一致：最慢 rank 从 pipeline 入口到音频、视频解码完成的时间（不含加载、HTTP、MP4 编码），取前一个请求之后的请求。当前视频解码（每 rank 的块经共享内存交给 rank 0）下，FP8 540p 请求 **42.08 s**（视频解码 1.25 s，原 1.7 s；音频解码与拼帧重叠）。BF16（text encoder 在 host）：**43.33 s**。Trn2 上 FP8 对 BF16（cookbook 的画质口径）：PSNR 18.68 dB、LPIPS 0.287、PCM cosine 0.976。
 
 **720p**：cookbook 的 720p 文生音视频负载（1280×720，25 fps，250 帧 / 10 秒，16 步，seed 42，227328 行），FP8 专家（BF16 放不下：FP8 时 device 0 已用 96 GB 中的 74.5 GB，BF16 每个 rank 再多 5.4 GB，一个 device 4 个 rank）。
 
@@ -310,7 +312,6 @@ SGLang cookbook 的 540p 负载（上面的 prompt，896×512，12.5 fps，125 �
 
 - FP8 为 weight-only（double-row 的 FP8 行实测只快 1.5%、误差 1.5 倍：expert kernel 受 gather / scatter-add 限制）。
 - 720p 只支持 FP8 专家（BF16 放不下，见性能一节）。blocked attention 每次 launch 每核最多 32768 行 query（更长的 launch 约 4.8 万行/核起结果错误），720p 每层 4 次 launch。
-- BF16 专家下 540p 请求目前在加载音频解码器时显存不足（设备上的 encoder 占了空间），修复中。
 - 在 540p（896×512，12.5 fps）和 720p（1280×720，25 fps）验证。其他分辨率要用 `MAGI2_WARMUP=`，在首个请求时编译自己的图；视频解码支持任意 latent 尺寸（8×8 网格除不尽时补边，并在每次 halo 交换前清零，832×464 与 host 解码差不超过 1 个 8-bit 级）。
 - 一个 server 只能容纳一种分辨率的图：第二种分辨率会在设备上再加载一套图导致显存不足（`Failed to allocate resource`），换分辨率需重启 server。
 - warmup 只覆盖文生音视频；参考输入的图（每张图对应一种图片数量和尺寸）按需编译。
