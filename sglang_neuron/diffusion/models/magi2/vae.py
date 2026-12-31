@@ -10,12 +10,17 @@ chunk), so a grid row is an SP group and a grid column a TP group, the two group
 Every layer of the decoder is local to a block except its 3 x 3 spatial convolutions, which first take a one-pixel
 halo of their neighbours' edges (width over the SP group, then height over the TP group on the width-padded tensor,
 so the corners come with it; zeros on the frame border, the convolutions' own zero padding). The result is the
-unsharded decode. The output blocks are gathered over the world in the same graph and rank 0 assembles the frames.
+unsharded decode. Each rank copies its own output block to the host and hands it to rank 0 through shared memory
+(the 64 ranks are one host's), where the frames are assembled.
 """
 
 from __future__ import annotations
 
+import os
+import time
+
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor
 
@@ -163,8 +168,11 @@ class ShardedTurboDecoder:
         self.row, self.col = grid_place(self.rank)
         masks = {k: v.to(device) for k, v in neighbour_masks(self.rank).items()}
         self._consts = {"sp": mesh.sp_group, "tp": mesh.tp_group, **masks}
-        self._world = mesh.world_group
         self._graphs = {}
+        # the shared-memory files' names: one token for this decoder on every rank (the 64 ranks are one host's)
+        token = [f"{os.getpid()}_{time.time_ns()}"]
+        dist.broadcast_object_list(token, src=0)
+        self._token, self._calls = token[0], 0
 
     def _graph(self, first: bool, padded: bool, block_h: int):
         key = (first, padded, block_h)
@@ -174,15 +182,13 @@ class ShardedTurboDecoder:
 
             if self.decoder is None:
                 self.decoder = self.vae.decoder.to(self.device)
-            decoder, consts, world = self.decoder, self._consts, self._world
+            decoder, consts = self.decoder, self._consts
 
             def fn(z, w_before, w_after, h_before, h_after, valid):
                 c = {**consts, "w_before": w_before, "w_after": w_after, "h_before": h_before, "h_after": h_after}
                 if padded:
                     c.update(valid=valid, block_h=block_h)
-                out = decode_block(decoder, z, c, first)
-                # the probe lets a rank that does not read the frames retire the launch
-                return _all_gather(out.contiguous(), world, mesh_mod.WORLD), out.reshape(-1)[:1].float()
+                return decode_block(decoder, z, c, first)[0]  # [3, T, bh, bw]: this rank's block
 
             graph = self._graphs[key] = compile_graph(fn, VAE_COMPILER_ARGS, f"video decoder graph {key}")
         return graph
@@ -192,16 +198,28 @@ class ShardedTurboDecoder:
         h, w = z.shape[-2] // rows, z.shape[-1] // cols
         return z[..., self.row * h:(self.row + 1) * h, self.col * w:(self.col + 1) * w]
 
-    @staticmethod
-    def _assemble(gathered: Tensor) -> Tensor:
-        """The host world gather [64, 3, T, bh, bw] -> frames [T, H, W, 3] uint8 on the host."""
+    def _path(self, rank: int) -> str:
+        return f"/dev/shm/magi2_vae_{self._token}_{self._calls}_{rank}.npy"
+
+    def _hand_over(self, block: Tensor, output: bool) -> Tensor | None:
+        """Every rank's decoded block [T, bh, bw, 3] uint8 (host) to the output rank, through shared memory: each
+        rank writes its own (in parallel, ~1/64 of the frames), one host barrier, then the output rank maps all 64
+        and places them -> frames [T, rows * bh, cols * bw, 3] there, None elsewhere. A device all-gather instead
+        sends every rank the whole output and leaves one rank to copy it all to the host (~2 GB/s)."""
+        import numpy as np
+
+        np.save(self._path(self.rank), block.numpy())
+        dist.barrier()  # every block is written
+        if not output:
+            return None
         rows, cols = GRID
-        g = gathered
-        _, ch, t, bh, bw = g.shape
+        t, bh, bw, ch = block.shape
         out = torch.empty(t, rows * bh, cols * bw, ch, dtype=torch.uint8)
         for r in range(mesh_mod.WORLD):
             row, col = grid_place(r)
-            out[:, row * bh:(row + 1) * bh, col * bw:(col + 1) * bw] = g[r].permute(1, 2, 3, 0).to(torch.uint8)
+            out[:, row * bh:(row + 1) * bh, col * bw:(col + 1) * bw] = torch.from_numpy(
+                np.load(self._path(r), mmap_mode="r"))
+            os.unlink(self._path(r))
         return out
 
     @torch.no_grad()
@@ -229,18 +247,18 @@ class ShardedTurboDecoder:
         pieces = []
         for window in windows:
             first = window.output.start == 0
-            gathered, probe = self._graph(first, padded, bh)(block[:, :, window.latent].contiguous().to(self.device),
-                                          c["w_before"], c["w_after"], c["h_before"], c["h_after"], valid)
-            if output:
-                host = gathered.cpu()  # whole: an eager slice of a device tensor would run on the device
-                frames = self._assemble(host[:, :, window.trim_left:host.shape[2] - window.trim_right])
-                scale = frames.shape[1] // (bh * rows)
-                pieces.append(frames[:, :height * scale, :width * scale])
-            else:
-                probe.cpu()
-        if not output:
+            out = self._graph(first, padded, bh)(block[:, :, window.latent].contiguous().to(self.device),
+                                                 c["w_before"], c["w_after"], c["h_before"], c["h_after"], valid)
+            host = out.cpu()  # whole: an eager slice of a device tensor would run on the device
+            # [3, T, bh, bw] 0..255 integers in bf16 -> [T, bh, bw, 3] uint8 (exact)
+            pieces.append(host[:, window.trim_left:host.shape[1] - window.trim_right].permute(1, 2, 3, 0)
+                          .to(torch.uint8))
+        self._calls += 1
+        frames = self._hand_over(torch.cat(pieces).contiguous(), output)
+        if frames is None:
             return None
-        frames = torch.cat(pieces)
+        scale = frames.shape[1] // (bh * rows)
+        frames = frames[:, :height * scale, :width * scale]
         if frames.shape[0] != total:
             raise RuntimeError(f"decoded {frames.shape[0]} frames, expected {total}")
         return frames

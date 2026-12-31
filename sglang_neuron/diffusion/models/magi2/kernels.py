@@ -58,6 +58,73 @@ def attention(q: Tensor, k: Tensor, v: Tensor, sink: Tensor, tail: int, tail_use
                                       tail_used.reshape(1).to(torch.int32), sink.reshape(1, 1).float())[0]
 
 
+#: K / V blocks of the blocked attention (one an SP rank's worth of rows: Lp / 8, which fits SBUF up to 720p)
+ATTENTION_BLOCKS = 8
+#: the blocked attention's offset band: how far above c a score may go (fp32 sums of up to ~2.3e5 keys of
+#: exp(s - c) * |v| stay far from overflow), and how far c sits above the row's own score
+OVER_MARGIN, SELF_MARGIN = 60.0, 2.0
+
+
+def key_bound(k_norm: Tensor, head_dim: int, margin: float = 1.01) -> float:
+    """B_k >= every key's norm: the keys are ``rms(k) * w`` (sum of squares of rms(k) = D) and RoPE rotates
+    feature pairs, so ``||k|| <= sqrt(D) * max|w|`` (over every modality's weight); ``margin`` covers the bf16
+    rounding of k."""
+    return float(k_norm.float().abs().max()) * head_dim ** 0.5 * margin
+
+
+def _row_offset(q: Tensor, k: Tensor, k_bound: Tensor) -> Tensor:
+    """The per-row offset c [L, 1] fp32 the blocked kernel subtracts before the exp, in place of the row's running
+    max: ``max(s_ii + SELF_MARGIN, ||q_i|| * B_k - OVER_MARGIN)`` (q [L, D], k [L, D], row i's own key k_i). No
+    score exceeds c by more than OVER_MARGIN (Cauchy-Schwarz), and the row's largest score is at least s_ii, at most
+    SELF_MARGIN below c, so ``exp(s - c)`` neither overflows the fp32 sums nor underflows."""
+    s_self = (q.float() * k.float()).sum(-1, keepdim=True)
+    cb = q.float().pow(2).sum(-1, keepdim=True).sqrt() * k_bound.float()
+    return torch.maximum(s_self + SELF_MARGIN, cb - OVER_MARGIN)
+
+
+def blocked_attention(q: Tensor, k: Tensor, v: Tensor, keep: Tensor, sink: Tensor, k_bound: Tensor,
+                      n_pad: Tensor) -> Tensor:
+    """One head over a long sequence (kernels/magi2_attention.py): q [L, D] bf16 scaled by ``D ** -0.5``; k / v
+    [L, D] bf16 in the same row order as q (any order: no causal mask) with the padding rows zeroed; keep [L, 1]
+    (1 on a real key); sink [1] fp32; k_bound [1] fp32 (>= every key's norm); n_pad [1, 1] fp32 (the padding rows)
+    -> [L, D] bf16."""
+    from sglang_neuron.utils.hardware_config import get_logical_nc_config
+
+    L, D = q.shape
+    if _on_host(q):
+        real = keep.reshape(-1) > 0
+        return attention_reference(q, k[real], v[real], sink.reshape(()))
+    groups, n = get_logical_nc_config(), ATTENTION_BLOCKS
+    c = _row_offset(q, k, k_bound)  # [L, 1]: row i's own key is k row i
+    kb = k.view(n, L // n, D).transpose(1, 2).contiguous()
+    vb = v.view(n, L // n, D).contiguous()
+    pieces = _attention_pieces(L, groups)
+    rows = L // pieces  # one launch's query rows, split into the row groups
+    out = []
+    for i in range(pieces):
+        qp, cp = q[i * rows:(i + 1) * rows], c[i * rows:(i + 1) * rows]
+        q_t = qp.view(groups, rows // groups, D).transpose(1, 2).contiguous()
+        c_t = cp.view(groups, rows // groups).to(torch.bfloat16)
+        fix = torch.exp(sink.float().reshape(()) - c_t.float())
+        o = _device().blocked_attention_launch(q_t, kb, vb, c_t, fix, n_pad.float(), roll=-1)  # [rows / G, G * D]
+        out.append(o.view(rows // groups, groups, D).transpose(0, 1).reshape(rows, D))
+    return out[0] if pieces == 1 else torch.cat(out)
+
+
+#: query rows one core of a blocked-attention launch takes at most. Measured at 720p (113664 rows a core in one
+#: launch): rows up to 46848 exact, from 48128 on wrong (rel. error ~8, static and rolled blocks alike), so longer
+#: sequences take several launches (each reads every key / value block again).
+BLOCKED_ROWS_PER_CORE = 32768
+
+
+def _attention_pieces(rows: int, groups: int) -> int:
+    """The fewest launches that keep a core's query rows within BLOCKED_ROWS_PER_CORE, each a multiple of 128."""
+    for pieces in range(1, rows // (groups * 128) + 1):
+        if rows % (pieces * groups * 128) == 0 and rows // (pieces * groups) <= BLOCKED_ROWS_PER_CORE:
+            return pieces
+    raise ValueError(f"{rows} query rows do not split into launches of at most {BLOCKED_ROWS_PER_CORE} rows a core")
+
+
 # ---------------------------------------------------------------------------
 # Routed experts
 # ---------------------------------------------------------------------------
@@ -137,6 +204,20 @@ def routed_experts(x: Tensor, affinities: Tensor, gate_up: Tensor, down: Tensor,
     return _expert_major(x, affinities, gate_up, down, gate_up_scale, down_scale)
 
 
+#: the bytes a partition gives find_nonzero_indices' index init: past one chunk it sets its whole [columns, T]
+#: output to -1 in one SBUF tile, (columns / LNC) * T / 128 int32 a partition (720p: 32 columns, 227 KB > SBUF)
+NONZERO_INIT_BYTES = 64 * 1024
+
+
+def _nonzero_columns(tokens: int, local: int) -> int:
+    """The experts (columns) a find_nonzero_indices call takes: all of them (540p), or for long sequences the most
+    (a power of two dividing ``local``) whose -1 init fits NONZERO_INIT_BYTES (it is per LNC shard: half of them)."""
+    cols = local
+    while cols > 2 and cols % 2 == 0 and (cols // 2) * (tokens // 128) * 4 > NONZERO_INIT_BYTES:
+        cols //= 2
+    return cols
+
+
 def _expert_major(x: Tensor, affinities: Tensor, gate_up: Tensor, down: Tensor, gate_up_scale: Tensor | None = None,
                   down_scale: Tensor | None = None) -> Tensor:
     """:func:`routed_experts` on the expert-major kernel (kernels/magi2_experts.py), which reads each expert's tokens
@@ -150,9 +231,12 @@ def _expert_major(x: Tensor, affinities: Tensor, gate_up: Tensor, down: Tensor, 
     if tokens % block:
         raise ValueError(f"{tokens} rows are not a multiple of the expert block {block}")
     selected = (affinities != 0).to(torch.float32)
-    indices, per_expert = wrap_nki(_find_nonzero_indices)[get_logical_nc_config()](
-        input_tensor=selected, col_start_id=torch.zeros(1, dtype=torch.int32, device=x.device), n_cols=local,
-        chunk_size=_chunk(tokens, _MAX_CHUNK))
+    find = wrap_nki(_find_nonzero_indices)[get_logical_nc_config()]
+    cols = _nonzero_columns(tokens, local)
+    found = [find(input_tensor=selected, col_start_id=torch.full((1,), c, dtype=torch.int32, device=x.device),
+                  n_cols=cols, chunk_size=_chunk(tokens, _MAX_CHUNK)) for c in range(0, local, cols)]
+    indices, per_expert = (found[0] if len(found) == 1 else
+                           (torch.cat([f[0] for f in found]), torch.cat([f[1] for f in found])))
     blocks = torch.div(per_expert.reshape(1, -1).to(torch.int32) + (block - 1), block, rounding_mode="floor")
     block_end = blocks + torch.arange(local, device=x.device, dtype=torch.int32)[None] * (tokens // block)
     # the blocks, and one of padding for the pipeline's prefetch past the last

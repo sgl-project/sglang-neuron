@@ -11,6 +11,7 @@ import nki.language as nl
 from nkilib.core.attention.attention_cte import attention_cte
 
 from sglang_neuron.diffusion.kernels.fgcc import allgather_matmul, matmul_reduce_scatter
+from sglang_neuron.diffusion.kernels.magi2_attention import magi2_blocked_attention
 from sglang_neuron.diffusion.kernels.magi2_experts import magi2_routed_experts, magi2_router
 from sglang_neuron.diffusion.kernels.magi2_mhc import magi2_mhc_post, magi2_mhc_pre
 from sglang_neuron.diffusion.neuron_api import wrap_nki_kernel
@@ -26,6 +27,7 @@ def _attention(q, k, v, k_tail, v_tail, tail_used, sink):
 
 
 attention_launch = wrap_nki_kernel(_attention, supported_lnc=(1, 2))
+blocked_attention_launch = wrap_nki_kernel(magi2_blocked_attention, supported_lnc=(1, 2))
 routed_experts_launch = wrap_nki_kernel(magi2_routed_experts, supported_lnc=(1, 2))
 router_launch = wrap_nki_kernel(magi2_router, supported_lnc=(1, 2))
 mhc_post_launch = wrap_nki_kernel(magi2_mhc_post, supported_lnc=(1, 2))

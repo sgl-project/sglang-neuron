@@ -260,11 +260,19 @@ def _attention_branch(w: Magi2NeuronLayer, inp: Tensor, p: dict, mesh: dict) -> 
     k = _rope(_rms(k) * kw, p["cos"], p["sin"], 1.0)
     # Ulysses: head s of this TP shard over every row; key / value: the shard's head over every row
     q = _all_to_all(q.transpose(0, 1), sp).reshape(-1, d)
-    # the keys in sequence order; the valid ones are every row before the last _key_tail (the padding is shorter),
-    # then p["tail_used"] of those
-    k = _sequence_order(_all_gather(k.reshape(rows, d), sp, mesh_mod.SP), p["sp_rotated"])
-    v = _sequence_order(_all_gather(v.contiguous(), sp, mesh_mod.SP), p["sp_rotated"])
-    o = kernels.attention(q, k, v, w.sink, _key_tail(k.shape[0]), p["tail_used"])
+    if rows * mesh_mod.SP > NKILIB_ATTENTION_ROWS:
+        # past nkilib's flash attention: the blocked kernel, its code linear in the rows. The padding keys are
+        # zeroed (the kernel takes their runtime count off every row), so the gather order is the query order
+        keep = p["key_keep"]
+        k = _all_gather(k.reshape(rows, d) * keep, sp, mesh_mod.SP)
+        v = _all_gather((v * keep).contiguous(), sp, mesh_mod.SP)
+        o = kernels.blocked_attention(q, k, v, _all_gather(keep, sp, mesh_mod.SP), w.sink, w.k_bound, p["n_pad"])
+    else:
+        # the keys in sequence order; the valid ones are every row before the last _key_tail (the padding is
+        # shorter), then p["tail_used"] of those
+        k = _sequence_order(_all_gather(k.reshape(rows, d), sp, mesh_mod.SP), p["sp_rotated"])
+        v = _sequence_order(_all_gather(v.contiguous(), sp, mesh_mod.SP), p["sp_rotated"])
+        o = kernels.attention(q, k, v, w.sink, _key_tail(k.shape[0]), p["tail_used"])
     o = _all_to_all(o.reshape(mesh_mod.SP, rows, d), sp).transpose(0, 1)
     o = (o.float() * torch.sigmoid(g)[..., None]).flatten(1).to(torch.bfloat16)
     if w.fgcc:
@@ -273,15 +281,18 @@ def _attention_branch(w: Magi2NeuronLayer, inp: Tensor, p: dict, mesh: dict) -> 
     return _reduce_scatter(y, tp, mesh_mod.TP)
 
 
-#: the longest padded sequences measured to run (rows): BF16 runs 540p (one reference image at 540p, 62464 rows, takes
-#: rank 0 past its HBM); FP8 experts (5.4 GB a rank freed) run 540p with one reference image. Longer sequences wait
-#: on the attention: nkilib's attention_cte unrolls every query and key tile, so its code grows with the square of
-#: the rows (720p, ~229k rows: in 16384-row query chunks it compiles, but a layer graph's PE code alone is 284 MB
-#: and the graphs no longer load beside the weights)
 #: the text embedding graph's rows: every prompt up to them (the longest a 540p sequence takes) shares one graph
 TEXT_ROWS = 1024
+#: the longest sequence (rows) that runs nkilib's flash attention (faster: 540p's layer 24.5 ms against the blocked
+#: kernel's 28.8 ms). nkilib's attention_cte unrolls every query and key tile, so its code grows with the square of
+#: the rows (720p in 16384-row query chunks compiles, but a layer graph's PE code alone is 284 MB and the graphs no
+#: longer load beside the weights); past it the blocked kernel (kernels/magi2_attention.py), linear in the rows
+NKILIB_ATTENTION_ROWS = 62464
+#: the longest padded sequences measured to run (rows). BF16: 540p (540p with one reference image, 62464 rows, takes
+#: rank 0 past its HBM). FP8 experts (5.4 GB a rank freed): 720p at 25 fps for 10 s (227328 rows, 74.5 GB of a
+#: device's 96 GB on device 0)
 MAX_ROWS_BF16 = 58368
-MAX_ROWS_FP8 = 62464
+MAX_ROWS_FP8 = 227328
 
 
 def _key_tail(total: int) -> int:
@@ -535,6 +546,9 @@ def load_layer(ckpt: _Checkpoint, arch: Magi2Arch, layer: int, rank: int, device
     del qkv, linear_g
     put("proj", _cols_t(ckpt, pre + "attention.linear_proj.weight", m, H * d * t, H * d * (t + 1)))
     put("sink", ckpt.get(pre + "attention.sinks")[H * t + s:H * t + s + 1])
+    # the blocked attention's bound of every key's norm (RMS-normed keys: sqrt(D) * max|k_norm|), an input so the
+    # layers share one graph
+    put("k_bound", torch.tensor([kernels.key_bound(ckpt.get(pre + "attention.k_norm.weight"), d)]))
     if not w.moe:
         f = arch.intermediate_size // mesh_mod.TP
         put("mlp_norm", ckpt.get(pre + "mlp.pre_norm.weight").view(m, -1))
@@ -736,6 +750,10 @@ class Magi2NeuronDiT(nn.Module):
             "tail_used": torch.tensor([valid - (total - _key_tail(total))], dtype=torch.int32).to(dev),
             **self._constants,
         }
+        if total > NKILIB_ATTENTION_ROWS:
+            # the blocked attention: which of the TP group's rows are real keys, and how many are padding in all
+            tensors["key_keep"] = ((cstart + torch.arange(chunk_rows)) < valid).to(torch.bfloat16).unsqueeze(1).to(dev)
+            tensors["n_pad"] = torch.tensor([[float(total - valid)]]).to(dev)
         # text rows: the request's text embedding (each rank 1/64 of the columns), then this rank's rows of it
         is_text = modality == TEXT
         n_text = int(is_text.sum())

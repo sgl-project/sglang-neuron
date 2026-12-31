@@ -24,13 +24,15 @@ One SGLang stage (`NeuronMagi2Stage`) runs the whole request on every rank in lo
 - the TurboVAE video decode, spatially sharded over the same 64 ranks (an 8 x 8 grid of blocks, a one-pixel halo
   exchanged before every 3 x 3 convolution); it gives the same pixels as the host decode, up to the device's float
   rounding;
+- each rank's decoded block copied to the host and handed to rank 0 through shared memory, where the frames are
+  assembled (no device-side gather of the whole video);
 - the EAR audio VAE decode on rank 0's cores, its transposed convolutions run as polyphase convolutions.
 
 The DiT is BF16 with FP32 accumulation, and its hot spots are NKI kernels:
 
 | Part | Implementation |
 | --- | --- |
-| attention | nkilib flash attention with the sinks, Ulysses all-to-all over the SP group; the number of valid keys is a runtime input (nkilib's `prior_used_len` on the last 1024 keys), so prompts of any length share the graphs |
+| attention | nkilib flash attention with the sinks, Ulysses all-to-all over the SP group; the number of valid keys is a runtime input (nkilib's `prior_used_len` on the last 1024 keys), so prompts of any length share the graphs. Past 62464 rows (720p), a blocked kernel whose code is linear in the rows: the key / value head in 8 blocks held in SBUF, the query rows streaming through each in a rolled loop, a per-row constant offset instead of a running max (`magi2_blocked_attention`) |
 | QKV+gate, output projection, MoE input / output projections | FGCC: the TP all-gather / reduce-scatter fused with the matmul (`kernels/fgcc.py`) |
 | router | one kernel: sigmoid scores, exactly top 8 (the vector engine's max8, ties by expert index as `torch.topk`), the rank's quarter of the experts (`magi2_router`) |
 | routed experts | expert-major: each expert's weights loaded once by the hardware DGE and kept in SBUF while its token blocks stream through; a block's scatter-add and the next block's gather overlap its matmuls (`magi2_routed_experts`) |
@@ -154,6 +156,26 @@ decode 0.2 s. Two identical requests give byte-identical MP4s. With the first fr
 43.84 s (encoding the frame: 2.1 s). With FP8 experts the workload takes 42.43 s (2.53 s a step); on a warmed-up FP8
 server, 43.1-43.4 s at the client for any prompt that fits the graphs (a ~300-word prompt included), with no compile.
 
+Measured as the cookbook measures GPUs (its "GPU measurement method and warmup"): the slowest rank's time from the
+pipeline's entry through the audio and video decodes (no loading, HTTP or MP4 encoding), on a request that follows
+another. With the current video decode (each rank's block through shared memory), the FP8 540p request takes
+**42.06 s** (video decode 1.22 s, was 1.7 s).
+
+**720p.** The cookbook's 720p text-to-audio-video workload: 1280 x 720, 25 fps, 250 frames (10 s), 16 steps, seed 42,
+227328 rows; it runs with FP8 experts (BF16 does not fit: device 0 holds 74.5 GB of its 96 GB with FP8, and BF16 adds
+5.4 GB on each of its 4 ranks).
+
+| Platform | Precision | Time |
+| --- | --- | --- |
+| 8 x H200 (cookbook) | BF16 | 269.03 s |
+| 8 x H200 (cookbook) | FP8 + FlashAttention | 178.96 s |
+| 8 x H200 (cookbook) | FP8 + Sol sparse attention (4 dense steps) | 115.54 s |
+| trn2.48xlarge (this plugin) | FP8 experts, dense attention | **315.58 s** (19.28 s a step) |
+
+That is 57% of 8 x H200's speed at the same dense attention (FP8 + FlashAttention), 85% of its BF16. Of a step, the
+attention is about 13 s (328 ms a layer): at 720p it dominates, which is what a sparse attention would cut. The
+cookbook's 720p prompt is not published; this one is its waterfall prompt.
+
 | FP8 experts | Time | of which |
 | --- | --- | --- |
 | text only, Cache-DiT on (`enable_cache_dit`) | **31.29 s** (31.9-32.0 s at the client) | 1.36x; PSNR 35.06 dB against Cache-DiT off |
@@ -186,9 +208,11 @@ BF16 run, on a 1024-row sequence (441 valid rows of text, video and audio):
 
 - FP8 is weight-only (FP8 rows on the PE's double-row mode measured 1.5% faster at 1.5x the error: the expert kernel
   is bound by its gathers and scatter-adds).
-- 720p does not compile yet: nkilib's `attention_cte` unrolls every query and key tile, and at ~229k rows a rank's
-  attention neither traces in 30 minutes nor fits as code.
-- Validated at 540p (896 x 512, 12.5 fps). Other resolutions need `MAGI2_WARMUP=` and compile on their first request; the
+- 720p runs with FP8 experts only (BF16 does not fit, above). Its blocked attention takes at most 32768 query rows a
+  core a launch (longer launches gave wrong rows, from about 48k rows a core), so 720p takes 4 launches a layer.
+- With BF16 experts, a 540p request currently runs out of device memory loading the audio decoder (the encoders on
+  the device took the room); being fixed.
+- Validated at 540p (896 x 512, 12.5 fps) and 720p (1280 x 720, 25 fps). Other resolutions need `MAGI2_WARMUP=` and compile on their first request; the
   video decode takes any latent size (one the 8 x 8 grid does not divide is padded and the padding zeroed before every
   halo exchange: 832 x 464 decodes within one 8-bit level of the host decode).
 - A server holds the graphs of one resolution: a request at a second resolution loads a second set beside the first,
@@ -212,11 +236,12 @@ BF16 run, on a 1024-row sequence (441 valid rows of text, video and audio):
 - Qwen3.5-27B 文本编码在设备上，沿用 DiT 的通信组做 TP8 × PP8（`text_encoder.py`；vision tower 和 embedding 留在 rank 0 的 host），同 prompt 有缓存；
 - 去噪循环：按层类型和序列长度各编一张图，行（视频、音频、参考、文本）切到 64 个 rank 上（540p 每 rank 912 行），首帧和参考是干净行；
 - TurboVAE 视频解码在同样 64 个 rank 上按 8×8 空间网格切分（每个 3×3 卷积前交换 1 像素 halo），与 host 解码结果在设备浮点舍入范围内一致；
+- 每个 rank 把解码出的块拷到 host，经共享内存交给 rank 0 拼帧（不在设备上 gather 整段视频）；
 - EAR 音频 VAE 在 rank 0 上解码（转置卷积改写为 polyphase 卷积）。
 
 DiT 是 BF16 + FP32 累加，热点全是 NKI kernel：
 
-- attention 用 nkilib flash attention（带 sink）+ SP 组内 Ulysses all-to-all；有效 key 数是运行时输入（最后 1024 个 key 走 nkilib 的 `prior_used_len`），不同长度的 prompt 共用一套图；
+- attention 用 nkilib flash attention（带 sink）+ SP 组内 Ulysses all-to-all；有效 key 数是运行时输入（最后 1024 个 key 走 nkilib 的 `prior_used_len`），不同长度的 prompt 共用一套图；超过 62464 行（720p）改用 blocked kernel，代码量随行数线性增长：key/value head 分 8 块驻留 SBUF，query 行在 rolled loop 中流过每一块，用每行常数 offset 代替 running max（`magi2_blocked_attention`）；
 - QKV+gate、输出投影、MoE 输入/输出投影用 FGCC（TP all-gather / reduce-scatter 与 matmul 融合）；
 - router 单 kernel：sigmoid，用 max8 严格取 top-8（并列按专家序号，同 `torch.topk`），只算本 rank 的四分之一专家；
 - routed experts 按专家主序：每个专家权重经硬件 DGE 只加载一次并驻留 SBUF，token block 流过，每个 block 的 scatter-add 和下一个 block 的 gather 与本 block 的 matmul 重叠；
@@ -249,6 +274,19 @@ SGLang cookbook 的 540p 负载（上面的 prompt，896×512，12.5 fps，125 �
 - FP8 + Cache-DiT（请求的 `enable_cache_dit`，`magi2_base_16step` preset：第 8、10、11、13、14 步中间层复用二阶 TaylorSeer 估计，首尾各 2 层每步都跑）：**31.29 s**（客户端 31.9–32.0 s），1.36×，与关 Cache-DiT 的 PSNR 35.06 dB。
 - FP8 + 一张参考图：47.75 s（文本编码 1.06 s、参考编码 0.69 s、去噪 44.11 s，62464 行每步 2.753 s）；encoder 在 host 上时是 63.3 s（文本编码 14.2 s、参考编码 3.1 s）。
 
+测量口径与 cookbook 的 GPU 测量方法一致：最慢 rank 从 pipeline 入口到音频、视频解码完成的时间（不含加载、HTTP、MP4 编码），取前一个请求之后的请求。当前视频解码（每 rank 的块经共享内存交给 rank 0）下，FP8 540p 请求 **42.06 s**（视频解码 1.22 s，原 1.7 s）。
+
+**720p**：cookbook 的 720p 文生音视频负载（1280×720，25 fps，250 帧 / 10 秒，16 步，seed 42，227328 行），FP8 专家（BF16 放不下：FP8 时 device 0 已用 96 GB 中的 74.5 GB，BF16 每个 rank 再多 5.4 GB，一个 device 4 个 rank）。
+
+| 平台 | 精度 | 时间 |
+| --- | --- | --- |
+| 8×H200（cookbook） | BF16 | 269.03 s |
+| 8×H200（cookbook） | FP8 + FlashAttention | 178.96 s |
+| 8×H200（cookbook） | FP8 + Sol 稀疏 attention（前 4 步 dense） | 115.54 s |
+| trn2.48xlarge（本插件） | FP8 专家，dense attention | **315.58 s**（每步 19.28 s） |
+
+同为 dense attention（FP8 + FlashAttention）时是 8×H200 的 57%，是其 BF16 的 85%。每步中 attention 约 13 s（每层 328 ms），720p 下占主导，稀疏 attention 正是要砍这一块。cookbook 的 720p prompt 未公开，这里用其瀑布 prompt。
+
 精度：以 MAGI-2 官方推理代码在 CPU 上的 FP32 结果为基准（1024 行序列，其中 441 行有效），Neuron 的误差与官方代码自己的 BF16 误差相当：
 
 | 层数 | Neuron 视频 / 音频相对误差 | 官方代码 BF16 视频 / 音频 |
@@ -271,8 +309,9 @@ SGLang cookbook 的 540p 负载（上面的 prompt，896×512，12.5 fps，125 �
 限制：
 
 - FP8 为 weight-only（double-row 的 FP8 行实测只快 1.5%、误差 1.5 倍：expert kernel 受 gather / scatter-add 限制）。
-- 720p 还编译不了：nkilib `attention_cte` 把所有 query / key tile 展开，约 22.9 万行时每 rank 的 attention 30 分钟 trace 不完，代码也放不下。
-- 在 540p（896×512，12.5 fps）验证。其他分辨率要用 `MAGI2_WARMUP=`，在首个请求时编译自己的图；视频解码支持任意 latent 尺寸（8×8 网格除不尽时补边，并在每次 halo 交换前清零，832×464 与 host 解码差不超过 1 个 8-bit 级）。
+- 720p 只支持 FP8 专家（BF16 放不下，见性能一节）。blocked attention 每次 launch 每核最多 32768 行 query（更长的 launch 约 4.8 万行/核起结果错误），720p 每层 4 次 launch。
+- BF16 专家下 540p 请求目前在加载音频解码器时显存不足（设备上的 encoder 占了空间），修复中。
+- 在 540p（896×512，12.5 fps）和 720p（1280×720，25 fps）验证。其他分辨率要用 `MAGI2_WARMUP=`，在首个请求时编译自己的图；视频解码支持任意 latent 尺寸（8×8 网格除不尽时补边，并在每次 halo 交换前清零，832×464 与 host 解码差不超过 1 个 8-bit 级）。
 - 一个 server 只能容纳一种分辨率的图：第二种分辨率会在设备上再加载一套图导致显存不足（`Failed to allocate resource`），换分辨率需重启 server。
 - warmup 只覆盖文生音视频；参考输入的图（每张图对应一种图片数量和尺寸）按需编译。
 
