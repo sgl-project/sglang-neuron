@@ -181,11 +181,14 @@ The cookbook's FP8 rows run with Cache-DiT S5, so like for like: without a cache
 (269.03 s); with S5 it is 70% of 8 x H200 FP8 + W8-S5 (178.96 s) on the power-capped box, about 77% scaled to the box
 that ran dense in 315.58 s. Cache-DiT S5 against dense on Trn2: PSNR 40.69 dB, LPIPS 0.0128, PCM cosine 0.9855. Of a step, the
 attention is about 13 s (328 ms a layer): at 720p it dominates, which is what a sparse attention would cut. The
-cookbook's 720p prompt is not published; this one is its waterfall prompt.
+cookbook's 720p prompt is not published; this one is its waterfall prompt. With a first frame (the dense run's own
+first frame) 720p FP8 takes 380.77 s (23.57 s a step) against 8 x H200 BF16's 269.25 s, measured beside a CPU-bound
+host job and on a power-capped box, so an upper bound.
 
 | FP8 experts | Time | of which |
 | --- | --- | --- |
 | text only, Cache-DiT on (`enable_cache_dit`) | **31.29 s** (31.9-32.0 s at the client) | 1.36x; PSNR 35.06 dB against Cache-DiT off |
+| text only, Cache-DiT on, current decode (cookbook method) | **30.72 s** (1.787 s a step; dense 41.94 s on the same box) | 60% of 8 x H200 FP8 + W8-S5 (18.43 s); against Cache-DiT off PSNR 36.37 dB, LPIPS 0.024, PCM 0.990 |
 | one reference image | 47.75 s | text encoding 1.06 s, reference encoding 0.69 s, denoise 44.11 s (2.753 s a step over 62464 rows) |
 
 Cache-DiT is SGLang's per-request `enable_cache_dit` with the `magi2_base_16step` preset: steps 8, 10, 11, 13 and 14
@@ -276,7 +279,7 @@ SGLang cookbook 的 540p 负载（上面的 prompt，896×512，12.5 fps，125 �
 - 两个相同请求输出的 MP4 逐字节相同。
 - 带首帧的同一请求 43.84 s（首帧编码 2.1 s）。
 - FP8 专家：42.43 s（每步 2.53 s）；warmup 过的 FP8 server 上，任何放得下的 prompt（包括约 300 词的长 prompt）客户端 43.1–43.4 s，不编译。
-- FP8 + Cache-DiT（请求的 `enable_cache_dit`，`magi2_base_16step` preset：第 8、10、11、13、14 步中间层复用二阶 TaylorSeer 估计，首尾各 2 层每步都跑）：**31.29 s**（客户端 31.9–32.0 s），1.36×，与关 Cache-DiT 的 PSNR 35.06 dB。
+- FP8 + Cache-DiT（请求的 `enable_cache_dit`，`magi2_base_16step` preset：第 8、10、11、13、14 步中间层复用二阶 TaylorSeer 估计，首尾各 2 层每步都跑）：**31.29 s**（客户端 31.9–32.0 s），1.36×，与关 Cache-DiT 的 PSNR 35.06 dB。当前视频解码、cookbook 口径下 **30.72 s**（每步 1.787 s；同机 dense 41.94 s），是 8×H200 FP8 + W8-S5（18.43 s）的 60%；对关 Cache-DiT：PSNR 36.37 dB、LPIPS 0.024、PCM 0.990。
 - FP8 + 一张参考图：47.75 s（文本编码 1.06 s、参考编码 0.69 s、去噪 44.11 s，62464 行每步 2.753 s）；encoder 在 host 上时是 63.3 s（文本编码 14.2 s、参考编码 3.1 s）。
 
 测量口径与 cookbook 的 GPU 测量方法一致：最慢 rank 从 pipeline 入口到音频、视频解码完成的时间（不含加载、HTTP、MP4 编码），取前一个请求之后的请求。当前视频解码（每 rank 的块经共享内存交给 rank 0）下，FP8 540p 请求 **42.08 s**（视频解码 1.25 s，原 1.7 s；音频解码与拼帧重叠）。BF16（text encoder 在 host）：**43.33 s**。Trn2 上 FP8 对 BF16（cookbook 的画质口径）：PSNR 18.68 dB、LPIPS 0.287、PCM cosine 0.976。
@@ -291,7 +294,7 @@ SGLang cookbook 的 540p 负载（上面的 prompt，896×512，12.5 fps，125 �
 | trn2.48xlarge（本插件） | FP8 专家，dense attention | **315.58 s**（每步 19.28 s） |
 | trn2.48xlarge（本插件） | FP8 专家 + Cache-DiT S5 | **255.57 s**（每步 15.40 s；功耗受限的机器，同机 dense 349.24 s） |
 
-cookbook 的 FP8 行都开了 Cache-DiT S5，对等比较：不开缓存时 Trn2 是 8×H200 BF16（269.03 s）的 85%；都开 S5 时是 8×H200 FP8 + W8-S5（178.96 s）的 70%（功耗受限机器），换算到跑出 dense 315.58 s 的机器约 77%。Trn2 上 Cache-DiT S5 对 dense：PSNR 40.69 dB，LPIPS 0.0128，PCM cosine 0.9855。每步中 attention 约 13 s（每层 328 ms），720p 下占主导，稀疏 attention 正是要砍这一块。cookbook 的 720p prompt 未公开，这里用其瀑布 prompt。
+cookbook 的 FP8 行都开了 Cache-DiT S5，对等比较：不开缓存时 Trn2 是 8×H200 BF16（269.03 s）的 85%；都开 S5 时是 8×H200 FP8 + W8-S5（178.96 s）的 70%（功耗受限机器），换算到跑出 dense 315.58 s 的机器约 77%。Trn2 上 Cache-DiT S5 对 dense：PSNR 40.69 dB，LPIPS 0.0128，PCM cosine 0.9855。每步中 attention 约 13 s（每层 328 ms），720p 下占主导，稀疏 attention 正是要砍这一块。cookbook 的 720p prompt 未公开，这里用其瀑布 prompt。带首帧（dense 结果自己的首帧）时 720p FP8 为 380.77 s（每步 23.57 s），8×H200 BF16 为 269.25 s；测量时同机有 CPU 满载的 host 任务且机器受功耗墙限制，属于上界。
 
 精度：以 MAGI-2 官方推理代码在 CPU 上的 FP32 结果为基准（1024 行序列，其中 441 行有效），Neuron 的误差与官方代码自己的 BF16 误差相当：
 
