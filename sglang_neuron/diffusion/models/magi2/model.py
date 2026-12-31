@@ -165,7 +165,7 @@ class NeuronMagi2Model:
                 raise ValueError(f"MAGI2_WARMUP: unknown shape {name!r} (known: {', '.join(WARMUP_SHAPES)})")
             width, height, num_frames, fps = WARMUP_SHAPES[name]
             t0 = time.perf_counter()
-            cache = CacheDitSettings.resolve(True, None, 16, num_layers=len(self.dit.layers))
+            cache = CacheDitSettings.resolve(True, None, 16, num_layers=len(self.dit.layers), fp8=self.dit.fp8)
             self.generate("A warmup.", height=height, width=width, num_frames=num_frames, fps=fps, num_steps=16,
                           seed=0, flow_shift=7.0, audio_shift=3.0, cache_dit=cache)
             self._text_cache.clear()

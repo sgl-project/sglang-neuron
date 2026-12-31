@@ -93,10 +93,12 @@ _NOOP_KEYS = {
     "modality_audio_schedule_shift",  # only time_o1 reads it
 }
 _SUPPORTED_CALIBRATORS = (None, "same", "plain", "ts_o1", "ts_o2")
-#: the state's storage: fp32 (default) holds SGLang's numerics exactly: its video rows' state is BF16 (every op
-#: rounded to BF16 here too), its audio / text rows' FP32; 3 x rows x 24576 x 4 bytes a rank = 0.27 GB at 540p (912
-#: rows), 1.05 GB at 720p (~3550 rows). bf16 halves that, rounding the audio / text rows' state to BF16 as well.
-STATE_DTYPE = os.environ.get("MAGI2_CACHE_DIT_STATE_DTYPE", "fp32")
+#: the state's storage: fp32 holds SGLang's numerics exactly: its video rows' state is BF16 (every op rounded to
+#: BF16 here too), its audio / text rows' FP32; 3 x rows x 24576 x 4 bytes a rank = 0.27 GB at 540p (912 rows),
+#: 1.05 GB at 720p (~3550 rows). bf16 halves that, rounding the audio / text rows' state to BF16 as well. The default
+#: is fp32 with FP8 experts and bf16 with BF16 experts: their weights leave no room for the fp32 state at 540p (the
+#: video decoder then fails to load). MAGI2_CACHE_DIT_STATE_DTYPE (fp32 / bf16) overrides it.
+STATE_DTYPE = os.environ.get("MAGI2_CACHE_DIT_STATE_DTYPE")
 
 
 def _truthy(value) -> bool:
@@ -194,7 +196,7 @@ class CacheDitSettings:
 
     @classmethod
     def resolve(cls, enable, params: dict | None, num_steps: int, num_layers: int = 40,
-                env=os.environ) -> "CacheDitSettings | None":
+                env=os.environ, fp8: bool = True) -> "CacheDitSettings | None":
         """The request's Cache-DiT settings (None when it is off), as SGLang's MAGI-2 Base stage resolves them;
         what this module does not run raises ``ValueError``."""
         if not cache_dit_requested(enable):
@@ -260,7 +262,7 @@ class CacheDitSettings:
             raise ValueError(f"MAGI-2 Cache-DiT on Neuron does not support: {', '.join(unsupported)}")
         rules = _slice_rules(taylorseer, order, audio_mode, text_mode, float(knob("modality_audio_alpha1")),
                              float(knob("modality_audio_beta2")))
-        dtype = {"fp32": torch.float32, "bf16": torch.bfloat16}[STATE_DTYPE]
+        dtype = {"fp32": torch.float32, "bf16": torch.bfloat16}[STATE_DTYPE or ("fp32" if fp8 else "bf16")]
         if dtype == torch.bfloat16:
             rules = tuple(SliceRule(r.kind, r.order, r.alpha1, r.beta2, bf16=True) for r in rules)
         return cls(preset=name, mask=mask, fn=fn, bn=bn, rules=rules, state_dtype=dtype)

@@ -125,7 +125,7 @@ class NeuronMagi2Stage(PipelineStage):
 
         cache_dit = CacheDitSettings.resolve(getattr(batch, "enable_cache_dit", None),
                                              getattr(batch, "cache_dit_params", None), int(batch.num_inference_steps),
-                                             num_layers=len(self.model.dit.layers))
+                                             num_layers=len(self.model.dit.layers), fp8=self.model.dit.fp8)
         frames, audio, metrics = self.model.generate(
             _prompt_of(batch),
             height=int(batch.height),
