@@ -11,6 +11,7 @@ import nki.language as nl
 from nkilib.core.attention.attention_cte import attention_cte
 
 from sglang_neuron.diffusion.kernels.fgcc import allgather_matmul, matmul_reduce_scatter
+from sglang_neuron.diffusion.kernels.fgcc_f8 import allgather_matmul_f8
 from sglang_neuron.diffusion.kernels.magi2_attention import magi2_blocked_attention
 from sglang_neuron.diffusion.kernels.magi2_experts import magi2_routed_experts, magi2_router
 from sglang_neuron.diffusion.kernels.magi2_mhc import magi2_mhc_post, magi2_mhc_pre
@@ -35,3 +36,5 @@ mhc_pre_launch = wrap_nki_kernel(magi2_mhc_pre, supported_lnc=(1, 2))
 # FGCC: a TP gather fused with the matmul that follows it, and a matmul with the reduce-scatter after it
 gather_matmul_launch = wrap_nki_kernel(allgather_matmul, supported_lnc=(2,))
 matmul_scatter_launch = wrap_nki_kernel(matmul_reduce_scatter, supported_lnc=(2,))
+# the gather's FP8 form (an FP8 checkpoint): e4m3 rows and weight on the double-row matmul
+gather_matmul_f8_launch = wrap_nki_kernel(allgather_matmul_f8, supported_lnc=(2,))

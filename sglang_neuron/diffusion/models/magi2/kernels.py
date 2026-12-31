@@ -311,6 +311,12 @@ def gather_matmul(x: Tensor, w: Tensor, ring: Tensor) -> Tensor:
     return _device().gather_matmul_launch(x, w, groups=_tp_groups(), ring_ranks=ring)
 
 
+def gather_matmul_f8(x: Tensor, w: Tensor, scale: Tensor, ring: Tensor) -> Tensor:
+    """:func:`gather_matmul` on the FP8 double-row matmul: w [K, N] uint8 (e4m3 bits), scale [1, N] fp32 (each
+    column's dequant scale); the rows quantize to e4m3 per row inside the kernel."""
+    return _device().gather_matmul_f8_launch(x, w, scale, groups=_tp_groups(), ring_ranks=ring)
+
+
 def matmul_scatter(a: Tensor, w: Tensor) -> Tensor:
     """``reduce_scatter_tp(a @ w)``: a [TP * r, K] bf16, w [K, N] bf16 -> [r, N] bf16."""
     return _device().matmul_scatter_launch(a, w, groups=_tp_groups(), padded_rows=a.shape[0])

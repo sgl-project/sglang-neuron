@@ -230,6 +230,7 @@ class Magi2NeuronLayer(nn.Module):
         self.moe = layer in arch.moe_layers
         self.fgcc = False
         self.fp8 = False
+        self.f8_proj = False
 
     def add(self, name: str, tensor: Tensor) -> None:
         self.register_buffer(name, tensor, persistent=False)
@@ -242,9 +243,10 @@ def _attention_branch(w: Magi2NeuronLayer, inp: Tensor, p: dict, mesh: dict) -> 
     x = _norm(inp, w.attn_norm, own, torch.bfloat16)
     heads, d = 8, kernels.HEAD_DIM
     if w.fgcc:
-        out = kernels.gather_matmul(x, w.qkv_g, p["tp_ring"])
+        out = (kernels.gather_matmul_f8(x, w.qkv_g, w.qkv_g_scale, p["tp_ring"]) if w.f8_proj
+               else kernels.gather_matmul(x, w.qkv_g, p["tp_ring"]))
         rows = out.shape[0]
-        qkv, g = out[:, :(heads + 2) * d], out[:, (heads + 2) * d:].float()
+        qkv, g = out[:, :(heads + 2) * d], out[:, (heads + 2) * d:(heads + 2) * d + heads].float()
     else:
         xg = _all_gather(x, tp, mesh_mod.TP)
         rows = xg.shape[0]
@@ -346,7 +348,8 @@ def _moe_branch(w: Magi2NeuronLayer, inp: Tensor, p: dict, mesh: dict, arch: Mag
     d = arch.split_merge_size // arch.moe_heads
     fs2 = 2 * arch.shared_intermediate_size // mesh_mod.TP
     if w.fgcc:
-        h = kernels.gather_matmul(x, w.moe_in, p["tp_ring"])
+        h = (kernels.gather_matmul_f8(x, w.moe_in, w.moe_in_scale, p["tp_ring"]) if w.f8_proj
+             else kernels.gather_matmul(x, w.moe_in, p["tp_ring"]))
         u, sgu, mgu = h.split([2 * d, fs2, h.shape[1] - 2 * d - fs2], dim=-1)
     else:
         xg = _all_gather(x, tp, mesh_mod.TP)
@@ -535,11 +538,28 @@ def load_layer(ckpt: _Checkpoint, arch: Magi2Arch, layer: int, rank: int, device
     # FGCC (the MoE layers, on the device): the TP gather runs inside the matmul after it, the reduce-scatter
     # inside the one before it, each with one fused [K, N] weight
     w.fgcc = m == 1 and torch.device(device).type != "cpu"
+    # an FP8 checkpoint's gathers (qkv_g, moe_in) on the e4m3 double-row matmul, a scale an output column (540p:
+    # 2.72 -> 1.79 ms and 3.96 -> 2.22 ms a layer; MAGI2_F8_PROJ=0 keeps them BF16 for A/B). The reduce-scatters
+    # (proj, moe_out) stay BF16: they are bound by the collective, an FP8 matmul gains 1%.
+    w.f8_proj = (w.fgcc and ckpt.has(pre + "mlp.moe_mlp.W_gate_up.scale")
+                 and os.environ.get("MAGI2_F8_PROJ", "1") == "1")
+
+    def put_gather(name, tensor):
+        if w.f8_proj:
+            # zero columns to a multiple of 32: each LNC program's last 512-column group a multiple of 16 wide
+            # (the double-row matmul's moving operand)
+            tensor = torch.nn.functional.pad(tensor, (0, -tensor.shape[1] % 32))
+            q, scale = kernels.quantize_fp8(tensor, 0)  # [K, N], a scale a column
+            put(name, q.view(torch.uint8))
+            put(name + "_scale", scale.view(1, -1))
+        else:
+            put(name, tensor)
+
     linear_g = _rows_of(ckpt, pre + "attention.linear_g.weight", m, [(H * t, H * (t + 1))])
     qkv = _rows_of(ckpt, pre + "attention.linear_qkv.weight", m, [(H * d * t, H * d * (t + 1)), (q0 + d * t, q0 + d * (t + 1)),
                                  (q0 + kv0 + d * t, q0 + kv0 + d * (t + 1))])
     if w.fgcc:
-        put("qkv_g", torch.cat([qkv, linear_g.to(qkv.dtype)]).T)  # [c, (H + 2) * d + H]
+        put_gather("qkv_g", torch.cat([qkv, linear_g.to(qkv.dtype)]).T)  # [c, (H + 2) * d + H]
     else:
         put("linear_g", linear_g)
         put("qkv", qkv)
@@ -574,7 +594,7 @@ def load_layer(ckpt: _Checkpoint, arch: Magi2Arch, layer: int, rank: int, device
     mod_down = _cols_t(ckpt, pre + "mlp.modality_down_proj.weight", M, fm * t, fm * (t + 1))
     if w.fgcc:
         # in: [split | shared gate, up | each modality's gate, up]; out: [merge; shared down; modality downs]
-        put("moe_in", torch.cat([split, shared_gate_up, mod_gate_up]).T)
+        put_gather("moe_in", torch.cat([split, shared_gate_up, mod_gate_up]).T)
         put("moe_out", torch.cat([merge, shared_down, mod_down]))
     else:
         for name, tensor in (("split", split), ("merge", merge), ("shared_gate_up", shared_gate_up),
