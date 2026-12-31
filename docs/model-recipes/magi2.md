@@ -172,11 +172,14 @@ cosine 0.976.
 | Platform | Precision | Time |
 | --- | --- | --- |
 | 8 x H200 (cookbook) | BF16 | 269.03 s |
-| 8 x H200 (cookbook) | FP8 + FlashAttention | 178.96 s |
-| 8 x H200 (cookbook) | FP8 + Sol sparse attention (4 dense steps) | 115.54 s |
+| 8 x H200 (cookbook) | FP8 + Cache-DiT S5 (`W8-S5`) | 178.96 s |
+| 8 x H200 (cookbook) | FP8 + Sol sparse attention (4 dense steps) + Cache-DiT S5 | 115.54 s |
 | trn2.48xlarge (this plugin) | FP8 experts, dense attention | **315.58 s** (19.28 s a step) |
+| trn2.48xlarge (this plugin) | FP8 experts + Cache-DiT S5 | **255.57 s** (15.40 s a step; a power-capped box, where dense is 349.24 s) |
 
-That is 57% of 8 x H200's speed at the same dense attention (FP8 + FlashAttention), 85% of its BF16. Of a step, the
+The cookbook's FP8 rows run with Cache-DiT S5, so like for like: without a cache Trn2 is 85% of 8 x H200 BF16
+(269.03 s); with S5 it is 70% of 8 x H200 FP8 + W8-S5 (178.96 s) on the power-capped box, about 77% scaled to the box
+that ran dense in 315.58 s. Cache-DiT S5 against dense on Trn2: PSNR 40.69 dB, LPIPS 0.0128, PCM cosine 0.9855. Of a step, the
 attention is about 13 s (328 ms a layer): at 720p it dominates, which is what a sparse attention would cut. The
 cookbook's 720p prompt is not published; this one is its waterfall prompt.
 
@@ -283,11 +286,12 @@ SGLang cookbook 的 540p 负载（上面的 prompt，896×512，12.5 fps，125 �
 | 平台 | 精度 | 时间 |
 | --- | --- | --- |
 | 8×H200（cookbook） | BF16 | 269.03 s |
-| 8×H200（cookbook） | FP8 + FlashAttention | 178.96 s |
-| 8×H200（cookbook） | FP8 + Sol 稀疏 attention（前 4 步 dense） | 115.54 s |
+| 8×H200（cookbook） | FP8 + Cache-DiT S5（`W8-S5`） | 178.96 s |
+| 8×H200（cookbook） | FP8 + Sol 稀疏 attention（前 4 步 dense）+ Cache-DiT S5 | 115.54 s |
 | trn2.48xlarge（本插件） | FP8 专家，dense attention | **315.58 s**（每步 19.28 s） |
+| trn2.48xlarge（本插件） | FP8 专家 + Cache-DiT S5 | **255.57 s**（每步 15.40 s；功耗受限的机器，同机 dense 349.24 s） |
 
-同为 dense attention（FP8 + FlashAttention）时是 8×H200 的 57%，是其 BF16 的 85%。每步中 attention 约 13 s（每层 328 ms），720p 下占主导，稀疏 attention 正是要砍这一块。cookbook 的 720p prompt 未公开，这里用其瀑布 prompt。
+cookbook 的 FP8 行都开了 Cache-DiT S5，对等比较：不开缓存时 Trn2 是 8×H200 BF16（269.03 s）的 85%；都开 S5 时是 8×H200 FP8 + W8-S5（178.96 s）的 70%（功耗受限机器），换算到跑出 dense 315.58 s 的机器约 77%。Trn2 上 Cache-DiT S5 对 dense：PSNR 40.69 dB，LPIPS 0.0128，PCM cosine 0.9855。每步中 attention 约 13 s（每层 328 ms），720p 下占主导，稀疏 attention 正是要砍这一块。cookbook 的 720p prompt 未公开，这里用其瀑布 prompt。
 
 精度：以 MAGI-2 官方推理代码在 CPU 上的 FP32 结果为基准（1024 行序列，其中 441 行有效），Neuron 的误差与官方代码自己的 BF16 误差相当：
 
