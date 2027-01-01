@@ -374,8 +374,13 @@ def _moe_branch(w: Magi2NeuronLayer, inp: Tensor, p: dict, mesh: dict, arch: Mag
     # this rank's expert quarter is selected by a mask and the top-k by a threshold on the biased scores (the k-th
     # largest): dense element-wise work in place of indexed copies (gather / scatter / index_select run as
     # software-DGE DMAs). The device runs the fused router kernel, the host its torch form.
+    packed = None
     if hasattr(w, "router_split"):
-        aff = kernels.router(uh, w.router_split, w.router_bias, p["quarter_cols"], arch.top_k, arch.route_scale)
+        pack = w.fp8 and kernels.expert_w8a8()
+        aff = kernels.router(uh, w.router_split, w.router_bias, p["quarter_cols"], arch.top_k, arch.route_scale,
+                             pack=pack)
+        if pack:
+            aff, packed = aff
     else:
         scores = torch.sigmoid(uh.float() @ w.router.T)  # [Lp, E]
         chosen = _route(scores + w.router_bias, arch.top_k)
@@ -384,7 +389,7 @@ def _moe_branch(w: Magi2NeuronLayer, inp: Tensor, p: dict, mesh: dict, arch: Mag
         quarters = arch.num_experts // w.expert_gate_up.shape[0]
         aff = (probs.view(total, quarters, -1) * p["expert_quarter_mask"]).sum(1)
     scales = (w.expert_gate_up_scale, w.expert_down_scale) if w.fp8 else (None, None)
-    routed = kernels.routed_experts(uh, aff, w.expert_gate_up, w.expert_down, *scales).to(torch.bfloat16)
+    routed = kernels.routed_experts(uh, aff, w.expert_gate_up, w.expert_down, *scales, packed=packed).to(torch.bfloat16)
     # back: member j's rows of every rank's partial sums; the first half of the group holds head 0's quarters, the
     # second head 1's
     parts = _all_to_all(routed, sp).view(2, mesh_mod.SP // 2, rows, d).float().sum(1)

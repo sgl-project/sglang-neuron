@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 from torch import Tensor
 
@@ -325,12 +327,13 @@ def dequantize_experts(gu_q: Tensor, gu_s: Tensor, dn_q: Tensor, dn_s: Tensor) -
 
 
 def routed_experts(x: Tensor, affinities: Tensor, gate_up: Tensor, down: Tensor, gate_up_scale: Tensor | None = None,
-                   down_scale: Tensor | None = None) -> Tensor:
+                   down_scale: Tensor | None = None, packed: Tensor | None = None) -> Tensor:
     """This rank's experts of one head over every token: [T, H] (fp32 on the host, x's dtype on the device).
 
     x [T, H] bf16; affinities [T, E] fp32, zero for the experts a token was not routed to; gate_up [E, H, 2, I];
     down [E, I, H]; with the scales, gate_up and down are FP8 (:func:`quantize_experts`), gate_up_scale [E, 2, I] on
-    the host and in :func:`kernel_scale_layout` on the device."""
+    the host and in :func:`kernel_scale_layout` on the device. packed: the device's rows with their affinities
+    (:func:`router`'s second output, for the W8A8 experts; :func:`pack_rows` if None)."""
     if _on_host(x):
         if gate_up_scale is not None:
             if gate_up.dtype == torch.uint8:
@@ -338,7 +341,17 @@ def routed_experts(x: Tensor, affinities: Tensor, gate_up: Tensor, down: Tensor,
             gate_up, down = dequantize_experts(gate_up, gate_up_scale, down, down_scale)
             x = x.float()
         return routed_experts_reference(x, affinities, gate_up, down)
-    return _expert_major(x, affinities, gate_up, down, gate_up_scale, down_scale)
+    return _expert_major(x, affinities, gate_up, down, gate_up_scale, down_scale, packed)
+
+
+def pack_rows(x: Tensor, affinities: Tensor) -> Tensor:
+    """x [T, H] bf16 and affinities [T, E] fp32 -> [T, H + 3 E] bf16: each row and its affinities as three bf16
+    terms (hi, mid, lo; their fp32 sum is exact), the expert kernel's rows (the router kernel writes them)."""
+    hi = affinities.to(torch.bfloat16)
+    rest = affinities - hi.float()
+    mid = rest.to(torch.bfloat16)
+    lo = (rest - mid.float()).to(torch.bfloat16)
+    return torch.cat([x.to(torch.bfloat16), hi, mid, lo], dim=1).contiguous()
 
 
 #: the bytes a partition gives find_nonzero_indices' index init: past one chunk it sets its whole [columns, T]
@@ -356,7 +369,7 @@ def _nonzero_columns(tokens: int, local: int) -> int:
 
 
 def _expert_major(x: Tensor, affinities: Tensor, gate_up: Tensor, down: Tensor, gate_up_scale: Tensor | None = None,
-                  down_scale: Tensor | None = None) -> Tensor:
+                  down_scale: Tensor | None = None, packed: Tensor | None = None) -> Tensor:
     """:func:`routed_experts` on the expert-major kernel (kernels/magi2_experts.py), which reads each expert's tokens
     from nkilib's ``find_nonzero_indices`` and runs them in blocks of ``EXPERT_BLOCK``."""
     from sglang_neuron.ops.moe.moe_blockwise import _MAX_CHUNK, _find_nonzero_indices
@@ -380,10 +393,20 @@ def _expert_major(x: Tensor, affinities: Tensor, gate_up: Tensor, down: Tensor, 
     padded = torch.nn.functional.pad(indices.reshape(-1, block).to(torch.int32), (0, 0, 0, 1), value=-1)
     if gate_up.dtype == torch.float8_e4m3fn:
         gate_up, down = gate_up.view(torch.uint8), down.view(torch.uint8)  # the kernel reads them as Trn2 e4m3
-    out0, out1 = _device().routed_experts_launch(
-        x, affinities, gate_up, down, padded, block_end.to(torch.int32), block=block, gate_limit=GATE_LIMIT,
-        up_limit=UP_LIMIT, gate_up_scale=gate_up_scale, down_scale=down_scale)
-    return (out0 + out1).to(x.dtype)
+    w8a8 = gate_up_scale is not None and expert_w8a8()
+    if w8a8 and packed is None:
+        packed = pack_rows(x, affinities)
+    rows, aff = (packed, None) if w8a8 else (x, affinities)
+    return _device().routed_experts_launch(
+        rows, aff, gate_up, down, padded, block_end.to(torch.int32), block=block, gate_limit=GATE_LIMIT,
+        up_limit=UP_LIMIT, gate_up_scale=gate_up_scale, down_scale=down_scale,
+        w8a8=w8a8)
+
+
+def expert_w8a8() -> bool:
+    """Whether the FP8 experts run W8A8 (rows and activations in e4m3, the double-row PE mode) on rows packed
+    with their affinities (:func:`pack_rows`)."""
+    return os.environ.get("MAGI2_EXPERT_W8A8", "1") == "1"
 
 
 def split_router_weight(router: Tensor) -> Tensor:
@@ -423,12 +446,14 @@ def mhc_post(s: Tensor, out: Tensor, h_post: Tensor, h_res: Tensor) -> Tensor | 
     return y.view(r, n, c)
 
 
-def router(uh: Tensor, weight: Tensor, bias: Tensor, quarter_cols: Tensor, top_k: int, route_scale: float) -> Tensor:
+def router(uh: Tensor, weight: Tensor, bias: Tensor, quarter_cols: Tensor, top_k: int, route_scale: float,
+           pack: bool = False):
     """The fused router (kernels/magi2_experts.py ``magi2_router``): uh [T, D] bf16, weight from
     :func:`split_router_weight`, bias [E] fp32, quarter_cols [1, E] fp32 (1 on this rank's quarter) -> this rank's
-    quarter's normalized routed scores [T, E / 4] fp32."""
+    quarter's normalized routed scores [T, E / 4] fp32; with ``pack``, and the rows packed with them
+    (:func:`pack_rows`)."""
     return _device().router_launch(uh.contiguous(), weight, bias.reshape(1, -1).float(), quarter_cols, top_k=top_k,
-                                   route_scale=float(route_scale))
+                                   route_scale=float(route_scale), pack=pack)
 
 
 # ---------------------------------------------------------------------------
