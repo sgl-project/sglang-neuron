@@ -227,17 +227,20 @@ def sol_attention(q: Tensor, k: Tensor, v: Tensor, keep: Tensor, sink: Tensor, k
     kc_t = torch.nn.functional.pad(kc, (0, 0, 0, NTc - NT)).T.contiguous()
     vc_aug = torch.nn.functional.pad(torch.cat([vc, cnt[:, None]], 1), (0, 0, 0, NTc - NT)).contiguous()
     cbias = torch.nn.functional.pad(torch.where(exact, SOL_MASKED, 0.0), (0, NTc - NT), value=SOL_MASKED)
-    # each block's exact tiles first (in order), then the zero tile NT; the rest is scattered to a spare column
-    pos = torch.cumsum(exact.int(), 1) - 1
+    # each block's exact tiles first (in order), then the zero tile NT: a top-k over NT - tile on the exact tiles
+    # (-1 elsewhere) sorts them in place (4 ms at 720p; a cumsum + scatter of the same costs 14 ms, and nkilib's
+    # find_nonzero_indices in this graph makes the Sol kernel's output wrong)
     count = exact.int().sum(1)
-    target = torch.where(exact, pos, torch.full_like(pos, NTp)).long()
-    ids = torch.full((NQ, NTp + 1), NT, dtype=torch.int32, device=dev)
-    ids = ids.scatter(1, target, torch.arange(NT, dtype=torch.int32, device=dev).expand(NQ, NT).contiguous())
+    tile = torch.arange(NT, device=dev, dtype=torch.float32)
+    key = torch.where(exact, NT - tile, torch.full_like(tile, -1.0).expand(NQ, NT))
+    top, _ = torch.topk(key, NT, dim=1)
+    ids = torch.nn.functional.pad(torch.where(top > 0, NT - top, float(NT)).to(torch.int32), (0, NTp - NT), value=NT)
     # the gather bases a chunk: entry p = tile[p % CHUNK] * 128 (kernels/magi2_sol_attention.py)
-    lanes = torch.arange(128, device=dev)
-    idx = (ids[:, :NTp].reshape(NQ * NCH, CHUNK)[:, lanes % CHUNK] * 128).to(torch.int32)
+    idx = (ids.reshape(NQ * NCH, 1, CHUNK).expand(NQ * NCH, 128 // CHUNK, CHUNK).reshape(NQ * NCH, 128)
+           * 128).to(torch.int32)
     # a spare last row (the zero tile) for the loop's final prefetch
     idx = torch.cat([idx, torch.full((1, 128), NT * 128, dtype=torch.int32, device=dev)]).contiguous()
+    lanes = torch.arange(128, device=dev)
     goff = ((128 // CHUNK) * torch.arange(CHUNK, device=dev)[None] + (lanes // CHUNK)[:, None]).float().contiguous()
     n = (count + 2 * CHUNK - 1) // (2 * CHUNK) * 2  # chunks, a whole number of iterations
     c = _row_offset(q, k, k_bound).view(NQ, SOL_QB).to(torch.bfloat16)
