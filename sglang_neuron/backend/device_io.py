@@ -67,6 +67,10 @@ def install() -> None:
     at import would never run the wrapper, and a graph would read its inputs before their uploads landed, so the
     executor's call protocol is checked against the pinned source first (backend/executor_cache), and another source
     is refused."""
+    # CPU graphs never submit a NEFF. Importing torch-neuronx here would register
+    # a second device module over the CPU stand-in installed by backend.init.
+    if not on_device():
+        return
     import torch_neuronx
 
     if getattr(torch_neuronx._C.execute_compiled_graph, "_sgn_submit", False):
