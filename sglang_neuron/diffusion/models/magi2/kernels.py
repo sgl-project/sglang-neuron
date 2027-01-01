@@ -122,7 +122,8 @@ def blocked_attention(q: Tensor, k: Tensor, v: Tensor, keep: Tensor, sink: Tenso
         q_t = qp.view(groups, rows // groups, D).transpose(1, 2).contiguous()
         c_t = cp.view(groups, rows // groups).to(torch.bfloat16)
         fix = torch.exp(sink.float().reshape(()) - c_t.float())
-        o = _device().blocked_attention_launch(q_t, kb, vb, c_t, fix, n_pad.float(), roll=-1)  # [rows / G, G * D]
+        o = _device().blocked_attention_launch(q_t, kb, vb, c_t, fix, n_pad.float(), roll=-1,
+                                               sink=sink.float().reshape(1, 1))  # [rows / G, G * D]
         out.append(o.view(rows // groups, groups, D).transpose(0, 1).reshape(rows, D))
     return out[0] if pieces == 1 else torch.cat(out)
 

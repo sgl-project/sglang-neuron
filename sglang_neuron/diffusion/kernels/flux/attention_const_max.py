@@ -486,6 +486,7 @@ def _process_kv_tiles_pipelined(
     num_shifted_buffers: int = 2,
     kv_resident=None,
     pair_tiles: bool = False,
+    bias_col=None,
 ) -> None:
     """Pipelined MM1→exp→MM2 across all KV tiles with a prologue/epilogue split.
 
@@ -547,6 +548,9 @@ def _process_kv_tiles_pipelined(
         pair_tiles: with kv_resident, two key tiles share one subtract (Vector) and one exp (Scalar)
             over their two adjacent score banks: half the instructions on the two engines that bound a
             tile, so half their fixed cost (an odd count's last tile goes alone).
+        bias_col: Optional [_P, 1] fp32 ``-c``, one offset for the whole Q-block (``per_row_bias``
+            then unused): the exp reads the score bank with it as its per-partition bias, in fp32, and
+            the Vector engine's subtract (and its fp16 tile) goes away.
 
     Sources are visited in KV order: source indices 0..num_blocks-1 are the streamed blocks,
     then the leftover grid when leftover_tiles > 0, then the tail when k_tail is not None. The
@@ -704,21 +708,25 @@ def _process_kv_tiles_pipelined(
             # (Folding -c into the score bank ahead of an accumulating MM1 would remove this
             # pass, but nc_matmul cannot target an fp16 PSUM dst and a bf16 bank would round
             # scores-c, whose absolute error ~0.004*c is what the per-row bound exists to avoid.)
-            shifted_buf = kv_tile_idx % num_shifted_buffers
-            nisa.tensor_tensor(
-                dst=shifted_all[rows, shifted_buf, :],
-                data1=scores[rows, :],
-                data2=per_row_bias[rows, :],
-                op=nl.subtract,
-                engine=nisa.engine.vector,
-            )
-            nisa.activation(
-                dst=probs_all[rows, prob_buf, :],
-                data=shifted_all[rows, shifted_buf, :],
-                op=nl.exp,
-                scale=1.0,
-                bias=0.0,
-            )
+            if bias_col is not None:
+                nisa.activation(dst=probs_all[rows, prob_buf, :], data=scores[rows, :], op=nl.exp, scale=1.0,
+                                bias=bias_col[rows, :])
+            else:
+                shifted_buf = kv_tile_idx % num_shifted_buffers
+                nisa.tensor_tensor(
+                    dst=shifted_all[rows, shifted_buf, :],
+                    data1=scores[rows, :],
+                    data2=per_row_bias[rows, :],
+                    op=nl.subtract,
+                    engine=nisa.engine.vector,
+                )
+                nisa.activation(
+                    dst=probs_all[rows, prob_buf, :],
+                    data=shifted_all[rows, shifted_buf, :],
+                    op=nl.exp,
+                    scale=1.0,
+                    bias=0.0,
+                )
 
             # MM2(i-P) — only after prologue is filled
             prologue_filled = kv_tile_idx >= prologue_depth
@@ -748,12 +756,15 @@ def _process_kv_tiles_pipelined(
                 tile_vaug.append(v_res[:, i0 + t, :])
                 nisa.nc_matmul(dst=scores2[:, t, :], stationary=k_res[:, (i0 + t) * _P:(i0 + t + 1) * _P],
                                moving=q_block)
-            sb = (i0 // 2) % num_shifted_buffers
-            nisa.tensor_tensor(dst=shifted2_all[:, sb, :, :], data1=scores2, data2=bias2, op=nl.subtract,
-                               engine=nisa.engine.vector)
             b0 = i0 % num_prob_buffers
-            nisa.activation(dst=probs_all[:, b0:b0 + 2, :], data=shifted2_all[:, sb, :, :], op=nl.exp, scale=1.0,
-                            bias=0.0)
+            if bias_col is not None:
+                nisa.activation(dst=probs_all[:, b0:b0 + 2, :], data=scores2, op=nl.exp, scale=1.0, bias=bias_col)
+            else:
+                sb = (i0 // 2) % num_shifted_buffers
+                nisa.tensor_tensor(dst=shifted2_all[:, sb, :, :], data1=scores2, data2=bias2, op=nl.subtract,
+                                   engine=nisa.engine.vector)
+                nisa.activation(dst=probs_all[:, b0:b0 + 2, :], data=shifted2_all[:, sb, :, :], op=nl.exp,
+                                scale=1.0, bias=0.0)
             for t in range(2):
                 if i0 + t >= prologue_depth:
                     consume_idx = i0 + t - prologue_depth
@@ -763,7 +774,7 @@ def _process_kv_tiles_pipelined(
             kv_tile_idx += 2
         return kv_tile_idx
 
-    if pair:
+    if pair and bias_col is None:
         shifted2_all = nl.ndarray(shape=(_P, num_shifted_buffers, 2, sq_block_size), dtype=nl.float16,
                                   buffer=nl.sbuf)
         bias2 = nl.ndarray(shape=(_P, 2, sq_block_size), dtype=per_row_bias.dtype, buffer=nl.sbuf)

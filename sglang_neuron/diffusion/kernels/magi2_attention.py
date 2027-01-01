@@ -57,6 +57,11 @@ HEAD_START_BLOCKS = 1
 #: at 540p. At 720p without Sol a 16-step request runs into the chip's power limit sooner and ends level with the
 #: single-tile pipeline (the steps slow from ~18 to ~21.5 s either way); MAGI2_ATTN_PAIR=0 for A/B
 PAIR_TILES = __import__("os").environ.get("MAGI2_ATTN_PAIR", "1") == "1"
+#: one offset a Q-block, the largest of its rows' c_i (a larger offset only scales a row's exp(s - c) down, which
+#: the normalization cancels; on real 720p heads it leaves every row's largest term above e^-11): the exp takes -c
+#: as its per-partition bias straight off the score bank, in fp32, so the Vector engine's per-tile subtract (and its
+#: fp16 tile) goes away, and exp(sink - c) is formed here from ``sink``. MAGI2_ATTN_BLOCK_C=0 for A/B
+BLOCK_C = __import__("os").environ.get("MAGI2_ATTN_BLOCK_C", "1") == "1"
 
 
 class _Roots(nl.NKIObject):
@@ -66,7 +71,8 @@ class _Roots(nl.NKIObject):
     static blocks straight into it (every block static), else every block stores into o_priv, copied out at the end
     (a loop body reads only private HBM, and its stores are kept there too)."""
 
-    def __init__(self, q, c, fix, acc, o_priv, o, n_pad_sb, num_heads, head0, rows, d, o_direct, kv_rows=None):
+    def __init__(self, q, c, fix, acc, o_priv, o, n_pad_sb, num_heads, head0, rows, d, o_direct, kv_rows=None,
+                 sink_sb=None, ones_row=None):
         self.q = q
         self.c = c
         self.fix = fix
@@ -81,23 +87,32 @@ class _Roots(nl.NKIObject):
         self.d = d
         self.o_direct = o_direct
         self.kv_rows = rows if kv_rows is None else kv_rows  # one key / value block's rows
+        self.sink_sb = sink_sb  # [_P, 1] fp32 sink (BLOCK_C)
+        self.ones_row = ones_row  # [1, _P] fp32 ones (BLOCK_C: the block offset's broadcast)
 
 
-def _normalize_tile(roots, folded, rows, row0, sq_dyn):
+def _normalize_tile(roots, folded, rows, row0, sq_dyn, block_c=None):
     """o = sum P V / max(sum P - n_pad * P_pad + den_fix, SUM_CLAMP) for one 128-row output tile (stacked rows
     sq_dyn + row0 ..), stored."""
     d, R = roots.d, roots.rows
     hwdge = nisa.dge_mode.hwdge
-    c_col = nl.ndarray(shape=(_P, 1), dtype=roots.c.dtype, buffer=nl.sbuf)
-    nisa.dma_copy(dst=c_col[:rows, :], src=_row_ap(sq_dyn, roots.c, [[1, rows], [1, 1]], row0, 1), dge_mode=hwdge)
-    fix_col = nl.ndarray(shape=(_P, 1), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=fix_col[:rows, :], src=_row_ap(sq_dyn, roots.fix, [[1, rows], [1, 1]], row0, 1), dge_mode=hwdge)
     # P_pad as the pipeline rounds it: shifted = fp16(0 - c), P = bf16(exp(shifted)) (attention_const_max's
-    # _pad_key_sum), times the runtime count
-    shifted = nl.ndarray(shape=(_P, 1), dtype=nl.float16, buffer=nl.sbuf)
-    nisa.tensor_scalar(dst=shifted[:rows, :], data=c_col[:rows, :], op0=nl.multiply, operand0=-1.0)
+    # _pad_key_sum), or with the block's -c (``block_c``: (neg_c, exp(sink - c)) [_P, 1] fp32) bf16(exp(0 + -c));
+    # times the runtime count
     p_pad = nl.ndarray(shape=(_P, 1), dtype=nl.bfloat16, buffer=nl.sbuf)
-    nisa.activation(dst=p_pad[:rows, :], data=shifted[:rows, :], op=nl.exp, scale=1.0, bias=0.0)
+    if block_c is not None:
+        neg_c, fix_col = block_c
+        nisa.activation(dst=p_pad[:rows, :], data=neg_c[:rows, :], op=nl.exp, scale=1.0, bias=0.0)
+    else:
+        c_col = nl.ndarray(shape=(_P, 1), dtype=roots.c.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=c_col[:rows, :], src=_row_ap(sq_dyn, roots.c, [[1, rows], [1, 1]], row0, 1),
+                      dge_mode=hwdge)
+        fix_col = nl.ndarray(shape=(_P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=fix_col[:rows, :], src=_row_ap(sq_dyn, roots.fix, [[1, rows], [1, 1]], row0, 1),
+                      dge_mode=hwdge)
+        shifted = nl.ndarray(shape=(_P, 1), dtype=nl.float16, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=shifted[:rows, :], data=c_col[:rows, :], op0=nl.multiply, operand0=-1.0)
+        nisa.activation(dst=p_pad[:rows, :], data=shifted[:rows, :], op=nl.exp, scale=1.0, bias=0.0)
     den = nl.ndarray(shape=(_P, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=den[:rows, :], data=p_pad[:rows, :], op0=nl.multiply, operand0=roots.n_pad_sb[:rows, :])
     nisa.tensor_tensor(dst=den[:rows, :], data1=folded[:, d:d + 1], data2=den[:rows, :], op=nl.subtract)
@@ -127,9 +142,25 @@ def _q_block(roots, kv_resident, sq_start, sq_size, sq_dyn, is_first, is_last):
     q_block = nl.ndarray(shape=(d, sq_size), dtype=roots.q.dtype, buffer=nl.sbuf)
     # q arrives scaled by D ** -0.5 (MAGI-2's rope does it), so no softmax_scale multiply here
     nisa.dma_copy(dst=q_block, src=_row_ap(sq_dyn, roots.q, [[Rs, d], [1, sq_size]], sq_start, 2), dge_mode=hwdge)
-    per_row_bias = nl.ndarray(shape=(_P, sq_size), dtype=roots.c.dtype, buffer=nl.sbuf)
-    nisa.dma_copy(dst=per_row_bias, src=_row_ap(sq_dyn, roots.c, [[0, _P], [1, sq_size]], sq_start, 1),
-                  dge_mode=hwdge)
+    bias_col = per_row_bias = block_c = None
+    if BLOCK_C:
+        # the block's largest c (its rows' on one partition, reduced), on every partition by a K = 1 matmul,
+        # negated; and exp(sink - c)
+        c_rows = nl.ndarray(shape=(1, sq_size), dtype=roots.c.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=c_rows, src=_row_ap(sq_dyn, roots.c, [[0, 1], [1, sq_size]], sq_start, 1), dge_mode=hwdge)
+        c_max = nl.ndarray(shape=(1, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_reduce(dst=c_max, op=nl.maximum, data=c_rows, axis=1)
+        c_bc = nl.ndarray(shape=(_P, 1), dtype=nl.float32, buffer=nl.psum)
+        nisa.nc_matmul(dst=c_bc, stationary=roots.ones_row, moving=c_max)
+        bias_col = nl.ndarray(shape=(_P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=bias_col, data=c_bc, op0=nl.multiply, operand0=-1.0)
+        fix_blk = nl.ndarray(shape=(_P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.activation(dst=fix_blk, data=bias_col, op=nl.exp, scale=1.0, bias=roots.sink_sb)
+        block_c = (bias_col, fix_blk)
+    else:
+        per_row_bias = nl.ndarray(shape=(_P, sq_size), dtype=roots.c.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=per_row_bias, src=_row_ap(sq_dyn, roots.c, [[0, _P], [1, sq_size]], sq_start, 1),
+                      dge_mode=hwdge)
     num_output_tiles = (sq_size + _O_TILE_SIZE - 1) // _O_TILE_SIZE
     o_aug_psums = nt.psum_pool(tile_size=(_O_TILE_SIZE, d + 1), element_shape=(sq_size, d + 1))
     _process_kv_tiles_pipelined(
@@ -143,6 +174,7 @@ def _q_block(roots, kv_resident, sq_start, sq_size, sq_dyn, is_first, is_last):
         inside_fori_loop=sq_dyn is not None,
         kv_resident=kv_resident,
         pair_tiles=PAIR_TILES,
+        bias_col=bias_col,
     )
     for tile_idx in range(num_output_tiles):
         o_aug_psum = o_aug_psums[tile_idx].data  # [rows, d + 1]: sum P V, then sum P
@@ -160,7 +192,7 @@ def _q_block(roots, kv_resident, sq_start, sq_size, sq_dyn, is_first, is_last):
                 nisa.tensor_tensor(dst=stage[:rows, :], data1=stage[:rows, :], data2=o_aug_psum, op=nl.add)
             folded = stage[:rows, :]
         if is_last:
-            _normalize_tile(roots, folded, rows, row0, sq_dyn)
+            _normalize_tile(roots, folded, rows, row0, sq_dyn, block_c)
         else:
             nisa.dma_copy(dst=acc_rows, src=folded, dge_mode=hwdge)
 
@@ -209,6 +241,7 @@ def magi2_blocked_attention(
     den_fix: nl.NkiTensor,
     n_pad: nl.NkiTensor,
     roll: int = -1,
+    sink: nl.NkiTensor = None,
 ):
     """MAGI-2 attention of local query rows over a local key / value sequence held in blocks (non-causal, one key
     / value head, sinks, runtime padding), for the Ulysses layout (a rank's one query head over every row, the key /
@@ -226,6 +259,7 @@ def magi2_blocked_attention(
         c_row: [H, R] bf16, the per-row offset c (models/magi2/kernels.py's _row_offset).
         den_fix: [H, R] fp32, exp(sink - c) (c as rounded in c_row).
         n_pad: [1, 1] fp32, the zeroed keys over all blocks.
+        sink: [1, 1] fp32, the head's sink (BLOCK_C, which forms exp(sink - c) itself and ignores den_fix).
         roll: -1 rolls each key block's Q-blocks (:func:`loop_plan`), 0 keeps them all static, n > 0 rolls groups
             of n.
 
@@ -264,7 +298,15 @@ def magi2_blocked_attention(
         o_priv = nl.ndarray((1, Rs, d), dtype=q_t.dtype, buffer=nl.private_hbm, name="m2b_o")
     n_pad_sb = nl.ndarray((_P, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.dma_copy(dst=n_pad_sb, src=n_pad.ap(pattern=[[0, _P], [1, 1]], offset=0))
-    roots = _Roots(q_s, c_s, fix_s, acc, o_priv, o, n_pad_sb, H, head0, R, d, plan is None, kv_rows=Rk)
+    sink_sb = ones_row = None
+    if BLOCK_C:
+        kernel_assert(sink is not None, "BLOCK_C needs the sink")
+        sink_sb = nl.ndarray((_P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=sink_sb, src=sink.ap(pattern=[[0, _P], [1, 1]], offset=0))
+        ones_row = nl.ndarray((1, _P), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.memset(dst=ones_row, value=1.0)
+    roots = _Roots(q_s, c_s, fix_s, acc, o_priv, o, n_pad_sb, H, head0, R, d, plan is None, kv_rows=Rk,
+                   sink_sb=sink_sb, ones_row=ones_row)
     kv_resident = _alloc_resident_kv(Rk, d, 0, k_blocks.dtype)
     for step in range(N):
         _load_resident_kv(k_blocks, v_blocks, step, kv_resident, Rk, d)
