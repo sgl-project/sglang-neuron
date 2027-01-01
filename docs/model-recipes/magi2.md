@@ -34,7 +34,8 @@ The DiT is BF16 with FP32 accumulation, and its hot spots are NKI kernels:
 
 | Part | Implementation |
 | --- | --- |
-| attention | nkilib flash attention with the sinks, Ulysses all-to-all over the SP group; the number of valid keys is a runtime input (nkilib's `prior_used_len` on the last 1024 keys), so prompts of any length share the graphs. Past 62464 rows (720p), a blocked kernel whose code is linear in the rows: the key / value head in 8 blocks held in SBUF, the query rows streaming through each in a rolled loop, a per-row constant offset instead of a running max (`magi2_blocked_attention`) |
+| attention | a blocked kernel with the sinks, Ulysses all-to-all over the SP group (`magi2_blocked_attention`): the key / value head in the fewest blocks that fit in SBUF (2 at 540p, 8 at 720p), the query rows streaming through each in a rolled loop, a per-row constant offset instead of a running max, and two key tiles sharing one subtract and one exp; the number of valid keys is a runtime input, so prompts of any length share the graphs. Against FP32 its error is a quarter of nkilib flash attention's (8.1e-4 vs 3.7e-3 on a 540p layer) and it is faster (18.6 vs 22.4 ms a 540p layer); `MAGI2_NKILIB_ATTENTION_ROWS=<rows>` puts nkilib back below that many rows |
+| Sol sparse attention (`MAGI2_SOL=1`, 720p) | SGLang's MAGI-2 Sol rules (512-row query blocks, 128-key tiles, tau 1.0, the first 4 steps dense, from 65536 valid rows): the selected tiles gathered by the DGE into SBUF two 32-tile chunks at a time, the unselected ones as a coarse mean term; query blocks sorted by their tile count so a core pair runs equal trip counts (`magi2_sol_attention`) |
 | QKV+gate, output projection, MoE input / output projections | FGCC: the TP all-gather / reduce-scatter fused with the matmul (`kernels/fgcc.py`) |
 | router | one kernel: sigmoid scores, exactly top 8 (the vector engine's max8, ties by expert index as `torch.topk`), the rank's quarter of the experts (`magi2_router`) |
 | routed experts | expert-major: each expert's weights loaded once by the hardware DGE and kept in SBUF while its token blocks stream through; a block's scatter-add and the next block's gather overlap its matmuls (`magi2_routed_experts`) |
@@ -145,6 +146,26 @@ curl -sS http://127.0.0.1:30000/v1/videos -H 'Content-Type: application/json' -d
 
 ## Performance
 
+**Summary** (2027-01-01, cookbook method below, the second request after loading; 16 steps; Cache-DiT S5 is
+`magi2_base_16step`; 720p runs FP8 experts):
+
+| Workload | trn2.48xlarge | 8 x H200 (cookbook) | Trn2 / H200 |
+| --- | --- | --- | --- |
+| 540p BF16 | **40.13 s** (2.416 s a step) | 34.12 s (BF16) | 85% |
+| 540p FP8 experts | **38.36 s** (2.308 s a step) | 34.12 s (BF16) | 89% |
+| 540p FP8 + Cache-DiT S5 | **28.24 s** | 18.43 s (FP8 + W8-S5) | 65% |
+| 540p BF16 + Cache-DiT S5 | **29.45 s** | | |
+| 720p FP8 experts, dense | **322.37 s** (19.97 s a step) | 269.03 s (BF16) | 83% |
+| 720p FP8 + Cache-DiT S5 | **233.85 s** | 178.96 s (FP8 + W8-S5) | 77% |
+| 720p FP8 + Sol | **217.90 s** | | |
+| 720p FP8 + Sol + Cache-DiT S5 | **167.14 s** | 115.54 s (FP8 + Sol + W8-S5) | 69% |
+
+At 720p a step climbs from ~18 s to 21-22 s within the first 100-200 s under load: the devices hit their power limit
+(sysfs `power/utilization` averages 100-114% then drops to ~89%), so the 720p numbers are power-bound, not kernel-bound
+(the attention kernel alone, under the same load for 5 minutes, holds its speed). Sol against dense 720p: SSIM 0.917.
+
+The sections below are earlier measurements (before the blocked attention at 540p and the paired key tiles).
+
 The [SGLang cookbook](https://docs.sglang.io/cookbook/diffusion/SandAI/MAGI-2)'s 540p workload: the prompt above,
 896 x 512, 12.5 fps, 125 frames (10 s), 16 steps, seed 42, Cache-DiT off; a request after loading.
 
@@ -249,7 +270,8 @@ BF16 run, on a 1024-row sequence (441 valid rows of text, video and audio):
 
 DiT 是 BF16 + FP32 累加，热点全是 NKI kernel：
 
-- attention 用 nkilib flash attention（带 sink）+ SP 组内 Ulysses all-to-all；有效 key 数是运行时输入（最后 1024 个 key 走 nkilib 的 `prior_used_len`），不同长度的 prompt 共用一套图；超过 62464 行（720p）改用 blocked kernel，代码量随行数线性增长：key/value head 分 8 块驻留 SBUF，query 行在 rolled loop 中流过每一块，用每行常数 offset 代替 running max（`magi2_blocked_attention`）；
+- attention 用 blocked kernel（带 sink）+ SP 组内 Ulysses all-to-all（`magi2_blocked_attention`）：key/value head 按 SBUF 放得下的最少块数驻留（540p 2 块、720p 8 块），query 行在 rolled loop 中流过每一块，用每行常数 offset 代替 running max，两个 key tile 共用一次减法和一次 exp；有效 key 数是运行时输入，不同长度的 prompt 共用一套图。对 FP32 的误差是 nkilib flash attention 的四分之一（540p 一层 8.1e-4 vs 3.7e-3），也更快（540p 每层 18.6 vs 22.4 ms）；`MAGI2_NKILIB_ATTENTION_ROWS=<行数>` 可让该行数以下回到 nkilib；
+- Sol 稀疏 attention（`MAGI2_SOL=1`，720p）：沿用 SGLang 的 MAGI-2 Sol 规则（512 行 query block、128 key tile、tau 1.0、前 4 步 dense、有效行数 ≥65536 才启用）；选中的 tile 由 DGE 每次两段 32 tile gather 进 SBUF，未选中的用粗粒度均值项；query block 按 tile 数排序，使一对核的循环次数相等（`magi2_sol_attention`）；
 - QKV+gate、输出投影、MoE 输入/输出投影用 FGCC（TP all-gather / reduce-scatter 与 matmul 融合）；
 - router 单 kernel：sigmoid，用 max8 严格取 top-8（并列按专家序号，同 `torch.topk`），只算本 rank 的四分之一专家；
 - routed experts 按专家主序：每个专家权重经硬件 DGE 只加载一次并驻留 SBUF，token block 流过，每个 block 的 scatter-add 和下一个 block 的 gather 与本 block 的 matmul 重叠；
@@ -271,6 +293,23 @@ FP8 专家：路由专家占每 rank 18 GiB 权重中的 13.5 GiB。离线转换
 参考输入（`reference_groups`，SGLang MAGI-2 Base 的字段：图片、可带音轨的视频、独立音频）在设备上编码，作为干净行加入序列。请求的总行数（视频、音频、文本、参考）不超过上限才运行：BF16 专家 58368（540p 无参考），FP8 62464（540p 加一张不超过 100 万像素的参考图）。warmup 只建文生音视频的图，warmup 过的 server 拒绝参考输入，要用 `MAGI2_WARMUP=` 启动。
 
 ## 性能
+
+**汇总**（2027-01-01，cookbook 口径见下，加载后第二个请求；16 步；Cache-DiT S5 即 `magi2_base_16step`；720p 用 FP8 专家）：
+
+| 负载 | trn2.48xlarge | 8×H200（cookbook） | Trn2 / H200 |
+| --- | --- | --- | --- |
+| 540p BF16 | **40.13 s**（每步 2.416 s） | 34.12 s（BF16） | 85% |
+| 540p FP8 专家 | **38.36 s**（每步 2.308 s） | 34.12 s（BF16） | 89% |
+| 540p FP8 + Cache-DiT S5 | **28.24 s** | 18.43 s（FP8 + W8-S5） | 65% |
+| 540p BF16 + Cache-DiT S5 | **29.45 s** | | |
+| 720p FP8 专家，dense | **322.37 s**（每步 19.97 s） | 269.03 s（BF16） | 83% |
+| 720p FP8 + Cache-DiT S5 | **233.85 s** | 178.96 s（FP8 + W8-S5） | 77% |
+| 720p FP8 + Sol | **217.90 s** | | |
+| 720p FP8 + Sol + Cache-DiT S5 | **167.14 s** | 115.54 s（FP8 + Sol + W8-S5） | 69% |
+
+720p 满载 100–200 s 内每步从约 18 s 涨到 21–22 s：设备触到功耗上限（sysfs `power/utilization` 平均 100–114% 后降到约 89%），所以 720p 的数字受功耗限制而非 kernel（attention kernel 单独在同样负载下跑 5 分钟不掉速）。Sol 对 720p dense：SSIM 0.917。
+
+下面各节是更早的测量（540p 改用 blocked attention、key tile 配对之前）。
 
 SGLang cookbook 的 540p 负载（上面的 prompt，896×512，12.5 fps，125 帧 / 10 秒，16 步，seed 42，Cache-DiT 关，加载后的请求）：
 

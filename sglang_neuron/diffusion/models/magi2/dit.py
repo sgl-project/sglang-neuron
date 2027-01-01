@@ -268,7 +268,11 @@ def _attention_branch(w: Magi2NeuronLayer, inp: Tensor, p: dict, mesh: dict) -> 
         keep = p["key_keep"]
         k = _all_gather(k.reshape(rows, d) * keep, sp, mesh_mod.SP)
         v = _all_gather((v * keep).contiguous(), sp, mesh_mod.SP)
-        o = kernels.blocked_attention(q, k, v, _all_gather(keep, sp, mesh_mod.SP), w.sink, w.k_bound, p["n_pad"])
+        keep = _all_gather(keep, sp, mesh_mod.SP)
+        if mesh.get("sol"):
+            o = kernels.sol_attention(q, k, v, keep, w.sink, w.k_bound, p["sol_prot_k"], p["sol_prot_q"])
+        else:
+            o = kernels.blocked_attention(q, k, v, keep, w.sink, w.k_bound, p["n_pad"])
     else:
         # the keys in sequence order; the valid ones are every row before the last _key_tail (the padding is
         # shorter), then p["tail_used"] of those
@@ -285,16 +289,21 @@ def _attention_branch(w: Magi2NeuronLayer, inp: Tensor, p: dict, mesh: dict) -> 
 
 #: the text embedding graph's rows: every prompt up to them (the longest a 540p sequence takes) shares one graph
 TEXT_ROWS = 1024
-#: the longest sequence (rows) that runs nkilib's flash attention (faster: 540p's layer 24.5 ms against the blocked
-#: kernel's 28.8 ms). nkilib's attention_cte unrolls every query and key tile, so its code grows with the square of
-#: the rows (720p in 16384-row query chunks compiles, but a layer graph's PE code alone is 284 MB and the graphs no
-#: longer load beside the weights); past it the blocked kernel (kernels/magi2_attention.py), linear in the rows
-NKILIB_ATTENTION_ROWS = 62464
+#: the longest sequence (rows) that runs nkilib's flash attention instead of the blocked kernel
+#: (kernels/magi2_attention.py): none. With two key tiles a subtract / exp and 540p's keys in two SBUF blocks the
+#: blocked kernel is faster at 540p too (one head 18.6 ms against attention_cte's 22.4; E2E BF16 41.93 -> 40.11 s)
+#: and closer to the fp32 attention (rel. 8e-4 against 3.7e-3). attention_cte unrolls every query and key tile, so
+#: its code grows with the square of the rows (no 720p); MAGI2_NKILIB_ATTENTION_ROWS (62464: up to 540p) for A/B
+NKILIB_ATTENTION_ROWS = int(os.environ.get("MAGI2_NKILIB_ATTENTION_ROWS", "0"))
 #: the longest padded sequences measured to run (rows). BF16: 540p (540p with one reference image, 62464 rows, takes
 #: rank 0 past its HBM). FP8 experts (5.4 GB a rank freed): 720p at 25 fps for 10 s (227328 rows, 74.5 GB of a
 #: device's 96 GB on device 0)
 MAX_ROWS_BF16 = 58368
 MAX_ROWS_FP8 = 227328
+#: Sol block-sparse attention (kernels/magi2_sol_attention.py; ``MAGI2_SOL=1``) with SGLang's MAGI-2 rules: from
+#: SOL_MIN_ROWS valid rows (SGLang's min_seq_len: 720p, not 540p), the first SOL_DENSE_STEPS steps dense (the
+#: cookbook's 8 x H200 profile, D4), every layer sparse
+SOL_MIN_ROWS, SOL_DENSE_STEPS = 65536, 4
 
 
 def _key_tail(total: int) -> int:
@@ -649,6 +658,8 @@ class StepPlan:
     tensors: dict
     text_rows: Tensor
     post_order: Tensor
+    #: Sol block-sparse attention from this step on (None: dense every step)
+    sol_from: int | None = None
 
 
 class Magi2NeuronDiT(nn.Module):
@@ -724,6 +735,11 @@ class Magi2NeuronDiT(nn.Module):
         if kind == "layer":
             def fn(w, s, p):
                 return layer_forward(w, s, p, consts, arch)
+        elif kind == "layer_sol":
+            sol_consts = {**consts, "sol": True}
+
+            def fn(w, s, p):
+                return layer_forward(w, s, p, sol_consts, arch)
         elif kind == "embed":
             fn = embed_forward
         elif kind == "post":
@@ -774,6 +790,16 @@ class Magi2NeuronDiT(nn.Module):
             # the blocked attention: which of the TP group's rows are real keys, and how many are padding in all
             tensors["key_keep"] = ((cstart + torch.arange(chunk_rows)) < valid).to(torch.bfloat16).unsqueeze(1).to(dev)
             tensors["n_pad"] = torch.tensor([[float(total - valid)]]).to(dev)
+        sol_from = None
+        if total > NKILIB_ATTENTION_ROWS and valid >= SOL_MIN_ROWS and os.environ.get("MAGI2_SOL", "0") == "1":
+            # Sol (SGLang's magi2_sol_attn): the key tiles / query blocks holding a text or audio row, in this TP
+            # shard's SP gather order (the attention's row order)
+            order = mesh_mod.sp_gather_order(self.mesh.tp_shard)
+            rows = torch.cat([torch.arange(ch * chunk_rows, (ch + 1) * chunk_rows) for ch in order])
+            prot = ((modality[rows] == AUDIO) | (modality[rows] == TEXT)) & (rows < valid)
+            tensors["sol_prot_k"] = prot.view(-1, kernels.SOL_KT).any(1).to(dev)
+            tensors["sol_prot_q"] = prot.view(-1, kernels.SOL_QB).any(1).to(dev)
+            sol_from = SOL_DENSE_STEPS
         # text rows: the request's text embedding (each rank 1/64 of the columns), then this rank's rows of it
         is_text = modality == TEXT
         n_text = int(is_text.sum())
@@ -795,11 +821,11 @@ class Magi2NeuronDiT(nn.Module):
             position[a:b] = torch.arange(offset, offset + (b - a))
             offset += b - a
         return StepPlan(total=total, valid=valid, start=start, end=end, tensors=tensors, text_rows=text_rows,
-                        post_order=position.to(dev))
+                        post_order=position.to(dev), sol_from=sol_from)
 
     @torch.no_grad()
     def forward(self, x: Tensor, *args, time_features: Tensor = None, step_plan: StepPlan = None, cache_dit=None,
-                **kwargs):
+                step: int = 0, **kwargs):
         if step_plan is None:
             # SGLang's plain call: forward(x, text, coords, modality, time_features, valid)
             text, coords, modality, time_features, valid = args
@@ -810,7 +836,8 @@ class Magi2NeuronDiT(nn.Module):
         t_own = time_features[plan.start:plan.end].float().to(dev)
         s = self._graph("embed", plan.total)(x_own, t_own, plan.text_rows, p["own_masks"], self.video_w,
                                                 self.video_b, self.audio_w, self.audio_b)
-        layer_graph = self._graph("layer", plan.total)
+        sol = plan.sol_from is not None and step >= plan.sol_from
+        layer_graph = self._graph("layer_sol" if sol else "layer", plan.total)
         if cache_dit is None:
             for layer in self.layers:
                 s = layer_graph(layer, s, p)

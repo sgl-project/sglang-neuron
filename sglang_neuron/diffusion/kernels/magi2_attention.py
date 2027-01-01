@@ -53,6 +53,10 @@ LOOP_TILES = 256
 #: static Q-blocks of a key block ahead of its loop (entering a loop waits for in-flight transfers: the block's
 #: K / V loads overlap them)
 HEAD_START_BLOCKS = 1
+#: two key tiles a subtract / exp (attention_const_max's pair_tiles): one head 324 -> 286 ms at 720p, 21.4 -> 18.6 ms
+#: at 540p. At 720p without Sol a 16-step request runs into the chip's power limit sooner and ends level with the
+#: single-tile pipeline (the steps slow from ~18 to ~21.5 s either way); MAGI2_ATTN_PAIR=0 for A/B
+PAIR_TILES = __import__("os").environ.get("MAGI2_ATTN_PAIR", "1") == "1"
 
 
 class _Roots(nl.NKIObject):
@@ -138,6 +142,7 @@ def _q_block(roots, kv_resident, sq_start, sq_size, sq_dyn, is_first, is_last):
         kv_pad_rows=0,
         inside_fori_loop=sq_dyn is not None,
         kv_resident=kv_resident,
+        pair_tiles=PAIR_TILES,
     )
     for tile_idx in range(num_output_tiles):
         o_aug_psum = o_aug_psums[tile_idx].data  # [rows, d + 1]: sum P V, then sum P

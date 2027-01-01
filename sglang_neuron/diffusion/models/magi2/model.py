@@ -413,7 +413,7 @@ class NeuronMagi2Model:
                 x[audio_start:audio_end] = audio
                 time_features = features[i].index_select(0, time_ids)
                 time_features[valid:] = 0
-                velocity = self.dit(x, time_features=time_features, step_plan=plan, cache_dit=cache)
+                velocity = self.dit(x, time_features=time_features, step_plan=plan, cache_dit=cache, step=i)
                 video, audio = scheduler.step(i, video, audio, velocity[:v, :channels].T.reshape_as(video),
                                               velocity[audio_start:audio_end])
                 if first_frame is not None:

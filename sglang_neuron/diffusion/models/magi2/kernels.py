@@ -58,8 +58,22 @@ def attention(q: Tensor, k: Tensor, v: Tensor, sink: Tensor, tail: int, tail_use
                                       tail_used.reshape(1).to(torch.int32), sink.reshape(1, 1).float())[0]
 
 
-#: K / V blocks of the blocked attention (one an SP rank's worth of rows: Lp / 8, which fits SBUF up to 720p)
-ATTENTION_BLOCKS = 8
+#: K / V blocks of the blocked attention: the fewest whose resident K / [V | 1] fit SBUF (a Q-block's pass over a
+#: block is one pipeline fill / drain, so longer blocks waste less: 540p 2 blocks of 228 key tiles, 720p 8 of 222);
+#: MAGI2_ATTN_BLOCKS fixes the count for A/B
+ATTENTION_BLOCKS = int(__import__("os").environ.get("MAGI2_ATTN_BLOCKS", "0"))
+
+
+def attention_blocks(rows: int, head_dim: int) -> int:
+    """The blocked attention's K / V block count for a sequence of ``rows`` (see ATTENTION_BLOCKS)."""
+    from sglang_neuron.diffusion.kernels.flux.attention_const_max import _resident_kv_fits
+
+    if ATTENTION_BLOCKS:
+        return ATTENTION_BLOCKS
+    for n in range(1, rows // 128 + 1):
+        if rows % (n * 128) == 0 and _resident_kv_fits(rows // n, head_dim):
+            return n
+    raise ValueError(f"{rows} key rows do not split into SBUF-resident blocks")
 #: the blocked attention's offset band: how far above c a score may go (fp32 sums of up to ~2.3e5 keys of
 #: exp(s - c) * |v| stay far from overflow), and how far c sits above the row's own score
 OVER_MARGIN, SELF_MARGIN = 60.0, 2.0
@@ -94,7 +108,7 @@ def blocked_attention(q: Tensor, k: Tensor, v: Tensor, keep: Tensor, sink: Tenso
     if _on_host(q):
         real = keep.reshape(-1) > 0
         return attention_reference(q, k[real], v[real], sink.reshape(()))
-    groups, n = get_logical_nc_config(), ATTENTION_BLOCKS
+    groups, n = get_logical_nc_config(), attention_blocks(L, D)
     c = _row_offset(q, k, k_bound)  # [L, 1]: row i's own key is k row i
     kb = k.view(n, L // n, D).transpose(1, 2).contiguous()
     vb = v.view(n, L // n, D).contiguous()
@@ -123,6 +137,129 @@ def _attention_pieces(rows: int, groups: int) -> int:
         if rows % (pieces * groups * 128) == 0 and rows // (pieces * groups) <= BLOCKED_ROWS_PER_CORE:
             return pieces
     raise ValueError(f"{rows} query rows do not split into launches of at most {BLOCKED_ROWS_PER_CORE} rows a core")
+
+
+#: Sol block-sparse attention (kernels/magi2_sol_attention.py): query blocks of SOL_QB rows, key tiles of 128;
+#: SGLang's MAGI-2 defaults (``magi2_sol_attn.py``): tau 1.0, the text and audio rows exact as queries and keys
+SOL_QB, SOL_KT, SOL_TAU = 512, 128, 1.0
+#: exp bias of a key tile the query block computes exactly (its coarse term masked out)
+SOL_MASKED = -30000.0
+
+
+def sol_select(q: Tensor, kc: Tensor, cnt: Tensor, prot_k: Tensor, prot_q: Tensor, tau: float = SOL_TAU) -> Tensor:
+    """Sol's selection: q [L, D] (scaled), kc [NT, D] each key tile's mean real key, cnt [NT] its real keys, prot_k
+    [NT] / prot_q [NQ] (bool) the tiles / query blocks holding a protected row -> exact [NQ, NT] bool. A tile is
+    exact for a query block when the block's mean score q . kc exceeds mean + tau * std over the tiles (the diagonal
+    estimate: q^2 . var(kc)), when it is on or next to the block's diagonal, or when either holds a protected row.
+    The exact fraction hardly depends on the block sizes (720p: 0.287 at 512 x 128, 0.280 at SGLang's 64 x 64)."""
+    L, D = q.shape
+    NQ, NT = L // SOL_QB, kc.shape[0]
+    qm = q.float().view(NQ, SOL_QB, D).mean(1)
+    w = (cnt > 0).float()[:, None]
+    mean = (kc.float() * w).sum(0) / w.sum()
+    var = ((kc.float() - mean) ** 2 * w).sum(0) / w.sum()
+    thr = qm @ mean + tau * torch.sqrt(qm.pow(2) @ var + 1e-6)
+    exact = (qm @ kc.float().T) > thr[:, None]
+    tiles = torch.arange(NT, device=q.device)
+    first = (torch.arange(NQ, device=q.device) * SOL_QB) // SOL_KT
+    last = first + SOL_QB // SOL_KT - 1
+    exact = exact | ((tiles[None] >= first[:, None] - 1) & (tiles[None] <= last[:, None] + 1))
+    exact = exact | prot_k[None] | prot_q[:, None]
+    return exact & (cnt > 0)[None]
+
+
+def _sol_tiles(k: Tensor, v: Tensor, keep: Tensor):
+    """k / v [L, D] (padding zeroed), keep [L, 1] -> kc [NT, D] fp32, vc [NT, D] fp32, cnt [NT] fp32."""
+    L, D = k.shape
+    NT = L // SOL_KT
+    cnt = keep.float().view(NT, SOL_KT).sum(1)
+    kc = k.float().view(NT, SOL_KT, D).sum(1) / cnt.clamp(min=1.0)[:, None]
+    vc = v.float().view(NT, SOL_KT, D).sum(1)
+    return kc, vc, cnt
+
+
+def sol_reference(q: Tensor, k: Tensor, v: Tensor, keep: Tensor, sink: Tensor, exact: Tensor) -> Tensor:
+    """The kernel's math in fp32 on the host: per query block, the exact tiles' keys plus every other tile as one
+    key at its mean real key, weighted by its real keys, carrying their summed value -> [L, D] bf16."""
+    L, D = q.shape
+    NQ, NT = exact.shape
+    kc, vc, cnt = _sol_tiles(k, v, keep)
+    real = keep.reshape(-1) > 0
+    out = torch.empty(L, D)
+    for b in range(NQ):
+        qb = q[b * SOL_QB:(b + 1) * SOL_QB].float()
+        rows = exact[b].repeat_interleave(SOL_KT) & real
+        s = qb @ k[rows].float().T
+        coarse = ~exact[b] & (cnt > 0)
+        sc = qb @ kc[coarse].T + torch.log(cnt[coarse])[None]
+        m = torch.maximum(s.max(1, keepdim=True).values, sc.max(1, keepdim=True).values if sc.numel() else s[:, :1])
+        pe, pc = torch.exp(s - m), torch.exp(sc - m)
+        num = pe @ v[rows].float() + (pc / cnt[coarse][None]) @ vc[coarse]
+        den = pe.sum(1, keepdim=True) + pc.sum(1, keepdim=True) + torch.exp(sink.float().reshape(()) - m)
+        out[b * SOL_QB:(b + 1) * SOL_QB] = num / den
+    return out.to(q.dtype)
+
+
+def sol_attention(q: Tensor, k: Tensor, v: Tensor, keep: Tensor, sink: Tensor, k_bound: Tensor, prot_k: Tensor,
+                  prot_q: Tensor) -> Tensor:
+    """Block-sparse attention of one head (kernels/magi2_sol_attention.py), the arguments of
+    :func:`blocked_attention` plus prot_k [NT] / prot_q [NQ] bool (the key tiles / query blocks with a text or audio
+    row) -> [L, D] bf16."""
+    from sglang_neuron.diffusion.kernels.magi2_sol_attention import CHUNK
+
+    L, D = q.shape
+    NQ, NT = L // SOL_QB, L // SOL_KT
+    kc, vc, cnt = _sol_tiles(k, v, keep)
+    exact = sol_select(q, kc, cnt, prot_k, prot_q)
+    if _on_host(q):
+        return sol_reference(q, k, v, keep, sink, exact)
+    if NQ % 2 or NT % 2:
+        raise ValueError(f"Sol needs an even number of query blocks and key tiles, got {NQ} / {NT}")
+    dev = q.device
+    NTc = -(-NT // 128) * 128
+    NCH = -(-NT // CHUNK)
+    NCH += NCH % 2  # the kernel takes two chunks a loop iteration
+    NTp = NCH * CHUNK
+    k_tiles, v_aug = _device().sol_tiles_launch(k.contiguous(), v.contiguous(), keep.to(v.dtype).contiguous())
+    kc_t = torch.nn.functional.pad(kc, (0, 0, 0, NTc - NT)).T.contiguous()
+    vc_aug = torch.nn.functional.pad(torch.cat([vc, cnt[:, None]], 1), (0, 0, 0, NTc - NT)).contiguous()
+    cbias = torch.nn.functional.pad(torch.where(exact, SOL_MASKED, 0.0), (0, NTc - NT), value=SOL_MASKED)
+    # each block's exact tiles first (in order), then the zero tile NT; the rest is scattered to a spare column
+    pos = torch.cumsum(exact.int(), 1) - 1
+    count = exact.int().sum(1)
+    target = torch.where(exact, pos, torch.full_like(pos, NTp)).long()
+    ids = torch.full((NQ, NTp + 1), NT, dtype=torch.int32, device=dev)
+    ids = ids.scatter(1, target, torch.arange(NT, dtype=torch.int32, device=dev).expand(NQ, NT).contiguous())
+    # the gather bases a chunk: entry p = tile[p % CHUNK] * 128 (kernels/magi2_sol_attention.py)
+    lanes = torch.arange(128, device=dev)
+    idx = (ids[:, :NTp].reshape(NQ * NCH, CHUNK)[:, lanes % CHUNK] * 128).to(torch.int32)
+    # a spare last row (the zero tile) for the loop's final prefetch
+    idx = torch.cat([idx, torch.full((1, 128), NT * 128, dtype=torch.int32, device=dev)]).contiguous()
+    goff = ((128 // CHUNK) * torch.arange(CHUNK, device=dev)[None] + (lanes // CHUNK)[:, None]).float().contiguous()
+    n = (count + 2 * CHUNK - 1) // (2 * CHUNK) * 2  # chunks, a whole number of iterations
+    c = _row_offset(q, k, k_bound).view(NQ, SOL_QB).to(torch.bfloat16)
+    # LNC=2: core 0 runs slot j while core 1 runs slot j + NQ/2, and the two programs' fori_loop trip counts must
+    # match or the cores hang. The blocks go to the slots in order of chunk count (rank r: core r % 2, slot r // 2)
+    # so a pair's counts are close, then each pair is padded to the longer (the extra chunks hold the zero tile).
+    # Ranked without a device sort (argsort lowers wrong); the small per-block rows move by a one-hot matmul and are
+    # rebuilt in slot order (index_select / permuting them lowers wrong: the slots then run too few chunks)
+    h = NQ // 2
+    i = torch.arange(NQ, device=dev)
+    rank = ((n[None] > n[:, None]) | ((n[None] == n[:, None]) & (i[None] < i[:, None]))).int().sum(1)
+    dest = (rank % 2) * h + rank // 2
+    perm = ((dest[:, None] == i[None]).int() * i[:, None].int()).sum(0)
+    hot = perm[:, None] == i[None]
+    n_slot = (hot.to(torch.bfloat16) @ n.to(torch.bfloat16)[:, None]).float().round().int()[:, 0]  # exact: <= NCH
+    c = (hot.to(c.dtype) @ c).to(c.dtype)  # one 1 a row: exact
+    fix = torch.exp(sink.float().reshape(()) - c.float())
+    cbias = cbias.index_select(0, perm)
+    q_b = q.view(NQ, SOL_QB, D).transpose(1, 2).index_select(0, perm)
+    pair = torch.maximum(n_slot[:h], n_slot[h:])
+    first = perm.int() * NCH
+    bounds = torch.stack([first, first + torch.cat([pair, pair])], 1).to(torch.int32)
+    o = _device().sol_attention_launch(q_b.contiguous(), k_tiles, v_aug, kc_t, vc_aug, cbias.float().contiguous(), idx,
+                                       bounds.contiguous(), c.contiguous(), fix.contiguous(), goff)
+    return o.index_select(0, dest).reshape(L, D)
 
 
 # ---------------------------------------------------------------------------
