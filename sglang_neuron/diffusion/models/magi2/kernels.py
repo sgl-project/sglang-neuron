@@ -261,7 +261,8 @@ def sol_attention(q: Tensor, k: Tensor, v: Tensor, keep: Tensor, sink: Tensor, k
     first = perm.int() * NCH
     bounds = torch.stack([first, first + torch.cat([pair, pair])], 1).to(torch.int32)
     o = _device().sol_attention_launch(q_b.contiguous(), k_tiles, v_aug, kc_t, vc_aug, cbias.float().contiguous(), idx,
-                                       bounds.contiguous(), c.contiguous(), fix.contiguous(), goff)
+                                       bounds.contiguous(), c.contiguous(), fix.contiguous(), goff,
+                                       sink=sink.float().reshape(1, 1))
     return o.index_select(0, dest).reshape(L, D)
 
 

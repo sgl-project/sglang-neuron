@@ -40,13 +40,21 @@ _P = nl.tile_size.pmax
 CHUNK = 32
 #: floor of a row's denominator before the reciprocal
 SUM_CLAMP = 1e-37
+#: one softmax offset per query block (the block's largest c, reduced in-kernel), so both terms' exps read the score
+#: banks with it as their per-partition bias and the Vector engine's subtract goes away (kernels/magi2_attention.py's
+#: BLOCK_C); exp(sink - c) is formed here from ``sink``. MAGI2_ATTN_BLOCK_C=0 for A/B
+BLOCK_C = __import__("os").environ.get("MAGI2_ATTN_BLOCK_C", "1") == "1"
 
 
 def _scores_exp(stationary, q_block, bias_row, probs, shifted, extra_bias):
-    """probs [128 keys, QB] = exp(stationary^T q - c + extra_bias (per key))."""
+    """probs [128 keys, QB] = exp(stationary^T q - c + extra_bias (per key)); bias_row None: c is already in
+    extra_bias (BLOCK_C)."""
     qb = q_block.shape[1]
     scores = nl.ndarray(shape=(_P, qb), dtype=nl.float32, buffer=nl.psum)
     nisa.nc_matmul(dst=scores, stationary=stationary, moving=q_block)
+    if bias_row is None:
+        nisa.activation(dst=probs, data=scores, op=nl.exp, scale=1.0, bias=extra_bias)
+        return
     nisa.tensor_tensor(dst=shifted, data1=scores, data2=bias_row, op=nl.subtract, engine=nisa.engine.vector)
     nisa.activation(dst=probs, data=shifted, op=nl.exp, scale=1.0, bias=extra_bias)
 
@@ -70,6 +78,7 @@ def magi2_sol_attention(
     c_b: nl.NkiTensor,
     fix_b: nl.NkiTensor,
     goff: nl.NkiTensor,
+    sink: nl.NkiTensor = None,
 ):
     """Block-sparse MAGI-2 attention of one query head over one key / value head.
 
@@ -86,6 +95,7 @@ def magi2_sol_attention(
         c_b: [NQ, QB] bf16, the per-row offset c.
         fix_b: [NQ, QB] fp32, exp(sink - c).
         goff: [128, CHUNK] fp32, (128 / CHUNK) m + p // CHUNK (the gather offsets' constant part).
+        sink: [1, 1] fp32, the head's sink (BLOCK_C, which forms exp(sink - c) itself and ignores fix_b).
 
     Returns:
         o: [NQ, QB, D] bf16.
@@ -144,18 +154,43 @@ def magi2_sol_attention(
     for t in range(n_ct):
         nisa.dma_copy(dst=vc_sb[:, t, :], src=vc_aug[t * _P:(t + 1) * _P, :])
 
+    sink_sb = ones_row = None
+    if BLOCK_C:
+        kernel_assert(sink is not None, "BLOCK_C needs the sink")
+        sink_sb = nl.ndarray((_P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=sink_sb, src=sink.ap(pattern=[[0, _P], [1, 1]], offset=0))
+        ones_row = nl.ndarray((1, _P), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.memset(dst=ones_row, value=1.0)
+
     def q_body(j):
         q_block = nl.ndarray((d, QB), dtype=q_b.dtype, buffer=nl.sbuf)
         nisa.dma_copy(dst=q_block, src=q_s.ap(pattern=[[QB, d], [1, QB]], offset=0, scalar_offset=j, indirect_dim=0),
                       dge_mode=hwdge)
-        bias_row = nl.ndarray((_P, QB), dtype=c_b.dtype, buffer=nl.sbuf)
-        nisa.dma_copy(dst=bias_row, src=c_s.ap(pattern=[[0, _P], [1, QB]], offset=0, scalar_offset=j, indirect_dim=0),
-                      dge_mode=hwdge)
+        bias_row = bias_col = fix_blk = None
+        if BLOCK_C:
+            # the block's largest c on every partition (K = 1 matmul), negated; and exp(sink - c)
+            c_rows = nl.ndarray((1, QB), dtype=c_b.dtype, buffer=nl.sbuf)
+            nisa.dma_copy(dst=c_rows, src=c_s.ap(pattern=[[0, 1], [1, QB]], offset=0, scalar_offset=j,
+                                                 indirect_dim=0), dge_mode=hwdge)
+            c_max = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_reduce(dst=c_max, op=nl.maximum, data=c_rows, axis=1)
+            c_bc = nl.ndarray((_P, 1), dtype=nl.float32, buffer=nl.psum)
+            nisa.nc_matmul(dst=c_bc, stationary=ones_row, moving=c_max)
+            bias_col = nl.ndarray((_P, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=bias_col, data=c_bc, op0=nl.multiply, operand0=-1.0)
+            fix_blk = nl.ndarray((_P, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.activation(dst=fix_blk, data=bias_col, op=nl.exp, scale=1.0, bias=sink_sb)
+        else:
+            bias_row = nl.ndarray((_P, QB), dtype=c_b.dtype, buffer=nl.sbuf)
+            nisa.dma_copy(dst=bias_row, src=c_s.ap(pattern=[[0, _P], [1, QB]], offset=0, scalar_offset=j,
+                                                   indirect_dim=0), dge_mode=hwdge)
         q_f32 = nl.ndarray((d, QB), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=q_f32, src=q_block)
         cb = nl.ndarray((_P, n_ct), dtype=nl.float32, buffer=nl.sbuf)
         nisa.dma_copy(dst=cb, src=cb_s.ap(pattern=[[1, _P], [_P, n_ct]], offset=0, scalar_offset=j, indirect_dim=0),
                       dge_mode=hwdge)
+        if BLOCK_C:  # the coarse exps' bias: the exact tiles' mask minus the block's c
+            nisa.tensor_scalar(dst=cb, data=cb, op0=nl.add, operand0=bias_col)
         bd = nl.ndarray((1, 2), dtype=nl.int32, buffer=nl.sbuf)
         nisa.dma_copy(dst=bd, src=bd_s.ap(pattern=[[2, 1], [1, 2]], offset=0, scalar_offset=j, indirect_dim=0),
                       dge_mode=hwdge)
@@ -216,7 +251,7 @@ def magi2_sol_attention(
             o_aug_psums = nt.psum_pool(tile_size=(_O_TILE_SIZE, d + 1), element_shape=(QB, d + 1))
             _process_kv_tiles_pipelined(k_stream=None, v_stream=None, q_block=q_block, o_aug_psums=o_aug_psums,
                                         per_row_bias=bias_row, total_kv_tiles=2 * CHUNK, inside_fori_loop=True,
-                                        kv_resident=(k_all, v_all), pair_tiles=True)
+                                        kv_resident=(k_all, v_all), pair_tiles=True, bias_col=bias_col)
             for ot in range(n_ot):
                 nisa.tensor_tensor(dst=acc[:, ot, :], data1=acc[:, ot, :], data2=o_aug_psums[ot].data, op=nl.add)
             gather(r + 2, bufs[0])
@@ -226,9 +261,12 @@ def magi2_sol_attention(
         # o = sum P V / max(sum P + exp(sink - c), SUM_CLAMP)
         for ot in range(n_ot):
             stage = acc[:, ot, :]
-            fix_col = nl.ndarray((_P, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.dma_copy(dst=fix_col, src=fix_s.ap(pattern=[[1, _P], [1, 1]], offset=ot * _P, scalar_offset=j,
-                                                    indirect_dim=0), dge_mode=hwdge)
+            if BLOCK_C:
+                fix_col = fix_blk
+            else:
+                fix_col = nl.ndarray((_P, 1), dtype=nl.float32, buffer=nl.sbuf)
+                nisa.dma_copy(dst=fix_col, src=fix_s.ap(pattern=[[1, _P], [1, 1]], offset=ot * _P, scalar_offset=j,
+                                                        indirect_dim=0), dge_mode=hwdge)
             den = nl.ndarray((_P, 1), dtype=nl.float32, buffer=nl.sbuf)
             nisa.tensor_tensor(dst=den, data1=stage[:, d:d + 1], data2=fix_col, op=nl.add)
             nisa.tensor_scalar(dst=den, data=den, op0=nl.maximum, operand0=SUM_CLAMP)
