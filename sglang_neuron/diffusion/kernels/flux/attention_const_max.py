@@ -485,6 +485,8 @@ def _process_kv_tiles_pipelined(
     v_direct=None,
     num_shifted_buffers: int = 2,
     kv_resident=None,
+    pair_tiles: bool = False,
+    bias_col=None,
 ) -> None:
     """Pipelined MM1→exp→MM2 across all KV tiles with a prologue/epilogue split.
 
@@ -543,6 +545,12 @@ def _process_kv_tiles_pipelined(
             ([d, Sk]) and [V|1] ([128 keys, Sk/128 tiles, d+1], ones column and pad mask already
             set) in SBUF. The pipeline then reads every tile there and issues no K/V DMA; pass no
             stream, leftover or tail source with it.
+        pair_tiles: with kv_resident, two key tiles share one subtract (Vector) and one exp (Scalar)
+            over their two adjacent score banks: half the instructions on the two engines that bound a
+            tile, so half their fixed cost (an odd count's last tile goes alone).
+        bias_col: Optional [_P, 1] fp32 ``-c``, one offset for the whole Q-block (``per_row_bias``
+            then unused): the exp reads the score bank with it as its per-partition bias, in fp32, and
+            the Vector engine's subtract (and its fp16 tile) goes away.
 
     Sources are visited in KV order: source indices 0..num_blocks-1 are the streamed blocks,
     then the leftover grid when leftover_tiles > 0, then the tail when k_tail is not None. The
@@ -607,7 +615,9 @@ def _process_kv_tiles_pipelined(
         if kv_pad_rows > 0:
             _mask_pad_keys(v_blk[last_slot], (total_kv_tiles - 1) % _KV_TILES_PER_BLOCK, kv_pad_rows, d)
 
-    num_prob_buffers = prologue_depth + 1
+    pair = pair_tiles and kv_resident is not None and prologue_depth % 2 == 0
+    # a pair writes two probability slots at once: an even slot count, one pair beyond the pipeline depth
+    num_prob_buffers = prologue_depth + 2 if pair else prologue_depth + 1
     if sbuf_allocator is None:
         probs_all = nl.ndarray(shape=(_P, num_prob_buffers, sq_block_size), dtype=nl.bfloat16, buffer=nl.sbuf)
     else:
@@ -698,21 +708,25 @@ def _process_kv_tiles_pipelined(
             # (Folding -c into the score bank ahead of an accumulating MM1 would remove this
             # pass, but nc_matmul cannot target an fp16 PSUM dst and a bf16 bank would round
             # scores-c, whose absolute error ~0.004*c is what the per-row bound exists to avoid.)
-            shifted_buf = kv_tile_idx % num_shifted_buffers
-            nisa.tensor_tensor(
-                dst=shifted_all[rows, shifted_buf, :],
-                data1=scores[rows, :],
-                data2=per_row_bias[rows, :],
-                op=nl.subtract,
-                engine=nisa.engine.vector,
-            )
-            nisa.activation(
-                dst=probs_all[rows, prob_buf, :],
-                data=shifted_all[rows, shifted_buf, :],
-                op=nl.exp,
-                scale=1.0,
-                bias=0.0,
-            )
+            if bias_col is not None:
+                nisa.activation(dst=probs_all[rows, prob_buf, :], data=scores[rows, :], op=nl.exp, scale=1.0,
+                                bias=bias_col[rows, :])
+            else:
+                shifted_buf = kv_tile_idx % num_shifted_buffers
+                nisa.tensor_tensor(
+                    dst=shifted_all[rows, shifted_buf, :],
+                    data1=scores[rows, :],
+                    data2=per_row_bias[rows, :],
+                    op=nl.subtract,
+                    engine=nisa.engine.vector,
+                )
+                nisa.activation(
+                    dst=probs_all[rows, prob_buf, :],
+                    data=shifted_all[rows, shifted_buf, :],
+                    op=nl.exp,
+                    scale=1.0,
+                    bias=0.0,
+                )
 
             # MM2(i-P) — only after prologue is filled
             prologue_filled = kv_tile_idx >= prologue_depth
@@ -731,6 +745,41 @@ def _process_kv_tiles_pipelined(
             kv_tile_idx += 1
         return kv_tile_idx
 
+    def _issue_pairs(n_tiles, kv_tile_idx):
+        """_issue_tiles for resident K/V two tiles at a time: MM1 into the two banks of one score tile,
+        then one subtract and one exp over both, then the two deferred MM2s."""
+        for _ in range(n_tiles // 2):
+            i0 = kv_tile_idx
+            scores2 = nl.ndarray(shape=(_P, 2, sq_block_size), dtype=scores_dtype, buffer=nl.psum)
+            for t in range(2):
+                tile_rows.append(full_rows)
+                tile_vaug.append(v_res[:, i0 + t, :])
+                nisa.nc_matmul(dst=scores2[:, t, :], stationary=k_res[:, (i0 + t) * _P:(i0 + t + 1) * _P],
+                               moving=q_block)
+            b0 = i0 % num_prob_buffers
+            if bias_col is not None:
+                nisa.activation(dst=probs_all[:, b0:b0 + 2, :], data=scores2, op=nl.exp, scale=1.0, bias=bias_col)
+            else:
+                sb = (i0 // 2) % num_shifted_buffers
+                nisa.tensor_tensor(dst=shifted2_all[:, sb, :, :], data1=scores2, data2=bias2, op=nl.subtract,
+                                   engine=nisa.engine.vector)
+                nisa.activation(dst=probs_all[:, b0:b0 + 2, :], data=shifted2_all[:, sb, :, :], op=nl.exp,
+                                scale=1.0, bias=0.0)
+            for t in range(2):
+                if i0 + t >= prologue_depth:
+                    consume_idx = i0 + t - prologue_depth
+                    _issue_mm2(o_aug_psums=o_aug_psums, probs_all=probs_all, v_aug=tile_vaug[consume_idx],
+                               tile_idx=consume_idx, rows=tile_rows[consume_idx],
+                               num_prob_buffers=num_prob_buffers, num_output_tiles=num_output_tiles)
+            kv_tile_idx += 2
+        return kv_tile_idx
+
+    if pair and bias_col is None:
+        shifted2_all = nl.ndarray(shape=(_P, num_shifted_buffers, 2, sq_block_size), dtype=nl.float16,
+                                  buffer=nl.sbuf)
+        bias2 = nl.ndarray(shape=(_P, 2, sq_block_size), dtype=per_row_bias.dtype, buffer=nl.sbuf)
+        for t in range(2):
+            nisa.tensor_copy(dst=bias2[:, t, :], src=per_row_bias)
     if kv_resident is not None:
         # Everything is already in SBUF, so there are no sources to load and the source loop below
         # is empty. Outside a loop the tiles are issued in _KV_TILES_PER_BLOCK groups under
@@ -738,7 +787,18 @@ def _process_kv_tiles_pipelined(
         kernel_assert(num_sources == 0, "resident K/V takes no stream, leftover or tail source")
         for first_tile in range(0, total_kv_tiles, _KV_TILES_PER_BLOCK):
             group_tiles = min(_KV_TILES_PER_BLOCK, total_kv_tiles - first_tile)
-            if inside_fori_loop:
+            if pair:
+                # only the last group can be odd (groups of 16), so every pair starts on an even slot
+                if inside_fori_loop:
+                    kv_tile_idx = _issue_pairs(group_tiles, kv_tile_idx)
+                    if group_tiles % 2:
+                        kv_tile_idx = _issue_tiles(None, None, 1, False, kv_tile_idx)
+                else:
+                    with nl.no_reorder():
+                        kv_tile_idx = _issue_pairs(group_tiles, kv_tile_idx)
+                        if group_tiles % 2:
+                            kv_tile_idx = _issue_tiles(None, None, 1, False, kv_tile_idx)
+            elif inside_fori_loop:
                 kv_tile_idx = _issue_tiles(None, None, group_tiles, False, kv_tile_idx)
             else:
                 with nl.no_reorder():
