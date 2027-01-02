@@ -403,8 +403,17 @@ class Magi2NeuronCacheDiT:
     device: object
     _actions: list = field(default_factory=list)
     _step_inputs: list = field(default_factory=list)
+    #: the state on the host between its uses (BF16 experts at 720p: a rank's HBM has no room for it next to the
+    #: layers' activations once the decoders' graphs are loaded)
+    host_state: bool = False
     _state: tuple | None = None
     _step: int = -1
+
+    def _keep(self, state: tuple) -> tuple:
+        return tuple(t.cpu() for t in state) if self.host_state else state
+
+    def _use(self, state: tuple) -> tuple:
+        return tuple(t.to(self.device) for t in state) if self.host_state else state
 
     def _compiled(self, key: tuple, fn):
         """The process's graph for ``key`` (its name, then any constant ``fn`` closes over): an object lives for one
@@ -457,11 +466,12 @@ class Magi2NeuronCacheDiT:
             if action.update:
                 if action.init or self._state is None:
                     dtype = self.settings.state_dtype
-                    self._state = self._compiled(("init", dtype), lambda a, b: init_state(a, b, dtype))(s_fn, s)
+                    self._state = self._keep(
+                        self._compiled(("init", dtype), lambda a, b: init_state(a, b, dtype))(s_fn, s))
                 else:
-                    y, d1, _ = self._state
+                    y, d1 = self._use(self._state[:2])
                     self._state = None  # the old state is dead once the graph has read it
-                    self._state = self._compiled(("update",), update_state)(s_fn, s, y, d1, masks, k)
+                    self._state = self._keep(self._compiled(("update",), update_state)(s_fn, s, y, d1, masks, k))
                     del y, d1
             del s_fn
             if self._step >= max((a.step for a in self._actions if not a.compute), default=-1):
@@ -469,7 +479,7 @@ class Magi2NeuronCacheDiT:
         else:
             if self._state is None:
                 raise RuntimeError(f"Cache-DiT step {self._step} is cached with no state")
-            s = self._compiled(("apply",), apply_cache)(s, *self._state, masks, k)
+            s = self._compiled(("apply",), apply_cache)(s, *self._use(self._state), masks, k)
         for w in layers[mid_end:]:
             s = layer_fn(w, s)
         return s

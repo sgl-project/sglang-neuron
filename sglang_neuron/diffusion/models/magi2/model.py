@@ -37,6 +37,11 @@ _TEXT_CACHE_SIZE = 16
 #: encoder on 8-15) and off device 0, whose ranks hold the most (rank 0 also keeps the host stages); its samples go to
 #: rank 0
 AUDIO_RANK = 16
+#: BF16 experts with Cache-DiT past these rows (540p with a reference image): a rank's HBM holds the decoders' graphs
+#: and the next request's activations but not the Cache-DiT state and the decoders' weights as well (720p: its second
+#: request runs out), so the state waits on the host between steps, the video decoder's weights between requests,
+#: and the audio decodes there (~3 s against ~0.2 s)
+OFFLOAD_ROWS_BF16 = 62464
 #: host threads for rank 0's host stages (text encoder, VAE decoders); the workers run 1 otherwise
 _HOST_THREADS = int(os.environ.get("MAGI2_HOST_THREADS", str(max(1, (os.cpu_count() or 2) // 2))))
 
@@ -136,6 +141,7 @@ class NeuronMagi2Model:
             # every rank (it builds the band groups): the Wan2.2 encoder on ranks 0-7, the EAR encoder on 8-15
             self.condition_encoder = NeuronConditionEncoder(model_path, device)
         self.video_decoder = self.audio_decoder = None
+        self._offload = False  # the request's HBM offloads (see OFFLOAD_ROWS_BF16)
         if on_device:
             self.video_decoder = ShardedTurboDecoder(self.turbo_vae or self._load_turbo_vae(), self.dit.mesh, device)
             if self.rank == AUDIO_RANK:
@@ -401,10 +407,16 @@ class NeuronMagi2Model:
         features = sinusoidal_embedding_1d(arch.time_channel_dim, times * 1000.0)
         plan = self.dit.prepare_step_plan(text, coords, modality, valid)
         cache = None
+        self._offload = cache_dit is not None and not self.dit.fp8 and total > OFFLOAD_ROWS_BF16
+        if cache_dit is not None and plan.sol_from is not None and not self.dit.fp8:
+            # measured at 720p: the dense and Sol layer graphs and the Cache-DiT graphs do not fit next to BF16
+            # experts (the first request runs out of HBM), with the Cache-DiT state on the host
+            raise ValueError("MAGI-2 on Neuron: Cache-DiT with Sol attention does not fit with BF16 experts (use the "
+                             "FP8 checkpoint, or one of the two)")
         if cache_dit is not None:
             from sglang_neuron.diffusion.models.magi2.cache_dit import Magi2NeuronCacheDiT
 
-            cache = Magi2NeuronCacheDiT(cache_dit, self.device)
+            cache = Magi2NeuronCacheDiT(cache_dit, self.device, host_state=self._offload)
             cache.begin(steps)
         try:
             for i in range(steps):
@@ -440,6 +452,13 @@ class NeuronMagi2Model:
         scale, shift = get_channelwise_decode_scale_and_shift(Magi2VideoVAEConfig().arch_config, z.device,
                                                               torch.float32)
         z = (z / scale + shift).to(z.dtype)
+        if self.video_decoder is not None and not self.dit.fp8:
+            # BF16 experts leave the device decoder little HBM: the denoising loop's freed activations stay in
+            # torch-neuronx's caching allocator (720p: eleven idle 168 MiB segments, the decoder graph's own
+            # allocation), out of the runtime's reach until released
+            import torch_neuronx  # noqa: F401  (torch.neuron)
+
+            torch.neuron.empty_cache()
         t0 = time.perf_counter()
         video_error = None
         if self.video_decoder is not None:
@@ -452,6 +471,9 @@ class NeuronMagi2Model:
         elif self.is_output_rank:
             with _host_threads():
                 pixels = self.turbo_vae.decode(z, group=None, return_uint8_thwc=True)
+        if self.video_decoder is not None and self._offload:
+            self.video_decoder.park()
+            torch.neuron.empty_cache()  # their HBM back to the runtime
         self.video_decode_seconds = time.perf_counter() - t0
         t0 = time.perf_counter()
         if self.video_decoder is not None:
@@ -459,7 +481,8 @@ class NeuronMagi2Model:
             samples = None
             if self.rank == AUDIO_RANK:
                 try:
-                    samples = self.audio_decoder.decode(audio).float().contiguous()
+                    with _host_threads() if self._offload else contextlib.nullcontext():
+                        samples = self.audio_decoder.decode(audio, host=self._offload).float().contiguous()
                 except Exception as error:  # noqa: BLE001 - raised on every rank by the broadcast
                     samples = error
             samples = _broadcast_tensor(samples, src=AUDIO_RANK)

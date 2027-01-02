@@ -295,10 +295,10 @@ TEXT_ROWS = 1024
 #: and closer to the fp32 attention (rel. 8e-4 against 3.7e-3). attention_cte unrolls every query and key tile, so
 #: its code grows with the square of the rows (no 720p); MAGI2_NKILIB_ATTENTION_ROWS (62464: up to 540p) for A/B
 NKILIB_ATTENTION_ROWS = int(os.environ.get("MAGI2_NKILIB_ATTENTION_ROWS", "0"))
-#: the longest padded sequences measured to run (rows). BF16: 540p (540p with one reference image, 62464 rows, takes
-#: rank 0 past its HBM). FP8 experts (5.4 GB a rank freed): 720p at 25 fps for 10 s (227328 rows, 74.5 GB of a
-#: device's 96 GB on device 0)
-MAX_ROWS_BF16 = 58368
+#: the longest padded sequences measured to run (rows): 720p at 25 fps for 10 s (227328 rows), with BF16 experts
+#: dense, Cache-DiT or Sol (the caching allocator emptied before the decoders; with Cache-DiT, model.OFFLOAD_ROWS_BF16;
+#: not both). FP8 experts (5.4 GB a rank freed): 74.5 GB of a device's 96 GB on device 0
+MAX_ROWS_BF16 = 227328
 MAX_ROWS_FP8 = 227328
 #: Sol block-sparse attention (kernels/magi2_sol_attention.py; ``MAGI2_SOL=1``) with SGLang's MAGI-2 rules: from
 #: SOL_MIN_ROWS valid rows (SGLang's min_seq_len: 720p, not 540p), the first SOL_DENSE_STEPS steps dense (the

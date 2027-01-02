@@ -115,9 +115,12 @@ class NeuronEarDecoder:
         return graph
 
     @torch.no_grad()
-    def decode(self, latents: Tensor) -> Tensor:
-        """[A, 64] normalized rows -> [2, A * 1024] fp32 stereo samples on the host."""
+    def decode(self, latents: Tensor, host: bool = False) -> Tensor:
+        """[A, 64] normalized rows -> [2, A * 1024] fp32 stereo samples on the host; ``host``: the whole decode on
+        the host (SGLang's ``Magi2EarVAE.decode``), the device's HBM left alone."""
         ear = self.ear
+        if host:
+            return ear.decode(latents).float()
         x = latents.to(ear.mean) * ear.std + ear.mean
         positions = torch.arange(x.shape[0], dtype=torch.float32)
         phase = torch.outer(positions, ear.inv_freq).repeat(1, 2).unsqueeze(1)

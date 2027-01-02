@@ -167,6 +167,7 @@ class ShardedTurboDecoder:
     def __init__(self, vae, mesh, device):
         self.vae = vae
         self.decoder = None  # on the device at the first decode
+        self._parked = False
         self.device = device
         self.rank = mesh.rank
         self.row, self.col = grid_place(self.rank)
@@ -196,6 +197,20 @@ class ShardedTurboDecoder:
 
             graph = self._graphs[key] = compile_graph(fn, VAE_COMPILER_ARGS, f"video decoder graph {key}")
         return graph
+
+    def park(self) -> None:
+        """The decoder's weights to the host until the next :meth:`decode` (BF16 experts at 720p: the next request's
+        activations need their HBM). The graphs keep reading the same parameters, back on the device."""
+        if self.decoder is not None and not self._parked:
+            for t in (*self.decoder.parameters(), *self.decoder.buffers()):
+                t.data = t.data.cpu()
+            self._parked = True
+
+    def _unpark(self) -> None:
+        if self._parked:
+            for t in (*self.decoder.parameters(), *self.decoder.buffers()):
+                t.data = t.data.to(self.device)
+            self._parked = False
 
     def _block(self, z: Tensor) -> Tensor:
         rows, cols = GRID
@@ -247,6 +262,7 @@ class ShardedTurboDecoder:
                                               vae.temporal_compression_ratio,
                                               num_padding * vae.temporal_compression_ratio, 1)
         block = self._block(z)
+        self._unpark()
         c = self._consts
         pieces = []
         for window in windows:
