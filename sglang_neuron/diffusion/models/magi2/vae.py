@@ -36,6 +36,10 @@ VAE_COMPILER_ARGS = (
     "--hbm-scratchpad-page-size=2048",
 )
 _EPS = 1e-8  # magi2_turbo_vae.RESNET_INNER_NORM_EPS
+#: the decoder's weights and activations on the device: bf16 as SGLang runs it (its turbo decoder is loaded in the
+#: DiT's dtype, not vae_precision); the norms' statistics stay fp32. MAGI2_VAE_DTYPE=float32 for A/B (fp32 runs the
+#: PE at a quarter of the rate)
+VAE_DTYPE = getattr(torch, os.environ.get("MAGI2_VAE_DTYPE", "bfloat16"))
 GRID = (mesh_mod.TP, mesh_mod.SP)  # (rows, columns)
 
 
@@ -64,8 +68,8 @@ def neighbour_masks(rank: int) -> dict[str, Tensor]:
 
 
 def _pick(line: Tensor, mask: Tensor) -> Tensor:
-    """``line`` [n, ...]'s slot selected by the one-hot ``mask`` [n] (exact: one term, the rest +0)."""
-    return (line.float() * mask.view(-1, *([1] * (line.ndim - 1)))).sum(0).to(line.dtype)
+    """``line`` [n, ...]'s slot selected by the one-hot ``mask`` [n], in line's dtype (exact: one term, the rest +0)."""
+    return (line * mask.to(line.dtype).view(-1, *([1] * (line.ndim - 1)))).sum(0)
 
 
 def _exchange(x: Tensor, dim: int, group, before: Tensor, after: Tensor) -> Tensor:
@@ -181,7 +185,7 @@ class ShardedTurboDecoder:
             from sglang_neuron.diffusion.models.magi2.graphs import compile_graph
 
             if self.decoder is None:
-                self.decoder = self.vae.decoder.to(self.device)
+                self.decoder = self.vae.decoder.to(self.device, dtype=VAE_DTYPE)
             decoder, consts = self.decoder, self._consts
 
             def fn(z, w_before, w_after, h_before, h_after, valid):
@@ -247,7 +251,7 @@ class ShardedTurboDecoder:
         pieces = []
         for window in windows:
             first = window.output.start == 0
-            out = self._graph(first, padded, bh)(block[:, :, window.latent].contiguous().to(self.device),
+            out = self._graph(first, padded, bh)(block[:, :, window.latent].contiguous().to(self.device, VAE_DTYPE),
                                                  c["w_before"], c["w_after"], c["h_before"], c["h_after"], valid)
             host = out.cpu()  # whole: an eager slice of a device tensor would run on the device
             # [3, T, bh, bw] 0..255 integers in bf16 -> [T, bh, bw, 3] uint8 (exact)
